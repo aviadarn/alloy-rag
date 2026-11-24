@@ -38,6 +38,8 @@ def test_export_gold_papers_clean(tmp_path):
         assert re.search(r"\\[A-Za-z]+", text) is None, p.name
         for residue in ("$", "\\mathrm", "_{", "^{", "!["):
             assert residue not in text, (p.name, residue)
+        # A single-character LaTeX subscript such as "Cr_8" must not survive outside math.
+        assert re.search(r"[A-Za-z\)]_\d", text) is None, p.name
     e = (tmp_path / "doi_10_3390__e21050448.md").read_text()
     assert "average grain size of approximately 20 μm" in e
     assert "CoCrFeNiMo0.2" in e
