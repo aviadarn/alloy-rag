@@ -1,3 +1,5 @@
+import pytest
+
 from alloy_rag.data.text_format import normalize_inline, normalize_markdown
 
 
@@ -85,3 +87,28 @@ def test_front_matter_lines_and_email_addresses_are_dropped():
         "Received powders were sieved before 3 runs.\n\n"
         "The keywords of this field are strength and ductility.\n"
     )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Conflicts of Interest: The authors declare no conflict of interest.",
+        "Author Contributions: Conceptualization, W.J.; methodology, Y.S.",
+        "Data Availability Statement: Data are in the paper.",
+        "Funding: This research was funded by a grant.",
+        "Acknowledgments: The authors thank the lab.",
+        "Informed Consent Statement: Not applicable.",
+        "Institutional Review Board Statement: Not applicable.",
+        "Declaration of competing interest: None.",
+        "Supplementary Materials: The following are available online.",
+        "funding: lower case",
+    ],
+)
+def test_inline_back_matter_lines_are_dropped(line):
+    out = normalize_markdown(f"First paragraph.\n\n{line}\n\nLast paragraph.\n")
+    assert out == "First paragraph.\n\nLast paragraph.\n"
+
+
+def test_lines_that_only_mention_back_matter_words_are_kept():
+    text = "Funding of this work was hard to find.\n\nThe conflict of interest rule applies.\n"
+    assert normalize_markdown(text) == text

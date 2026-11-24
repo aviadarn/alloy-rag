@@ -142,6 +142,33 @@ _FRONT_MATTER = re.compile(
 )
 
 
+# Back-matter labels. A body section with such a title, or a line that starts with such a label and a colon,
+# is dropped. Gold papers write these as inline lines and distractor papers as sections, so keeping either
+# would leak the source format.
+BACK_MATTER_LABELS = (
+    "conflicts of interest",
+    "conflict of interest",
+    "author contributions",
+    "data availability",
+    "funding",
+    "informed consent",
+    "institutional review board",
+    "contributor information",
+    "acknowledg",
+    "declaration of competing interest",
+    "supplementary material",
+)
+# The label, up to 40 more characters of the label's own words (such as "Statement"), then a colon.
+_BACK_MATTER_LINE = re.compile(
+    r"^\**\s*(?:" + "|".join(map(re.escape, BACK_MATTER_LABELS)) + r")[^:\n]{0,40}:", re.IGNORECASE
+)
+
+
+def is_back_matter_title(title: str) -> bool:
+    """True when a section title starts with a back-matter label, ignoring case and a leading number."""
+    return title.strip().lstrip("0123456789.) ").lower().startswith(BACK_MATTER_LABELS)
+
+
 def _unwrap(text: str) -> str:
     """Replace \\mathrm{X}, _{X}, ^{X} and bare {X} groups by X, innermost braces first."""
     previous = None
@@ -201,7 +228,7 @@ def normalize_inline(text: str) -> str:
 def _normalize_line(line: str) -> str | None:
     """Return the cleaned line, or None when the line must be dropped."""
     line = line.strip()
-    if _FRONT_MATTER.match(line):
+    if _FRONT_MATTER.match(line) or _BACK_MATTER_LINE.match(line):
         return None
     if line.startswith("|"):
         cells = [cell.strip() for cell in line.strip("|").split("|")]

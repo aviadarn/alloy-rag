@@ -448,3 +448,98 @@ def test_a_paper_about_a_word_named_gold_alloy_is_a_collision():
     recs = {r.pmcid: r for r in select_distractors([cand(1), cand(2)], texts.get, {q235}, target_n=5, min_words=0)}
     assert recs["PMC1"].status == "dropped_collision" and recs["PMC1"].gold_mentions_max == 5
     assert recs["PMC2"].status == "kept" and recs["PMC2"].gold_mentions_max == 4
+
+
+def _article(body: str, floats: str = "", abstract: str = "") -> str:
+    front = f"<front><article-meta>{abstract}</article-meta></front>" if abstract else ""
+    group = f"<floats-group>{floats}</floats-group>" if floats else ""
+    return f"<article>{front}<body>{body}</body>{group}</article>"
+
+
+_FLOAT_T1 = '<table-wrap id="T1"><label>Table 1</label><caption><p>Cited table.</p></caption></table-wrap>'
+_FLOAT_T9 = '<table-wrap id="T9"><label>Table 9</label><caption><p>Uncited table.</p></caption></table-wrap>'
+_FLOAT_F2 = '<fig id="F2"><label>Figure 2</label><caption><p>Cited twice.</p></caption></fig>'
+
+
+def test_floats_group_float_lands_after_the_paragraph_that_first_cites_it():
+    body = (
+        "<sec><title>1. Introduction</title><p>Plain intro.</p></sec>"
+        '<sec><title>2. Results</title><p>See <xref ref-type="table" rid="T1">Table 1</xref> for data.</p>'
+        "<p>Later text.</p></sec>"
+        "<sec><title>3. Conclusions</title><p>The end.</p></sec>"
+    )
+    md = jats_to_markdown(_article(body, _FLOAT_T1 + _FLOAT_T9))
+    assert md.index("## 2. Results") < md.index("Table 1. Cited table.") < md.index("Later text.")
+    assert md.index("for data.") < md.index("Table 1. Cited table.")
+    assert md.count("Table 1. Cited table.") == 1
+
+
+def test_uncited_floats_group_float_goes_at_the_end():
+    body = '<sec><title>1. A</title><p>Cites <xref rid="T1">T</xref>.</p></sec><sec><title>2. Conclusions</title><p>Done.</p></sec>'
+    md = jats_to_markdown(_article(body, _FLOAT_T1 + _FLOAT_T9))
+    assert md.index("Table 1. Cited table.") < md.index("Done.") < md.index("Table 9. Uncited table.")
+    assert md.rstrip().endswith("Table 9. Uncited table.")
+
+
+def test_float_cited_in_two_places_is_placed_once_at_the_first():
+    body = (
+        '<sec><title>1. A</title><p>One <xref rid="F2">Figure 2</xref>.</p></sec>'
+        '<sec><title>2. B</title><p>Two <xref rid="F2">Figure 2</xref>.</p></sec>'
+    )
+    md = jats_to_markdown(_article(body, _FLOAT_F2))
+    assert md.count("Cited twice.") == 1
+    assert md.index("One Figure 2.") < md.index("Cited twice.") < md.index("## 2. B")
+
+
+def test_xref_with_several_ids_places_each_float():
+    body = '<sec><title>1. A</title><p>Both <xref rid="T1 F2">Table 1, Figure 2</xref>.</p><p>Next.</p></sec>'
+    md = jats_to_markdown(_article(body, _FLOAT_T1 + _FLOAT_F2))
+    assert md.index("Both") < md.index("Table 1. Cited table.") < md.index("Cited twice.") < md.index("Next.")
+
+
+def test_abstract_is_one_paragraph_with_an_inline_label_and_no_heading():
+    abstract = (
+        "<abstract><title>Abstract</title><sec><title>Background</title><p>First.</p></sec><p>Second.</p></abstract>"
+    )
+    md = jats_to_markdown(_article("<sec><title>1. Intro</title><p>Text.</p></sec>", abstract=abstract))
+    assert md.startswith("Abstract: First. Second.\n\n## 1. Intro")
+    assert "## Abstract" not in md and "## Background" not in md
+
+
+def test_abstract_label_on_plain_abstract():
+    md = jats_to_markdown(XML)
+    assert "Abstract: The main abstract says the alloy is strong." in md
+    assert "## Abstract" not in md
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Conflicts of Interest",
+        "Conflict of interest",
+        "AUTHOR CONTRIBUTIONS",
+        "Data Availability Statement",
+        "Funding",
+        "Funding Statement",
+        "Informed Consent Statement",
+        "Institutional Review Board Statement",
+        "Contributor Information",
+        "Acknowledgments",
+        "Acknowledgements",
+        "Declaration of Competing Interest",
+        "Supplementary Materials",
+        "7. Funding",
+    ],
+)
+def test_back_matter_sections_are_dropped(title):
+    xml = _article(
+        f"<sec><title>Results</title><p>Kept text.</p></sec><sec><title>{title}</title><p>Back matter.</p></sec>"
+    )
+    md = jats_to_markdown(xml)
+    assert "Kept text." in md
+    assert "Back matter." not in md and title.lstrip("7. ") not in md
+
+
+def test_sections_that_only_resemble_back_matter_are_kept():
+    xml = _article("<sec><title>Fundamentals of Creep</title><p>Kept text.</p></sec>")
+    assert "Kept text." in jats_to_markdown(xml)

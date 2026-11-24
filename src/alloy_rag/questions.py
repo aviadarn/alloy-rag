@@ -17,12 +17,11 @@ from pathlib import Path
 from litxbench.core.utils import load_transcribed_paper_text_only
 from pymatgen.core import Composition
 
-from alloy_rag.data.aliases import ALIAS_PATTERNS, HAND_ALIASES
+from alloy_rag.data.aliases import HAND_ALIASES, gold_alloy_mentions
 from alloy_rag.data.compositions import (
     atomic_fractions,
     composition_key,
     display_formula,
-    find_composition_keys,
     find_compositions,
 )
 from alloy_rag.data.ground_truth import GroundTruthRow
@@ -604,17 +603,11 @@ def count_distractor_mentions(records: list[dict], distractor_texts: list[str]) 
     The collision rule keeps a paper that mentions a gold alloy fewer than 5 times, so this count is often not 0.
     A question with a count above 0 can find text about its alloy outside its own paper.
     """
-    keys_per_paper = [find_composition_keys(text) for text in distractor_texts]
-    counts: dict[str, int] = {}
+    gold_keys = {composition_key(record["composition_formula"]) for record in records}
+    mentions_per_paper = [gold_alloy_mentions(text, gold_keys) for text in distractor_texts]
     for record in records:
         key = composition_key(record["composition_formula"])
-        if key not in counts:
-            pattern = ALIAS_PATTERNS.get(key)
-            counts[key] = sum(
-                key in keys or (pattern is not None and pattern.search(text) is not None)
-                for keys, text in zip(keys_per_paper, distractor_texts, strict=True)
-            )
-        record["distractor_alloy_mentions"] = counts[key]
+        record["distractor_alloy_mentions"] = sum(key in mentions for mentions in mentions_per_paper)
 
 
 # --- Dev and test split ---
