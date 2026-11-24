@@ -67,6 +67,50 @@ def test_the_prompt_labels_every_chunk_with_its_id_and_shows_its_index_text():
     assert prompt.index(CHUNKS[-1].chunk_id) < prompt.index(QUESTION)
 
 
+def test_the_prompt_with_excerpts_stays_byte_for_byte_the_same():
+    # Earlier runs used exactly this prompt. A change would make their answers incomparable with new ones.
+    one_chunk = [Chunk("doi_x::0007", "doi_x", "S", "table", "[Paper: P | Section: S]", "Table 2. UTS.\n\n| 840 ± 1 |")]
+    assert build_prompt("What is X?", one_chunk) == (
+        "Below are excerpts from scientific papers about alloys. Each one starts with its paper and section.\n"
+        "\n"
+        '<excerpt id="doi_x::0007">\n'
+        "[Paper: P | Section: S]\n"
+        "Table 2. UTS.\n"
+        "\n"
+        "| 840 ± 1 |\n"
+        "</excerpt>\n"
+        "\n"
+        "Question: What is X?\n"
+        "\n"
+        "Answer from these excerpts only.\n"
+        "- The value must be for exactly the alloy, processing history and test conditions in the question.\n"
+        "  A value for another alloy, another processing state or another test temperature is not the answer.\n"
+        "- Give the value as one number, with its unit as the paper writes it (for example MPa, GPa, HV or %).\n"
+        "  For a value with an uncertainty, such as 840 ± 1, give the central value.\n"
+        "- In cited_chunk_ids, list the ids of the excerpts that hold the value.\n"
+        "- If the excerpts do not give this value, set not_found to true, value and unit to null, and cite nothing."
+    )
+
+
+def test_with_no_chunks_the_prompt_is_closed_book():
+    prompt = build_prompt(QUESTION, [])
+    assert "<excerpt" not in prompt and "excerpts" not in prompt
+    assert f"Question: {QUESTION}" in prompt
+    assert "Answer from your own knowledge if you can; otherwise set not_found" in prompt
+    assert "cited_chunk_ids must be empty" in prompt
+    # The rules about the value itself are the same as with excerpts.
+    assert "The value must be for exactly the alloy, processing history and test conditions" in prompt
+    assert "give the central value" in prompt
+
+
+def test_a_closed_book_answer_can_cite_nothing():
+    invented = GOOD.model_copy(update={"cited_chunk_ids": ["doi_x::0007"]})
+    result = answer_question(FakeClient([reply(invented)]), QUESTION, [])
+    assert result["cited_chunk_ids"] == []
+    assert result["dropped_cited_ids"] == ["doi_x::0007"]
+    assert result["value"] == 840.0
+
+
 # --- a good answer ---
 
 
