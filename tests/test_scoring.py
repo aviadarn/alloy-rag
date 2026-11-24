@@ -1,7 +1,7 @@
 import pytest
 
 from alloy_rag.chunking import Chunk
-from alloy_rag.scoring import is_match, locate_gold_chunks, score_answer, summarize
+from alloy_rag.scoring import is_match, locate_gold_chunks, score_answer, summarize, summarize_by_source_type
 
 GOLD = "gold_p"
 OTHER = "other_p"
@@ -326,3 +326,17 @@ def test_the_summary_splits_answer_metrics_by_answerable_and_by_split():
     assert dev["other_paper_rate"] == pytest.approx(1 / 6)
     assert (dev["refusals"], dev["errors"]) == (1, 1)
     assert summary["test"]["accuracy"] == 1.0
+
+
+def test_the_source_type_summary_groups_each_split_by_source_type():
+    rows = [
+        scored("a") | {"source_type": "table"},
+        scored("b", hit=False) | {"source_type": "quote"},
+        scored("c", hit=False) | {"source_type": "quote"},
+        scored("u", answerable=False, found=False) | {"source_type": ""},
+    ]
+    groups = summarize_by_source_type(rows)["dev"]
+    assert list(groups) == ["quote", "table", "unanswerable"]
+    assert (groups["quote"]["n"], groups["quote"]["hit@1"]) == (2, 0.0)
+    assert groups["table"]["hit@1"] == 1.0
+    assert groups["unanswerable"]["n_unanswerable"] == 1

@@ -237,8 +237,24 @@ def _paper_of(chunk_id: str) -> str:
 
 def summarize(scored: list[dict]) -> dict:
     """Point estimates for each split, as {split: {metric: value}}. Confidence intervals come later (Evening 8)."""
-    splits = sorted({row["split"] for row in scored})
-    return {split: summary_metrics([row for row in scored if row["split"] == split]) for split in splits}
+    return {split: summary_metrics(rows) for split, rows in _group(scored, "split").items()}
+
+
+def summarize_by_source_type(scored: list[dict]) -> dict:
+    """The same metrics for each split and source type, as {split: {source_type: {metric: value}}}.
+
+    An unanswerable question has no source, so those questions form the group "unanswerable".
+    """
+    labelled = [row | {"source_type": row["source_type"] or "unanswerable"} for row in scored]
+    return {
+        split: {source_type: summary_metrics(group) for source_type, group in _group(rows, "source_type").items()}
+        for split, rows in _group(labelled, "split").items()
+    }
+
+
+def _group(rows: list[dict], field: str) -> dict[str, list[dict]]:
+    """The rows grouped by one field, with the groups in sorted order."""
+    return {value: [row for row in rows if row[field] == value] for value in sorted({row[field] for row in rows})}
 
 
 def summary_metrics(rows: list[dict]) -> dict:
