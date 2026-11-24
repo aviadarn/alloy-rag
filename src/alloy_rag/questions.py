@@ -204,6 +204,8 @@ def build_question_records(rows: list[GroundTruthRow], seed: int) -> tuple[list[
     reasons = _drop_reasons(in_scope)
     kept = [row for row_id, row in in_scope if row_id not in reasons]
 
+    # Siblings come from every in-scope row, dropped ones too: a dropped value is still in the paper,
+    # so a system can still answer with it by mistake.
     answerable = [_answerable_record(row, in_scope_rows) for row in kept]
     n_unanswerable = round(UNANSWERABLE_SHARE * len(answerable))
     unanswerable = _unanswerable_records(kept, rows, in_scope_rows, n_unanswerable, random.Random(seed))
@@ -313,8 +315,9 @@ def _unanswerable_records(
 ) -> list[dict]:
     """Make n questions that look real but have no answer: half move a process temperature, half swap the property.
 
-    Each one starts from a real question and changes one thing. Every gold alloy appears in only one paper,
-    so "not in this paper" also means "not in the corpus".
+    Each one starts from a real question and changes one thing. Its material_id keeps the material it was made
+    from, so it can be traced. Every gold alloy appears in only one paper, so "not in this paper" also means
+    "not in the corpus".
     """
     n_shift = n // 2
     shifted = _temperature_shift_records(kept, all_rows, in_scope_rows, n_shift, rng)
@@ -329,6 +332,7 @@ def _temperature_shift_records(
     n: int,
     rng: random.Random,
 ) -> list[dict]:
+    """Make n temperature-shift questions from different materials. Fails loudly if there are too few candidates."""
     candidates = [row for row in kept if any(event["temperature"] for event in _events(row))]
     records: list[dict] = []
     for row in _one_row_per_material(candidates, rng):
@@ -352,6 +356,7 @@ def _property_swap_records(
     n: int,
     rng: random.Random,
 ) -> list[dict]:
+    """Make n property-swap questions from different materials. Fails loudly if there are too few candidates."""
     records: list[dict] = []
     for row in _one_row_per_material(kept, rng):
         if len(records) == n:

@@ -215,6 +215,14 @@ def test_same_seed_gives_the_same_records(rows, records):
 # --- unanswerable questions ---
 
 
+def test_every_gold_alloy_is_in_one_paper(rows):
+    # Unanswerable labels rely on this: "not in this paper" must also mean "not in any gold paper".
+    papers_per_alloy = Counter()
+    for comp_key in {r.composition_key for r in rows}:
+        papers_per_alloy[comp_key] = len({r.paper_id for r in rows if r.composition_key == comp_key})
+    assert max(papers_per_alloy.values()) == 1
+
+
 def test_unanswerable_count_and_kinds(records):
     n_answerable = sum(r["answerable"] for r in records)
     unanswerable = [r for r in records if not r["answerable"]]
