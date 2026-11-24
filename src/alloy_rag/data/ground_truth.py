@@ -36,6 +36,24 @@ class GroundTruthRow:
     unit: str
     source: str
     source_type: str
+    test_temperature: str = ""
+    test_temperature_unit: str = ""
+    statistic: str = ""
+    measurement_group: str = ""
+
+
+def condition_key(row: GroundTruthRow) -> tuple[str, str, str, str]:
+    """Return the measurement conditions that tell apart rows of one material and property."""
+    return (row.test_temperature, row.test_temperature_unit, row.statistic, row.measurement_group)
+
+
+def _measurement_group(m: Measurement) -> str:
+    parts = []
+    if m.group_name:
+        parts.append(m.group_name)
+    if m.percentile is not None:
+        parts.append(f"p{m.percentile:g}")
+    return ";".join(parts)
 
 
 def classify_source(source: str | None) -> str:
@@ -149,6 +167,7 @@ def build_ground_truth() -> list[GroundTruthRow]:
 
 def _row(base: dict, m: Measurement, level: str, config_name: str) -> GroundTruthRow:
     source = normalize_inline(m.source) if m.source else ""
+    temperature, temperature_unit = _quantity_fields(m.temperature)
     return GroundTruthRow(
         **base,
         level=level,
@@ -160,6 +179,10 @@ def _row(base: dict, m: Measurement, level: str, config_name: str) -> GroundTrut
         unit=str(m.unit),
         source=source,
         source_type=classify_source(source),
+        test_temperature=temperature,
+        test_temperature_unit=temperature_unit,
+        statistic=m.measurement_statistic.name if m.measurement_statistic is not None else "",
+        measurement_group=_measurement_group(m),
     )
 
 

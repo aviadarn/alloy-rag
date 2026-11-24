@@ -28,3 +28,11 @@ def test_symbols_and_leftover_commands_lose_the_backslash():
     assert normalize_inline("$\\overline{x}$") == "x"
     assert normalize_inline("$\\dot{x}$") == "x"
     assert normalize_inline("the \\lnci value") == "the lnci value"
+
+
+def test_single_character_underscore_subscripts_lose_the_underscore():
+    assert normalize_inline("the Cr_8 phase") == "the Cr8 phase"
+    assert normalize_inline("Al_0.5CoCrFeNi") == "Al0.5CoCrFeNi"
+    assert normalize_inline("Ni_{36} Ti_6") == "Ni36 Ti6"
+    # A name with an underscore but no digit after it is left alone.
+    assert normalize_inline("file_name") == "file_name"

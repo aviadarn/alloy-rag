@@ -1,0 +1,82 @@
+import json
+from types import SimpleNamespace
+
+from alloy_rag import build_questions
+
+OUTPUT_FILES = ["questions.jsonl", "questions_dropped.csv", "questions_review.csv", "questions_meta.json"]
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_template_run_writes_every_output(tmp_path, capsys):
+    build_questions.main(["--seed", "0", "--out", str(tmp_path)])
+    assert all((tmp_path / name).exists() for name in OUTPUT_FILES)
+    assert not (tmp_path / "questions_cost.json").exists()
+
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    meta = json.loads((tmp_path / "questions_meta.json").read_text(encoding="utf-8"))
+    assert meta["seed"] == 0 and meta["seed_used"] >= 0
+    assert len(meta["dev_paper_ids"]) == 6
+    assert {r["paper_id"] for r in records if r["split"] == "dev"} == set(meta["dev_paper_ids"])
+    assert {r["split"] for r in records} == {"dev", "test"}
+    assert meta["counts"]["dev"]["answerable"] >= 80
+    assert meta["counts"]["wording"] == {"template": len(records)}
+    assert sum(meta["counts"]["alloy_name_source"].values()) == len(records)
+    assert meta["cost"] is None
+    assert "dev" in capsys.readouterr().out
+
+
+class RefusingClient:
+    """A stand-in for anthropic.Anthropic() whose model refuses every call, so no network is used."""
+
+    def __init__(self):
+        self.messages = self
+        self.calls = 0
+
+    def parse(self, **kwargs):
+        self.calls += 1
+        usage = SimpleNamespace(input_tokens=10, output_tokens=1)
+        return SimpleNamespace(stop_reason="refusal", parsed_output=None, usage=usage)
+
+
+def test_llm_run_words_every_question_and_writes_the_cost(tmp_path, monkeypatch):
+    client = RefusingClient()
+    monkeypatch.setattr(build_questions.anthropic, "Anthropic", lambda: client)
+    build_questions.main(["--llm", "--seed", "0", "--out", str(tmp_path)])
+
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    assert client.calls == len(records)
+    assert {r["wording"] for r in records} == {"template_fallback"}
+    cost = json.loads((tmp_path / "questions_cost.json").read_text(encoding="utf-8"))
+    assert cost["calls"] == len(records)
+    assert cost["input_tokens"] == 10 * len(records)
+    meta = json.loads((tmp_path / "questions_meta.json").read_text(encoding="utf-8"))
+    assert meta["cost"] == cost
+
+
+class CrashingClient(RefusingClient):
+    """Refuses like RefusingClient, but crashes on the 5th call."""
+
+    def parse(self, **kwargs):
+        if self.calls == 4:
+            raise RuntimeError("power cut")
+        return super().parse(**kwargs)
+
+
+def test_llm_run_that_crashes_resumes_from_its_progress_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_questions.anthropic, "Anthropic", lambda: CrashingClient())
+    try:
+        build_questions.main(["--llm", "--seed", "0", "--out", str(tmp_path)])
+    except RuntimeError:
+        pass
+    progress = tmp_path / "questions_wording_progress.jsonl"
+    assert len(progress.read_text(encoding="utf-8").splitlines()) == 4
+
+    client = RefusingClient()
+    monkeypatch.setattr(build_questions.anthropic, "Anthropic", lambda: client)
+    build_questions.main(["--llm", "--seed", "0", "--out", str(tmp_path)])
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    assert client.calls == len(records) - 4
+    assert {r["wording_note"] for r in records} == {"the model refused"}

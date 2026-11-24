@@ -117,6 +117,8 @@ _UNITS = ("min", "h", "s", "°C", "K", "μm", "nm", "mm", "MPa", "GPa", "HV")
 _NUMBER_UNIT = re.compile(r"(?<=\d)(" + "|".join(_UNITS) + r")(?![A-Za-z])")
 _SPACE_BEFORE_PUNCT = re.compile(r" +([.,;:)])")
 _HEADING = re.compile(r"^#{1,6}[ \t]*(.*?)[ \t]*$")
+# A single-character subscript such as "Cr_8" or "Al_0.5CoCrFeNi" that the OCR left outside math.
+_UNDERSCORE_SUBSCRIPT = re.compile(r"([A-Za-z\)])_(\d+(?:\.\d+)?)")
 _REFERENCES = re.compile(r"^(\d+\.?\s*)?references?$", re.IGNORECASE)
 
 
@@ -160,6 +162,7 @@ def _clean(text: str) -> str:
     text = _SYMBOL.sub(lambda m: _MATH_SYMBOLS[m.group()], text)
     # Fallback: drop the backslash of any remaining \command (also OCR garbage outside math).
     text = _LEFTOVER_COMMAND.sub(r"\1", text)
+    text = _UNDERSCORE_SUBSCRIPT.sub(r"\1\2", text)
     return _SPACE_BEFORE_PUNCT.sub(r"\1", text)
 
 
