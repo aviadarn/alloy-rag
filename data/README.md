@@ -32,6 +32,10 @@ Distractor papers are open-access full texts from Europe PMC. Each keeps its own
 | `unit` | Unit of the value. |
 | `source` | The annotator's pointer into the paper. |
 | `source_type` | `quote`, `section`, `table`, `figure` or `none`, derived from `source`. |
+| `test_temperature` | Test temperature the value was measured at (for example 77 for 77 K), empty when the paper gives none. |
+| `test_temperature_unit` | Unit of `test_temperature`, parseable by `litxbench.core.units.ureg`. |
+| `statistic` | Which statistic the value is (`mean`, `upper`, `lower`, `percentile`), empty when not stated. |
+| `measurement_group` | LitXBench group name and/or percentile (`p60`), joined with `;`. Together with the three columns above, it tells apart several values of one property for one material. |
 
 ### `distractors.csv` (one row per Europe PMC candidate, 450 rows)
 
@@ -72,7 +76,7 @@ Sensitivity, over the 169 candidates whose text was fetched (the search found 45
 
 - 19 gold papers, 403 ground-truth rows: table 164, none 113, quote 102, section 12, figure 12.
 - Distractors: 450 candidates, **150 kept**, 19 dropped as collision, 0 fetch errors, 281 not needed. The first build had 8 fetch errors (no cached XML, so HTTP failures after 4 attempts); they succeeded on the rerun from cache.
-- Quote located rate: 0.294. Only 29% of the 102 `quote` rows have a source string that appears word for word
+- Quote located rate: 0.333. Only 33% of the 102 `quote` rows have a source string that appears word for word
   (after collapsing whitespace) in the gold text. Most of the others are the annotator's own wording, so treat
   `quote` sources as hints, not as exact spans.
 
