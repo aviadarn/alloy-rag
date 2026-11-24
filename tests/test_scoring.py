@@ -61,6 +61,28 @@ def test_a_table_whose_caption_sits_below_it_is_the_table_chunk_before_the_capti
     assert locate_gold_chunks(question, {GOLD: paper}) == [f"{GOLD}::0000"]
 
 
+def test_the_caption_below_rule_is_not_used_when_a_table_starts_with_the_caption():
+    # Table 2 has its caption above it, and a later text chunk happens to start with "Table 2." as well.
+    paper = [
+        chunk(GOLD, 0, "Results", "Table 2. Strength.\n\n| Alloy | UTS |\n| A | 840 |", "table"),
+        chunk(GOLD, 1, "Results", "| Alloy | Al |\n| A | 10 |", "table"),
+        chunk(GOLD, 2, "Results", "Table 2. Strength, repeated in the text."),
+    ]
+    question = {"paper_id": GOLD, "source_type": "table", "source": "Table 2"}
+    assert locate_gold_chunks(question, {GOLD: paper}) == [f"{GOLD}::0000"]
+
+
+def test_the_caption_below_rule_never_takes_a_table_that_has_its_own_caption():
+    # Table 1 has its caption above it. The caption of table 2 was not joined to its table, so it starts a text
+    # chunk right after table 1. Table 1 is not table 2.
+    paper = [
+        chunk(GOLD, 0, "Results", "Table 1. Composition.\n\n| Alloy | Al |\n| A | 10 |", "table"),
+        chunk(GOLD, 1, "Results", "Table 2. Strength of the alloys.\n\nThe strength rises with Al."),
+    ]
+    question = {"paper_id": GOLD, "source_type": "table", "source": "Table 2"}
+    assert locate_gold_chunks(question, {GOLD: paper}) == []
+
+
 def test_a_figure_source_finds_the_chunk_with_the_caption_line_not_a_mention():
     assert locate("figure", "Figure 3b caption") == [f"{GOLD}::0002"]
     # Chunk 1 starts with "Figure 2 shows", which is a mention, and no chunk holds the Figure 2 caption.

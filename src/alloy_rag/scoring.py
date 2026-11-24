@@ -14,7 +14,7 @@ from itertools import pairwise
 
 from rapidfuzz import fuzz
 
-from alloy_rag.chunking import Chunk
+from alloy_rag.chunking import TABLE_CAPTION, Chunk
 from alloy_rag.units import to_gold_unit
 
 # D10: a value is right within 0.5 % of an exact gold value, or 2 % of an approximate one such as "~400".
@@ -87,19 +87,24 @@ def _table_chunks(source: str, chunks: list[Chunk]) -> list[Chunk]:
 
     The chunker joins a "Table N." caption to the table below it, so the table chunk starts with the caption. Some
     papers put the caption under the table instead. The caption then starts the next text chunk, and the table is
-    the chunk just before it.
+    the chunk just before it. That second rule is used only when no table chunk starts with the caption, and only
+    for a table chunk without a caption of its own.
     """
     number = _first_number(source)
     if number is None:
         return []
     caption = f"Table {number}."
     caption_above = [chunk for chunk in chunks if chunk.kind == "table" and chunk.body.startswith(caption)]
-    caption_below = [
+    if caption_above:
+        return caption_above
+    return [
         table
         for table, after in pairwise(chunks)
-        if table.kind == "table" and after.kind == "text" and after.body.startswith(caption)
+        if table.kind == "table"
+        and not TABLE_CAPTION.match(table.body)
+        and after.kind == "text"
+        and after.body.startswith(caption)
     ]
-    return caption_above + caption_below
 
 
 def _figure_chunks(source: str, chunks: list[Chunk]) -> list[Chunk]:
