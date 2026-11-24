@@ -74,3 +74,12 @@ def test_normalize_unit_only_rewrites_what_pint_cannot_read():
     assert normalize_unit("g/cm3") == "g/cm**3"
     assert normalize_unit("MJ m-2") == "MJ m**-2"
     assert normalize_unit("HV0.5") == "HV"
+
+
+@pytest.mark.parametrize("unit", ["V vs. Ag/AgCl", "V vs SCE", "V (SCE)", "V(Ag/AgCl)", "V (SHE)", "V (RHE)"])
+def test_a_reference_electrode_after_a_potential_is_dropped(unit):
+    assert to_gold_unit(-0.25, unit, "volt") == (pytest.approx(-0.25), OK)
+
+
+def test_a_potential_in_millivolts_against_a_reference_electrode_converts():
+    assert to_gold_unit(-250.0, "mV vs. SCE", "volt") == (pytest.approx(-0.25), OK)
