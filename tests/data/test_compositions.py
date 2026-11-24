@@ -1,6 +1,12 @@
 from pymatgen.core import Composition
 
-from alloy_rag.data.compositions import composition_key, display_formula, find_composition_keys
+from alloy_rag.data.compositions import (
+    atomic_fractions,
+    composition_key,
+    display_formula,
+    find_composition_keys,
+    find_compositions,
+)
 
 
 def test_key_is_order_and_style_invariant():
@@ -39,3 +45,16 @@ def test_find_unicode_subscripts():
 
 def test_mo_content_changes_key():
     assert composition_key("CoCrFeNi") != composition_key("CoCrFeNiMo0.2")
+
+
+def test_find_compositions_keeps_each_surface_form():
+    key = composition_key("CoCrFeNiMo0.2")
+    found = find_compositions("The CoCrFeNiMo0.2 HEA, then Co-Cr-Fe-Ni-Mo0.2 again, and CoO.")
+    assert found == [("CoCrFeNiMo0.2", key), ("Co-Cr-Fe-Ni-Mo0.2", key)]
+
+
+def test_atomic_fractions():
+    fractions = atomic_fractions("CoCrFeNiMo0.2")
+    assert set(fractions) == {"Co", "Cr", "Fe", "Ni", "Mo"}
+    assert abs(fractions["Mo"] - 0.2 / 4.2) < 1e-9
+    assert abs(sum(fractions.values()) - 1) < 1e-9

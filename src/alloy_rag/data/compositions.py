@@ -18,10 +18,14 @@ def composition_key(formula: str | Composition) -> str:
 
     Elements are sorted alphabetically, and each atomic fraction is rounded to 3 decimals.
     """
+    return "".join(f"{symbol}{frac:.3f}" for symbol, frac in sorted(atomic_fractions(formula).items()))
+
+
+def atomic_fractions(formula: str | Composition) -> dict[str, float]:
+    """Return each element's atomic fraction, for example {"Co": 0.238, ..., "Mo": 0.048} for CoCrFeNiMo0.2."""
     comp = formula if isinstance(formula, Composition) else _parse(formula)
     fractions = comp.fractional_composition
-    parts = sorted((el.symbol, fractions[el]) for el in fractions.elements)
-    return "".join(f"{symbol}{frac:.3f}" for symbol, frac in parts)
+    return {el.symbol: fractions[el] for el in fractions.elements}
 
 
 def display_formula(comp: Composition) -> str:
@@ -34,8 +38,14 @@ def display_formula(comp: Composition) -> str:
 
 
 def find_composition_keys(text: str) -> set[str]:
-    """Find alloy formulas in text and return their keys.
+    """Find alloy formulas in text and return their keys."""
+    return {key for _, key in find_compositions(text)}
 
+
+def find_compositions(text: str) -> list[tuple[str, str]]:
+    """Find alloy formulas in text and return (surface_form, key) for every match, repeats included.
+
+    The surface form is the formula as the text writes it, for example "Co-Cr-Fe-Ni-Mo0.2".
     Expects text already normalized by alloy_rag.data.text_format, so LaTeX
     subscripts such as "$_{0.2}$" are not handled here. Space-separated element
     lists such as "Co Cr Fe Ni" are deliberately unsupported, because they
@@ -45,7 +55,7 @@ def find_composition_keys(text: str) -> set[str]:
     parsed is skipped, so this function never raises on odd input.
     """
     text = text.translate(_SUBSCRIPTS)
-    keys: set[str] = set()
+    found: list[tuple[str, str]] = []
     for match in _CANDIDATE.finditer(text):
         token = match.group(0).strip("-")
         symbols = _SYMBOL.findall(token)
@@ -53,8 +63,8 @@ def find_composition_keys(text: str) -> set[str]:
             continue
         key = _safe_key(token)
         if key is not None:
-            keys.add(key)
-    return keys
+            found.append((token, key))
+    return found
 
 
 def _parse(formula: str) -> Composition:
