@@ -282,6 +282,22 @@ def test_an_answer_that_cites_only_another_paper_is_flagged_other_paper():
     assert score(a=answer(cited_chunk_ids=[]))["other_paper"] is False
 
 
+def test_a_wrong_answer_from_another_paper_is_counted_apart_and_is_still_wrong():
+    # The distractor's table gives 500 MPa. Accuracy is still measured against the gold paper.
+    from_other = score(a=answer(value=500.0, cited_chunk_ids=[f"{OTHER}::0001"]))
+    assert (from_other["correct"], from_other["other_paper"], from_other["wrong_other_paper"]) == (False, True, True)
+    # A right value that cites only another paper is right, so it is not a wrong other-paper answer.
+    right = score(a=answer(cited_chunk_ids=[f"{OTHER}::0001"]))
+    assert (right["correct"], right["other_paper"], right["wrong_other_paper"]) == (True, True, False)
+    # A wrong value from the gold paper is wrong, but not from another paper.
+    assert score(a=answer(value=777.0))["wrong_other_paper"] is False
+
+
+def test_other_paper_is_null_when_the_answer_gave_no_value():
+    result = score(a=answer(value=None, unit=None, cited_chunk_ids=[], not_found=True))
+    assert (result["other_paper"], result["wrong_other_paper"]) == (None, None)
+
+
 def test_saying_not_found_to_an_answerable_question_is_a_false_abstain():
     result = score(a=answer(value=None, unit=None, cited_chunk_ids=[], not_found=True))
     assert (result["correct"], result["abstained"], result["false_abstain"]) == (False, True, True)
@@ -347,7 +363,8 @@ def answered(qid: str, answerable: bool = True, split: str = "dev", **fields) ->
         "correct": False,
         "wrong_state": False,
         "citation_ok": None,
-        "other_paper": False,
+        "other_paper": None,
+        "wrong_other_paper": None,
         "abstained": False,
         "false_abstain": False,
         "refusal": False,
@@ -359,24 +376,28 @@ def answered(qid: str, answerable: bool = True, split: str = "dev", **fields) ->
 
 
 def test_the_summary_splits_answer_metrics_by_answerable_and_by_split():
+    with_value = {"citation_ok": True, "other_paper": False, "wrong_other_paper": False}
     rows = [
-        answered("a", correct=True, citation_ok=True),
-        answered("b", wrong_state=True, citation_ok=False, other_paper=True),
+        answered("a", **with_value, correct=True),
+        answered("b", **with_value | {"other_paper": True, "wrong_other_paper": True}, wrong_state=True),
         answered("c", abstained=True, false_abstain=True),
         answered("d", refusal=True),
         answered("u1", answerable=False, correct=True, abstained=True),
         answered("u2", answerable=False, error=True),
+        answered("u3", answerable=False, **with_value | {"other_paper": True}),
         answered("t", split="test", correct=True),
     ]
     summary = summarize(rows)
     dev = summary["dev"]
-    assert (dev["n"], dev["n_answerable"], dev["n_unanswerable"]) == (6, 4, 2)
+    assert (dev["n"], dev["n_answerable"], dev["n_unanswerable"]) == (7, 4, 3)
     assert dev["accuracy"] == 0.25
     assert dev["wrong_state_rate"] == 0.25
     assert dev["false_abstain_rate"] == 0.25
-    assert dev["abstention_accuracy"] == 0.5
-    assert dev["citation_ok_rate"] == 0.5  # over the two answers that gave a value
-    assert dev["other_paper_rate"] == pytest.approx(1 / 6)
+    assert dev["abstention_accuracy"] == pytest.approx(1 / 3)
+    assert dev["citation_ok_rate"] == 1.0  # over the three answers that gave a value
+    # Other paper: over the answerable questions that got a value (a and b), so u3 does not count.
+    assert dev["other_paper_rate"] == 0.5
+    assert dev["wrong_other_paper_rate"] == 0.5
     assert (dev["refusals"], dev["errors"]) == (1, 1)
     assert summary["test"]["accuracy"] == 1.0
 

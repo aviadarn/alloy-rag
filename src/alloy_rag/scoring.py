@@ -214,11 +214,14 @@ def _answer_scores(question: dict, answer: dict, chunks_by_id: dict[str, Chunk])
         correct = abstained
     cited_ids = answer["cited_chunk_ids"]
     cited = [chunks_by_id[cid] for cid in cited_ids if cid in chunks_by_id]
+    other_paper = None if value is None else _cites_only_other_papers(cited_ids, question["paper_id"])
     return {
         "correct": correct,
         "wrong_state": answerable and not correct and _is_sibling_value(converted, question),
         "citation_ok": None if value is None else any(_holds_number(chunk.body, value) for chunk in cited),
-        "other_paper": bool(cited_ids) and all(_paper_of(cid) != question["paper_id"] for cid in cited_ids),
+        "other_paper": other_paper,
+        # A wrong answer taken from another paper, such as a distractor that reports the same alloy.
+        "wrong_other_paper": None if value is None else answerable and not correct and other_paper,
         "abstained": abstained,
         "false_abstain": answerable and abstained,
         "refusal": answer.get("stop_reason") == "refusal",
@@ -262,6 +265,11 @@ def _numbers_in(text: str) -> set[float]:
     return numbers
 
 
+def _cites_only_other_papers(cited_ids: list[str], gold_paper_id: str) -> bool:
+    """True when the answer cites at least one chunk, and every cited chunk comes from a paper other than the gold one."""
+    return bool(cited_ids) and all(_paper_of(cid) != gold_paper_id for cid in cited_ids)
+
+
 def _paper_of(chunk_id: str) -> str:
     """The paper id in a chunk id, which chunking writes as "<paper_id>::<number>"."""
     return chunk_id.rsplit("::", 1)[0]
@@ -297,9 +305,10 @@ def summary_metrics(rows: list[dict]) -> dict:
 
     Retrieval: gold_chunk_found_rate is over answerable questions (an unanswerable one has no gold chunk), and
     hit@k is over the questions whose gold chunk was located.
-    Answers: accuracy, wrong_state_rate and false_abstain_rate are over answerable questions;
-    abstention_accuracy is the share of unanswerable questions answered "not found"; citation_ok_rate is over the
-    answers that gave a value; other_paper_rate is over all answered questions.
+    Answers: accuracy, wrong_state_rate and false_abstain_rate are over answerable questions.
+    abstention_accuracy is the share of unanswerable questions answered "not found". citation_ok_rate is over the
+    answers that gave a value. other_paper_rate and wrong_other_paper_rate are over the answerable questions whose
+    answer gave a value (their fields are null without one).
     """
     answerable = [row for row in rows if row["answerable"]]
     unanswerable = [row for row in rows if not row["answerable"]]
@@ -312,7 +321,8 @@ def summary_metrics(rows: list[dict]) -> dict:
         "accuracy": _rate(answerable, "correct"),
         "wrong_state_rate": _rate(answerable, "wrong_state"),
         "citation_ok_rate": _rate(rows, "citation_ok"),
-        "other_paper_rate": _rate(rows, "other_paper"),
+        "other_paper_rate": _rate(answerable, "other_paper"),
+        "wrong_other_paper_rate": _rate(answerable, "wrong_other_paper"),
         "abstention_accuracy": _rate(unanswerable, "correct"),
         "false_abstain_rate": _rate(answerable, "false_abstain"),
         "refusals": _count(rows, "refusal"),

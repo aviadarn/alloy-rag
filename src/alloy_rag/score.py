@@ -34,6 +34,7 @@ RUN_METRICS = [
     "wrong_state_rate",
     "citation_ok_rate",
     "other_paper_rate",
+    "wrong_other_paper_rate",
     "abstention_accuracy",
     "false_abstain_rate",
     "refusals",
