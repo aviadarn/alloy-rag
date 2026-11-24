@@ -81,7 +81,7 @@ def test_condition_columns_default_empty():
 def test_ambiguity_mostly_resolved():
     groups = defaultdict(list)
     for r in build_ground_truth():
-        groups[(r.material_id, r.property, condition_key(r))].append(r)
+        groups[(r.material_id, r.config_name, r.property, condition_key(r))].append(r)
     ambiguous = {k: [r.value_raw for r in v] for k, v in groups.items() if len(v) > 1}
     print(ambiguous)
     assert len(ambiguous) <= 3, ambiguous
