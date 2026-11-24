@@ -7,6 +7,7 @@ as its question is done, so a crash keeps the finished work, and a rerun with th
 """
 
 import argparse
+import hashlib
 import json
 import subprocess
 from datetime import datetime
@@ -16,9 +17,9 @@ import anthropic
 
 from alloy_rag.answer import MODEL, USD_PER_MILLION_INPUT_TOKENS, USD_PER_MILLION_OUTPUT_TOKENS, answer_question
 from alloy_rag.chunking import Chunk, load_corpus
-from alloy_rag.retrieval import BM25Retriever
+from alloy_rag.retrieval import BM25Retriever, Retriever
 
-# A rerun that resumes a run must keep these, or answers.jsonl would mix two different runs.
+# A rerun that resumes a run must keep these and the same data files, or answers.jsonl would mix two runs.
 SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort")
 
 
@@ -78,7 +79,7 @@ def load_questions(path: Path, split: str, limit: int | None) -> list[dict]:
     return in_split if limit is None else in_split[:limit]
 
 
-def question_line(record: dict, retriever: BM25Retriever, k: int, client, effort: str) -> dict:
+def question_line(record: dict, retriever: Retriever, k: int, client, effort: str) -> dict:
     """Retrieve k chunks for one question and, when a client is given, answer it from them.
 
     Only the question text goes to the retriever and the answer model. The gold value in the record never does.
@@ -134,6 +135,7 @@ def format_summary(summary: dict, args: argparse.Namespace) -> str:
 def _config(args: argparse.Namespace, chunks: list[Chunk]) -> dict:
     return {
         "args": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
+        "data_sha256": _data_fingerprint(args.data),
         "git_commit": _git_commit(),
         "corpus": {
             "papers": len({chunk.paper_id for chunk in chunks}),
@@ -148,10 +150,21 @@ def _check_same_settings(config_path: Path, config: dict) -> None:
     """Stop when this run_id already exists with other settings. A rerun resumes the run, so it must match."""
     if not config_path.exists():
         return
-    old = json.loads(config_path.read_text(encoding="utf-8"))["args"]
-    changed = [name for name in SETTINGS_THAT_CHANGE_ANSWERS if old[name] != config["args"][name]]
+    old = json.loads(config_path.read_text(encoding="utf-8"))
+    changed = [name for name in SETTINGS_THAT_CHANGE_ANSWERS if old["args"][name] != config["args"][name]]
+    if old.get("data_sha256") != config["data_sha256"]:
+        changed.append("data files")
     if changed:
         raise SystemExit(f"run {config['args']['run_id']} exists with other {', '.join(changed)}; use a new --run-id")
+
+
+def _data_fingerprint(data_dir: Path) -> str:
+    """A short hash of questions.jsonl and every paper, so a run records exactly which data it saw."""
+    digest = hashlib.sha256()
+    for path in [data_dir / "questions.jsonl", *sorted((data_dir / "papers").glob("*/*.md"))]:
+        digest.update(path.relative_to(data_dir).as_posix().encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
 
 
 def _git_commit() -> str:

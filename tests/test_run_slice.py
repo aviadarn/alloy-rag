@@ -135,6 +135,18 @@ def test_a_rerun_with_other_settings_is_refused(data_dir):
         run(parse_args(args_for(data_dir, "--run-id", "fixed") + ["--k", "3"]))
 
 
+def test_a_rerun_over_changed_data_is_refused(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "same-args")))
+    config = json.loads((data_dir.parent / "runs" / "same-args" / "config.json").read_text(encoding="utf-8"))
+    assert len(config["data_sha256"]) == 16
+
+    # The same qids with a reworded question: resuming would keep answers to the old wording.
+    questions = data_dir / "questions.jsonl"
+    questions.write_text(questions.read_text(encoding="utf-8").replace("Vickers hardness", "hardness"), "utf-8")
+    with pytest.raises(SystemExit, match="data"):
+        run(parse_args(args_for(data_dir, "--run-id", "same-args")))
+
+
 # --- with the answer model ---
 
 
