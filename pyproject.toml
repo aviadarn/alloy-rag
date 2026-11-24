@@ -13,6 +13,7 @@ dependencies = [
     "anthropic>=2.13.0",
     "pydantic>=2.14.4",
     "pymatgen>=2026.10.24",
+    "sentence-transformers>=6.3.0",
 ]
 
 [project.scripts]
