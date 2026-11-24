@@ -19,7 +19,7 @@ from pathlib import Path
 from alloy_rag.chunking import Chunk, load_corpus
 
 # The hash of questions.jsonl and the papers that run_slice records in config.json, to check a run's data.
-from alloy_rag.run_slice import _data_fingerprint
+from alloy_rag.run_slice import data_fingerprint
 from alloy_rag.scoring import locate_gold_chunks, score_answer, summarize, summarize_by_source_type
 
 # D12: the highest closed-book accuracy on answerable dev questions that passes without a warning.
@@ -96,7 +96,7 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
         scored.append(score_answer(question, line, chunks_by_id, gold_chunk_ids, run_k))
 
     summary = run_summary(run_dir, config, scored)
-    if config.get("data_sha256") != _data_fingerprint(data_dir):
+    if config.get("data_sha256") != data_fingerprint(data_dir):
         summary["warnings"].append(f"the data files changed since run {summary['run']}: scores may not match it")
     _write_lines(scored, run_dir / "scores.jsonl")
     _write_json(summary, run_dir / "summary.json")

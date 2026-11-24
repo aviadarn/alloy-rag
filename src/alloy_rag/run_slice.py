@@ -160,7 +160,7 @@ def format_summary(summary: dict, args: argparse.Namespace) -> str:
 def _config(args: argparse.Namespace, chunks: list[Chunk]) -> dict:
     return {
         "args": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
-        "data_sha256": _data_fingerprint(args.data),
+        "data_sha256": data_fingerprint(args.data),
         "code_sha256": _code_fingerprint(),
         "git_commit": _git_commit(),
         "corpus": {
@@ -187,7 +187,7 @@ def _check_same_settings(config_path: Path, config: dict) -> None:
         raise SystemExit(f"run {config['args']['run_id']} exists with other {', '.join(changed)}; use a new --run-id")
 
 
-def _data_fingerprint(data_dir: Path) -> str:
+def data_fingerprint(data_dir: Path) -> str:
     """A short hash of questions.jsonl and every paper, so a run records exactly which data it saw."""
     digest = hashlib.sha256()
     for path in [data_dir / "questions.jsonl", *sorted((data_dir / "papers").glob("*/*.md"))]:

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from alloy_rag.run_slice import _data_fingerprint
+from alloy_rag.run_slice import data_fingerprint
 from alloy_rag.score import closed_book_warning, main
 
 GOLD_A = """## Annealing of CoCrFeNiMo0.2
@@ -106,7 +106,7 @@ def make_run(
     run_dir = data_dir.parent / "runs" / run_id
     run_dir.mkdir(parents=True)
     args = {"run_id": run_id, "split": "dev", "k": k} | ({"retriever": retriever} if retriever else {})
-    config = {"args": args, "data_sha256": _data_fingerprint(data_dir)}
+    config = {"args": args, "data_sha256": data_fingerprint(data_dir)}
     (run_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (run_dir / "answers.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
     (run_dir / "cost.json").write_text(json.dumps({"est_usd": est_usd}), encoding="utf-8")
