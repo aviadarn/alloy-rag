@@ -62,6 +62,33 @@ def test_a_table_glued_to_text_without_a_blank_line_is_still_split_from_it():
     assert chunks[1].body == TABLE
 
 
+def test_a_caption_below_the_table_joins_it_and_comes_first():
+    chunks = chunk_paper("p", paper(f"## {TITLE}", "Before.", TABLE, CAPTION, "After."))
+    assert [c.kind for c in chunks] == ["text", "table", "text"]
+    assert chunks[1].body == CAPTION + "\n\n" + TABLE
+    assert "After." == chunks[2].body and CAPTION not in chunks[2].body
+
+
+def test_other_caption_forms_are_recognised_above_and_below_the_table():
+    for caption in ("Table1. Hardness values.", "TABLE 1: Hardness values.", "Table 1 The hardness values."):
+        above = chunk_paper("p", paper(f"## {TITLE}", caption, TABLE))
+        below = chunk_paper("p", paper(f"## {TITLE}", TABLE, caption))
+        assert [c.body for c in above] == [caption + "\n\n" + TABLE]
+        assert [c.body for c in below] == [caption + "\n\n" + TABLE]
+
+
+def test_a_caption_between_two_tables_goes_to_the_table_below_it():
+    second = "Table 3. Hardness at room temperature."
+    chunks = chunk_paper("p", paper(f"## {TITLE}", CAPTION, TABLE, second, TABLE))
+    assert [c.body for c in chunks] == [CAPTION + "\n\n" + TABLE, second + "\n\n" + TABLE]
+
+
+def test_a_sentence_that_only_starts_with_table_is_not_a_caption():
+    chunks = chunk_paper("p", paper(f"## {TITLE}", TABLE, "Tables 2 and 3 list the results."))
+    assert [c.kind for c in chunks] == ["table", "text"]
+    assert chunks[0].body == TABLE
+
+
 # --- packing text ---
 
 
