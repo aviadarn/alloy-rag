@@ -266,6 +266,7 @@ def _holds_number(text: str, value: float) -> bool:
 
 
 def _numbers_in(text: str) -> set[float]:
+    """Every number written in the text, read as WRITTEN_NUMBER describes."""
     numbers = set()
     for match in WRITTEN_NUMBER.finditer(text):
         if match["mantissa"]:
@@ -315,7 +316,7 @@ def summary_metrics(rows: list[dict]) -> dict:
     """Every metric for one group of scored rows. A metric is None when no row in the group has its field.
 
     Retrieval: gold_chunk_found_rate is over answerable questions (an unanswerable one has no gold chunk), and
-    hit@k is over the questions whose gold chunk was located.
+    hit@k is over the questions where it could be measured: the gold chunk was located, and k is within the run's k.
     Answers: accuracy, wrong_state_rate and false_abstain_rate are over answerable questions.
     abstention_accuracy is the share of unanswerable questions answered "not found". citation_ok_rate is over the
     answers that gave a value. other_paper_rate and wrong_other_paper_rate are over the answerable questions whose
