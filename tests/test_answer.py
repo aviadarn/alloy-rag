@@ -1,0 +1,189 @@
+from types import SimpleNamespace
+
+import anthropic
+import httpx
+import pytest
+
+from alloy_rag.answer import MODEL, Answer, answer_question, build_prompt
+from alloy_rag.chunking import Chunk
+
+QUESTION = "What is the ultimate tensile strength of Al10Co25Cr8Fe15Ni36Ti6 after annealing at 900 °C for 50 h?"
+HEADER = "[Paper: Precipitate Strengthened Al10Co25Cr8Fe15Ni36Ti6 | Section: 3.2. Bridgman Process]"
+CHUNKS = [
+    Chunk("doi_x::0007", "doi_x", "3.2. Bridgman Process", "table", HEADER, "Table 2. UTS.\n\n| 700 °C | 840 ± 1 |"),
+    Chunk("doi_x::0008", "doi_x", "3.2. Bridgman Process", "text", HEADER, "DS samples scattered much less."),
+]
+GOOD = Answer(value=840.0, unit="MPa", cited_chunk_ids=["doi_x::0007"], not_found=False)
+
+
+class FakeMessages:
+    """Stands in for client.messages: returns or raises the given replies in order, and records every call."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def parse(self, **kwargs):
+        self.calls.append(kwargs)
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+
+class FakeClient:
+    def __init__(self, replies):
+        self.messages = FakeMessages(replies)
+
+
+def reply(answer: Answer | None, stop_reason: str = "end_turn"):
+    usage = SimpleNamespace(input_tokens=3000, output_tokens=40)
+    return SimpleNamespace(model=MODEL, stop_reason=stop_reason, parsed_output=answer, usage=usage)
+
+
+def validation_error():
+    """What messages.parse raises when the reply text is not valid JSON, for example a reply cut off mid-answer."""
+    with pytest.raises(Exception) as caught:
+        Answer.model_validate_json('{"value": 84')
+    return caught.value
+
+
+REQUEST = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+
+
+def status_error(error_class, status: int):
+    return error_class("error", response=httpx.Response(status, request=REQUEST), body=None)
+
+
+# --- the prompt ---
+
+
+def test_the_prompt_labels_every_chunk_with_its_id_and_shows_its_index_text():
+    prompt = build_prompt(QUESTION, CHUNKS)
+    assert QUESTION in prompt
+    for chunk in CHUNKS:
+        assert f'<excerpt id="{chunk.chunk_id}">\n{chunk.index_text}\n</excerpt>' in prompt
+    # The excerpts come first and the question after them.
+    assert prompt.index(CHUNKS[-1].chunk_id) < prompt.index(QUESTION)
+
+
+# --- a good answer ---
+
+
+def test_a_good_parse_gives_the_answer_the_model_and_the_tokens():
+    client = FakeClient([reply(GOOD)])
+    result = answer_question(client, QUESTION, CHUNKS)
+    assert result == {
+        "value": 840.0,
+        "unit": "MPa",
+        "cited_chunk_ids": ["doi_x::0007"],
+        "not_found": False,
+        "dropped_cited_ids": [],
+        "model": "claude-opus-5-5",
+        "input_tokens": 3000,
+        "output_tokens": 40,
+        "stop_reason": "end_turn",
+        "error": None,
+    }
+
+
+def test_the_call_uses_the_fixed_model_structured_output_and_the_given_effort():
+    client = FakeClient([reply(GOOD), reply(GOOD)])
+    answer_question(client, QUESTION, CHUNKS)
+    answer_question(client, QUESTION, CHUNKS, effort="medium")
+    low, medium = client.messages.calls
+    assert low["model"] == MODEL == "claude-opus-5-5"
+    assert low["max_tokens"] == 2000
+    assert low["output_format"] is Answer
+    assert low["output_config"] == {"effort": "low"}
+    assert medium["output_config"] == {"effort": "medium"}
+    assert low["messages"] == [{"role": "user", "content": build_prompt(QUESTION, CHUNKS)}]
+    # No sampling or thinking settings, and no server-side fallback to another model.
+    assert set(low) == {"model", "max_tokens", "output_format", "output_config", "messages"}
+
+
+def test_a_not_found_answer_is_kept_as_the_model_gave_it():
+    nothing = Answer(value=None, unit=None, cited_chunk_ids=[], not_found=True)
+    result = answer_question(FakeClient([reply(nothing)]), QUESTION, CHUNKS)
+    assert (result["value"], result["not_found"], result["error"]) == (None, True, None)
+
+
+def test_a_cited_id_that_was_not_given_is_dropped_and_recorded():
+    invented = GOOD.model_copy(update={"cited_chunk_ids": ["doi_x::0007", "doi_x::9999", "other::0001"]})
+    result = answer_question(FakeClient([reply(invented)]), QUESTION, CHUNKS)
+    assert result["cited_chunk_ids"] == ["doi_x::0007"]
+    assert result["dropped_cited_ids"] == ["doi_x::9999", "other::0001"]
+    assert result["value"] == 840.0
+
+
+# --- refusals and failures ---
+
+
+def test_a_refusal_gives_a_null_answer_with_stop_reason_refusal_and_no_retry():
+    client = FakeClient([reply(None, stop_reason="refusal")])
+    result = answer_question(client, QUESTION, CHUNKS)
+    assert len(client.messages.calls) == 1
+    assert result["stop_reason"] == "refusal"
+    assert (result["value"], result["unit"], result["cited_chunk_ids"], result["not_found"]) == (None, None, [], None)
+    assert result["error"] is None
+    assert result["input_tokens"] == 3000
+
+
+def test_a_validation_error_is_retried_once_and_the_second_answer_is_kept():
+    client = FakeClient([validation_error(), reply(GOOD)])
+    result = answer_question(client, QUESTION, CHUNKS)
+    assert len(client.messages.calls) == 2
+    assert result["value"] == 840.0
+    assert result["error"] is None
+
+
+def test_two_validation_errors_give_a_null_answer_and_say_why():
+    client = FakeClient([validation_error(), validation_error()])
+    result = answer_question(client, QUESTION, CHUNKS)
+    assert len(client.messages.calls) == 2
+    assert result["value"] is None and result["not_found"] is None
+    assert result["error"].startswith("ValidationError")
+    assert result["stop_reason"] is None
+
+
+def test_a_reply_with_no_answer_in_it_is_retried_then_recorded():
+    # With thinking on, a reply can stop at max_tokens before any text, so parse finds nothing to validate.
+    client = FakeClient([reply(None, stop_reason="max_tokens"), reply(None, stop_reason="max_tokens")])
+    result = answer_question(client, QUESTION, CHUNKS)
+    assert len(client.messages.calls) == 2
+    assert result["value"] is None
+    assert result["stop_reason"] == "max_tokens"
+    assert "max_tokens" in result["error"]
+    assert result["input_tokens"] == 6000
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        anthropic.APIConnectionError(request=REQUEST),
+        status_error(anthropic.RateLimitError, 429),
+        status_error(anthropic.InternalServerError, 529),
+    ],
+)
+def test_a_retryable_api_error_is_retried_once_and_then_recorded(error):
+    assert answer_question(FakeClient([error, reply(GOOD)]), QUESTION, CHUNKS)["value"] == 840.0
+
+    result = answer_question(FakeClient([error, error]), QUESTION, CHUNKS)
+    assert result["value"] is None
+    assert result["error"].startswith(type(error).__name__)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        status_error(anthropic.AuthenticationError, 401),
+        status_error(anthropic.PermissionDeniedError, 403),
+        status_error(anthropic.BadRequestError, 400),
+        status_error(anthropic.NotFoundError, 404),  # a wrong model name would fail every question too
+    ],
+)
+def test_an_error_that_would_fail_every_question_stops_the_run(error):
+    client = FakeClient([error, reply(GOOD)])
+    with pytest.raises(type(error)):
+        answer_question(client, QUESTION, CHUNKS)
+    assert len(client.messages.calls) == 1

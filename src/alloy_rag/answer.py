@@ -1,0 +1,138 @@
+"""The answer step: show the model the retrieved chunks and ask for one value as structured output.
+
+The answer model is fixed, because the evaluation compares retrievers and must not change the reader underneath them.
+So there is no fallback to another model. A refusal is kept as stop_reason "refusal" with a null answer, and
+counted on its own.
+"""
+
+import anthropic
+from pydantic import BaseModel, ValidationError
+
+from alloy_rag.chunking import Chunk
+
+MODEL = "claude-opus-5-5"
+MAX_TOKENS = 2000
+MAX_ATTEMPTS = 2
+MAX_ERROR_CHARS = 300
+USD_PER_MILLION_INPUT_TOKENS = 4.0
+USD_PER_MILLION_OUTPUT_TOKENS = 20.0
+# The statuses the Anthropic SDK itself retries: timeout, conflict, rate limit and server errors.
+RETRYABLE_STATUSES = {408, 409, 429}
+
+RULES = [
+    "Answer from these excerpts only.",
+    "- The value must be for exactly the alloy, processing history and test conditions in the question.",
+    "  A value for another alloy, another processing state or another test temperature is not the answer.",
+    "- Give the value as one number, with its unit as the paper writes it (for example MPa, GPa, HV or %).",
+    "  For a value with an uncertainty, such as 840 ± 1, give the central value.",
+    "- In cited_chunk_ids, list the ids of the excerpts that hold the value.",
+    "- If the excerpts do not give this value, set not_found to true, value and unit to null, and cite nothing.",
+]
+
+
+class Answer(BaseModel):
+    """The structured output we ask the model for."""
+
+    value: float | None
+    unit: str | None
+    cited_chunk_ids: list[str]
+    not_found: bool
+
+
+def build_prompt(question: str, chunks: list[Chunk]) -> str:
+    """The answer request: every chunk labelled with its chunk_id, then the question and the rules.
+
+    It is built from the question text and the chunks only, so a gold value has no way in.
+    """
+    excerpts = "\n\n".join(f'<excerpt id="{chunk.chunk_id}">\n{chunk.index_text}\n</excerpt>' for chunk in chunks)
+    return "\n".join(
+        [
+            "Below are excerpts from scientific papers about alloys. Each one starts with its paper and section.",
+            "",
+            excerpts,
+            "",
+            f"Question: {question}",
+            "",
+            *RULES,
+        ]
+    )
+
+
+def answer_question(client, question: str, chunks: list[Chunk], effort: str = "low") -> dict:
+    """Ask the answer model one question about the given chunks, and return a flat record for answers.jsonl.
+
+    The record holds the answer (value, unit, cited_chunk_ids, not_found), the cited ids that were dropped because
+    they were not among the chunks, the model, the tokens summed over all calls, the stop_reason and an error.
+
+    A ValidationError (the reply was not valid JSON) and a retryable API error are tried once more. If the second
+    call fails as well, the record keeps the error and a null answer. A null answer has not_found as None, so it is
+    never mistaken for the model saying "not found". Any other API error, such as a bad key, a bad request or a
+    wrong model name, would fail every question, so it is raised and stops the run.
+    """
+    record = _null_record()
+    for _ in range(MAX_ATTEMPTS):
+        try:
+            response = client.messages.parse(
+                model=MODEL,
+                max_tokens=MAX_TOKENS,
+                output_config={"effort": effort},
+                output_format=Answer,
+                messages=[{"role": "user", "content": build_prompt(question, chunks)}],
+            )
+        except (ValidationError, anthropic.APIError) as error:
+            if isinstance(error, anthropic.APIError) and not _is_retryable(error):
+                raise
+            record.update(stop_reason=None, error=_describe(error))
+            continue
+        record["model"] = response.model
+        record["input_tokens"] += response.usage.input_tokens
+        record["output_tokens"] += response.usage.output_tokens
+        record["stop_reason"] = response.stop_reason
+        if response.stop_reason == "refusal":
+            return {**record, "error": None}
+        if response.parsed_output is None:
+            # With thinking on, a reply can hit max_tokens before it writes any text, so there is nothing to parse.
+            record["error"] = f"the reply held no answer (stop_reason {response.stop_reason})"
+            continue
+        return {**record, **_answer_fields(response.parsed_output, chunks), "error": None}
+    return record
+
+
+def _null_record() -> dict:
+    return {
+        "value": None,
+        "unit": None,
+        "cited_chunk_ids": [],
+        "not_found": None,
+        "dropped_cited_ids": [],
+        "model": MODEL,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "stop_reason": None,
+        "error": None,
+    }
+
+
+def _answer_fields(answer: Answer, chunks: list[Chunk]) -> dict:
+    """The model's answer, keeping only the cited ids that were really among the given chunks."""
+    given = {chunk.chunk_id for chunk in chunks}
+    return {
+        "value": answer.value,
+        "unit": answer.unit,
+        "cited_chunk_ids": [cid for cid in answer.cited_chunk_ids if cid in given],
+        "not_found": answer.not_found,
+        "dropped_cited_ids": [cid for cid in answer.cited_chunk_ids if cid not in given],
+    }
+
+
+def _is_retryable(error: anthropic.APIError) -> bool:
+    """A dropped connection, a timeout, a rate limit or a server error may pass on a second try."""
+    if isinstance(error, anthropic.APIConnectionError):
+        return True
+    return isinstance(error, anthropic.APIStatusError) and (
+        error.status_code in RETRYABLE_STATUSES or error.status_code >= 500
+    )
+
+
+def _describe(error: Exception) -> str:
+    return f"{type(error).__name__}: {' '.join(str(error).split())}"[:MAX_ERROR_CHARS]
