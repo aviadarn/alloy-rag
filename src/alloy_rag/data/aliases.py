@@ -20,7 +20,7 @@ HAND_ALIASES: dict[tuple[str, str], str] = {
 
 # Patterns that find a word-named gold alloy in any paper, keyed by composition key. A distractor that writes
 # "Q235 steel" five times studies that steel, just like one that writes a gold formula five times, so the
-# collision rule counts these matches as mentions of the alloy.
+# collision rule and the question field distractor_alloy_mentions count these matches as mentions of the alloy.
 # Only names that mean one alloy everywhere are listed. "CoCrFeNi + 10 wt.% WC" is not: other papers write
 # other CoCrFeNi and WC mixes. "sample C3" is not either: every paper has its own sample names.
 ALIAS_PATTERNS: dict[str, re.Pattern[str]] = {

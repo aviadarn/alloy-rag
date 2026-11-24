@@ -16,6 +16,7 @@ from alloy_rag.data.ground_truth import build_ground_truth
 from alloy_rag.questions import (
     assign_split,
     build_question_records,
+    count_distractor_mentions,
     count_summary,
     split_papers,
     write_dropped_csv,
@@ -36,6 +37,11 @@ def main(argv: list[str] | None = None) -> None:
     records, dropped = build_question_records(rows, seed=args.seed)
     dev_paper_ids, seed_used = split_papers({row.paper_id for row in rows}, records, seed=args.seed)
     assign_split(records, dev_paper_ids)
+    # The distractor papers exist after build-data. Without them the mention counts stay null.
+    distractor_dir = out / "papers" / "distractors"
+    if distractor_dir.exists():
+        texts = [path.read_text(encoding="utf-8") for path in sorted(distractor_dir.glob("*.md"))]
+        count_distractor_mentions(records, texts)
 
     cost = None
     if args.llm:
@@ -89,6 +95,7 @@ def format_summary(meta: dict) -> str:
         f"  dropped: {_join_counts(counts['dropped'])}",
         f"  wording: {_join_counts(counts['wording'])}",
         f"  alloy names: {_join_counts(counts['alloy_name_source'])}",
+        f"  distractor papers that mention the alloy (papers: questions): {_mention_counts(counts)}",
         f"  dev papers: {', '.join(meta['dev_paper_ids'])}",
     ]
     if meta["cost"] is not None:
@@ -102,6 +109,13 @@ def format_summary(meta: dict) -> str:
 
 def _join_counts(counts: dict) -> str:
     return ", ".join(f"{name} {n}" for name, n in counts.items())
+
+
+def _mention_counts(counts: dict) -> str:
+    mentions = counts["distractor_alloy_mentions"]
+    if mentions is None:
+        return "not counted (no distractor papers)"
+    return ", ".join(f"{papers}: {n}" for papers, n in mentions.items())
 
 
 if __name__ == "__main__":

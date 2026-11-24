@@ -17,8 +17,14 @@ from pathlib import Path
 from litxbench.core.utils import load_transcribed_paper_text_only
 from pymatgen.core import Composition
 
-from alloy_rag.data.aliases import HAND_ALIASES
-from alloy_rag.data.compositions import atomic_fractions, composition_key, display_formula, find_compositions
+from alloy_rag.data.aliases import ALIAS_PATTERNS, HAND_ALIASES
+from alloy_rag.data.compositions import (
+    atomic_fractions,
+    composition_key,
+    display_formula,
+    find_composition_keys,
+    find_compositions,
+)
 from alloy_rag.data.ground_truth import GroundTruthRow
 from alloy_rag.data.text_format import normalize_markdown
 
@@ -393,6 +399,7 @@ def _answerable_record(row: GroundTruthRow, lookup: _Lookup) -> dict:
         "wording": "template",
         "wording_note": "",  # why an LLM attempt failed, if one did; see wording.py
         "unanswerable_kind": "",
+        "distractor_alloy_mentions": None,  # filled by count_distractor_mentions when the distractors exist
     }
     record["question"] = template_question(record)
     return record
@@ -431,8 +438,10 @@ def _unanswerable_records(kept: list[GroundTruthRow], n: int, rng: random.Random
     """Make n questions that look real but have no answer: half move a process temperature, half swap the property.
 
     Each one starts from a real question and changes one thing. Its material_id keeps the material it was made
-    from, so it can be traced. Every gold alloy appears in only one paper, so "not in this paper" also means
-    "not in the corpus".
+    from, so it can be traced. The gold paper has no answer to the changed question. The distractor papers are
+    not checked: the collision rule only drops a paper that mentions a gold alloy 5 or more times, so a gold
+    alloy can still appear in a few distractors (the distractor_alloy_mentions field counts them). Such a paper
+    normally describes the alloy in another state, but it could, rarely, hold an answer to a made-up question.
     """
     n_shift = n // 2
     shifted = _temperature_shift_records(kept, n_shift, rng, lookup)
@@ -584,6 +593,30 @@ def _events(row: GroundTruthRow) -> list[dict]:
     return json.loads(row.process_events_json)
 
 
+# --- Gold alloys in the distractor papers ---
+
+
+def count_distractor_mentions(records: list[dict], distractor_texts: list[str]) -> None:
+    """Set each record's distractor_alloy_mentions: the number of distractor papers that mention its alloy.
+
+    A paper mentions the alloy when its text holds a formula with the same composition key, or a match of the
+    alloy's name pattern in ALIAS_PATTERNS (for "Q235" and "Inconel 718", which their papers write in words).
+    The collision rule keeps a paper that mentions a gold alloy fewer than 5 times, so this count is often not 0.
+    A question with a count above 0 can find text about its alloy outside its own paper.
+    """
+    keys_per_paper = [find_composition_keys(text) for text in distractor_texts]
+    counts: dict[str, int] = {}
+    for record in records:
+        key = composition_key(record["composition_formula"])
+        if key not in counts:
+            pattern = ALIAS_PATTERNS.get(key)
+            counts[key] = sum(
+                key in keys or (pattern is not None and pattern.search(text) is not None)
+                for keys, text in zip(keys_per_paper, distractor_texts, strict=True)
+            )
+        record["distractor_alloy_mentions"] = counts[key]
+
+
 # --- Dev and test split ---
 
 
@@ -626,6 +659,9 @@ def count_summary(records: list[dict], dropped: list[dict]) -> dict:
     summary["dropped"] = {"ambiguous": reasons["ambiguous"], "no_process": reasons["no_process"]}
     summary["wording"] = dict(Counter(r["wording"] for r in records))
     summary["alloy_name_source"] = dict(Counter(r["alloy_name_source"] for r in records))
+    # How many questions have their alloy mentioned in 0, 1, 2, ... distractor papers. None when not counted.
+    mentions = [r["distractor_alloy_mentions"] for r in records]
+    summary["distractor_alloy_mentions"] = None if None in mentions else dict(sorted(Counter(mentions).items()))
     return summary
 
 

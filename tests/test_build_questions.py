@@ -28,6 +28,25 @@ def test_template_run_writes_every_output(tmp_path, capsys):
     assert sum(meta["counts"]["alloy_name_source"].values()) == len(records)
     assert meta["cost"] is None
     assert "dev" in capsys.readouterr().out
+    # No distractor papers in the output folder, so the mentions are unknown.
+    assert {r["distractor_alloy_mentions"] for r in records} == {None}
+    assert meta["counts"]["distractor_alloy_mentions"] is None
+
+
+def test_distractor_alloy_mentions_are_counted_from_the_distractor_papers(tmp_path):
+    papers = tmp_path / "papers" / "distractors"
+    papers.mkdir(parents=True)
+    (papers / "PMC1.md").write_text("The CoCrFeNiMo0.2 alloy and Inconel 718.", encoding="utf-8")
+    build_questions.main(["--seed", "0", "--out", str(tmp_path)])
+
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    mentions = {r["composition"]: r["distractor_alloy_mentions"] for r in records}
+    assert mentions["CoCrFeNiMo0.2"] == 1
+    assert mentions["Inconel 718 (IN718)"] == 1
+    assert set(mentions.values()) == {0, 1}
+    meta = json.loads((tmp_path / "questions_meta.json").read_text(encoding="utf-8"))
+    counts = meta["counts"]["distractor_alloy_mentions"]
+    assert sum(counts.values()) == len(records) and set(counts) == {"0", "1"}
 
 
 class RefusingClient:
