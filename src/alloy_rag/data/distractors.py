@@ -47,8 +47,9 @@ class DistractorRecord(Candidate):
     markdown: str = field(default="", repr=False)  # only filled for kept papers
 
 
+# A 100-record core search page can take longer than 30 s, so the timeout is generous.
 def make_client() -> httpx.Client:
-    return httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=30.0, follow_redirects=True)
+    return httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=120.0, follow_redirects=True)
 
 
 def search_candidates(client: httpx.Client, max_results: int) -> list[Candidate]:
