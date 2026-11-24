@@ -1,0 +1,182 @@
+"""Cut each paper into chunks for retrieval: one chunk per table, and paragraphs packed up to about 400 tokens.
+
+Most answers in this evaluation sit in tables, so a table is never split. Its caption and all its rows stay in one
+chunk, even when that chunk is larger than the limit. Text is cut only between paragraphs, and never across a
+"## " section heading.
+
+Every chunk gets a free header that names its paper and section, such as
+"[Paper: Microstructure of CoCrFeNi | Section: 3. Results]". The header is indexed and shown to the answer model,
+so a table that never names its alloy can still be found through the alloy in the paper title.
+"""
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+MAX_TOKENS = 400
+# A rough token count with no tokenizer dependency: English runs at about 1.3 tokens per word.
+TOKENS_PER_WORD = 1.3
+HEADING = "## "
+FRONT_SECTION = "(front)"
+# The first line of a table caption, such as "Table 2. Ultimate tensile strength ...".
+TABLE_CAPTION = re.compile(r"^Table \d+\.")
+
+
+@dataclass(frozen=True)
+class Chunk:
+    """One retrievable piece of a paper.
+
+    header: "[Paper: <title> | Section: <section>]", built from the markdown for free.
+    context: a sentence an LLM writes to place the chunk in its paper (Anthropic's "contextual retrieval").
+        It is always "" for now. A later evening fills it in, as a comparison row.
+    oversize: the body is over the token limit. Only a table or a single long paragraph can be, because
+        neither is ever split.
+    """
+
+    chunk_id: str
+    paper_id: str
+    section: str
+    kind: Literal["text", "table"]
+    header: str
+    body: str
+    context: str = ""
+    oversize: bool = False
+
+    @property
+    def index_text(self) -> str:
+        """The text that is indexed and shown to the answer model: the header, the context if any, then the body."""
+        return "\n".join(part for part in (self.header, self.context, self.body) if part)
+
+
+@dataclass(frozen=True)
+class _Block:
+    """A piece that is never split: a text paragraph, or a table with its caption."""
+
+    kind: Literal["text", "table"]
+    text: str
+
+
+def estimate_tokens(text: str) -> float:
+    return len(text.split()) * TOKENS_PER_WORD
+
+
+def load_corpus(data_dir: Path) -> list[Chunk]:
+    """Chunk every gold and distractor paper in data_dir/papers. The paper id is the file name without ".md".
+
+    The chunks are returned sorted by chunk_id, so every run sees them in the same order.
+    """
+    papers = data_dir / "papers"
+    paths = [*(papers / "gold").glob("*.md"), *(papers / "distractors").glob("*.md")]
+    chunks = [chunk for path in paths for chunk in chunk_paper(path.stem, path.read_text(encoding="utf-8"))]
+    return sorted(chunks, key=lambda chunk: chunk.chunk_id)
+
+
+def chunk_paper(paper_id: str, markdown: str, max_tokens: int = MAX_TOKENS) -> list[Chunk]:
+    """Cut one paper into chunks, numbered f"{paper_id}::0000" upward in document order.
+
+    The token limit counts the body only. The header adds about 20 to 40 tokens on top.
+    """
+    lines = markdown.splitlines()
+    title = _title(lines)
+    chunks: list[Chunk] = []
+    for section, section_lines in _sections(lines):
+        for kind, body in _pack(_blocks(section_lines), max_tokens):
+            chunks.append(
+                Chunk(
+                    chunk_id=f"{paper_id}::{len(chunks):04d}",
+                    paper_id=paper_id,
+                    section=section,
+                    kind=kind,
+                    header=f"[Paper: {title} | Section: {section}]",
+                    body=body,
+                    oversize=estimate_tokens(body) > max_tokens,
+                )
+            )
+    return chunks
+
+
+def _title(lines: list[str]) -> str:
+    """The paper's first "## " heading, or "" when it has none."""
+    return next((line.removeprefix(HEADING).strip() for line in lines if line.startswith(HEADING)), "")
+
+
+def _sections(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """Split the lines at every "## " heading. Lines before the first heading form the "(front)" section.
+
+    The heading line itself is dropped, because the chunk header already names the section.
+    """
+    sections: list[tuple[str, list[str]]] = [(FRONT_SECTION, [])]
+    for line in lines:
+        if line.startswith(HEADING):
+            sections.append((line.removeprefix(HEADING).strip(), []))
+        else:
+            sections[-1][1].append(line)
+    return sections
+
+
+def _blocks(lines: list[str]) -> list[_Block]:
+    """Turn a section's lines into text paragraphs and tables. A "Table N." caption right above a table joins it."""
+    blocks: list[_Block] = []
+    for paragraph in _paragraphs(lines):
+        text = "\n".join(paragraph)
+        previous = blocks[-1] if blocks else None
+        if not _is_table_line(paragraph[0]):
+            blocks.append(_Block("text", text))
+        elif previous and previous.kind == "text" and TABLE_CAPTION.match(previous.text):
+            blocks[-1] = _Block("table", previous.text + "\n\n" + text)
+        else:
+            blocks.append(_Block("table", text))
+    return blocks
+
+
+def _paragraphs(lines: list[str]) -> list[list[str]]:
+    """Group the non-blank lines into paragraphs.
+
+    A paragraph starts after a blank line, at a "Table N." caption, and wherever table lines ("| ... |") meet
+    other lines. So a table never shares a paragraph with prose, even when no blank line separates them.
+    """
+    paragraphs: list[list[str]] = []
+    previous = ""
+    for line in lines:
+        if line.strip():
+            if _starts_paragraph(line, previous):
+                paragraphs.append([line])
+            else:
+                paragraphs[-1].append(line)
+        previous = line
+    return paragraphs
+
+
+def _starts_paragraph(line: str, previous: str) -> bool:
+    after_blank = not previous.strip()
+    table_edge = _is_table_line(line) != _is_table_line(previous)
+    return after_blank or table_edge or bool(TABLE_CAPTION.match(line))
+
+
+def _is_table_line(line: str) -> bool:
+    return line.startswith("|")
+
+
+def _pack(blocks: list[_Block], max_tokens: int) -> list[tuple[str, str]]:
+    """Group a section's blocks into chunk bodies, as (kind, body) pairs, in document order.
+
+    Each table becomes a chunk of its own. Text paragraphs are packed greedily: a paragraph joins the current chunk
+    while the chunk stays within max_tokens. A paragraph that is too large on its own becomes one oversize chunk.
+    """
+    bodies: list[tuple[str, str]] = []
+    pending: list[str] = []  # the paragraphs of the text chunk being filled
+    for block in blocks:
+        if block.kind == "text" and estimate_tokens("\n\n".join([*pending, block.text])) <= max_tokens:
+            pending.append(block.text)
+            continue
+        if pending:
+            bodies.append(("text", "\n\n".join(pending)))
+        if block.kind == "table":
+            bodies.append(("table", block.text))
+            pending = []
+        else:
+            pending = [block.text]
+    if pending:
+        bodies.append(("text", "\n\n".join(pending)))
+    return bodies
