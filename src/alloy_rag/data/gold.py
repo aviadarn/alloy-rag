@@ -1,4 +1,8 @@
-from litxbench.core.utils import doi_to_name
+from pathlib import Path
+
+from litxbench.core.utils import doi_to_name, load_transcribed_paper_text_only
+
+from alloy_rag.data.text_format import normalize_markdown
 
 _GOLD_DOI_LIST = [
     "10.1016/j.proeng.2012.03.043",
@@ -41,3 +45,14 @@ def normalize_doi(doi: str) -> str:
 
 def gold_paper_ids() -> list[str]:
     return sorted(GOLD_DOIS)
+
+
+def export_gold_papers(out_dir: Path) -> list[Path]:
+    """Write every gold paper as normalized markdown to <out_dir>/<paper_id>.md."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for paper_id in gold_paper_ids():
+        path = out_dir / f"{paper_id}.md"
+        path.write_text(normalize_markdown(load_transcribed_paper_text_only(paper_id)))
+        paths.append(path)
+    return paths

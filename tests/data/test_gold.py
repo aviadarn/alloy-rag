@@ -1,7 +1,13 @@
 from litxbench.core.utils import doi_to_name
 from litxbench.litxalloy import papers
 
-from alloy_rag.data.gold import EXCLUDED_DOIS, GOLD_DOIS, gold_paper_ids, normalize_doi
+from alloy_rag.data.gold import (
+    EXCLUDED_DOIS,
+    GOLD_DOIS,
+    export_gold_papers,
+    gold_paper_ids,
+    normalize_doi,
+)
 
 
 def test_gold_dois_match_litxbench():
@@ -19,3 +25,16 @@ def test_normalize_doi():
 def test_gold_paper_ids_sorted():
     ids = gold_paper_ids()
     assert ids == sorted(ids) and len(ids) == 19
+
+
+def test_export_gold_papers_clean(tmp_path):
+    paths = export_gold_papers(tmp_path)
+    assert len(paths) == 19
+    for p in paths:
+        text = p.read_text()
+        assert len(text.split()) > 1000
+        for residue in ("$", "\\mathrm", "_{", "^{", "!["):
+            assert residue not in text, (p.name, residue)
+    e = (tmp_path / "doi_10_3390__e21050448.md").read_text()
+    assert "average grain size of approximately 20 μm" in e
+    assert "CoCrFeNiMo0.2" in e
