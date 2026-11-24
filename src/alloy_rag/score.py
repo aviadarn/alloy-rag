@@ -107,7 +107,12 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
 
 
 def run_summary(run_dir: Path, config: dict, scored: list[dict]) -> dict:
-    """The summary.json of one run: what the run was, its metrics by split and by source type, and any warnings."""
+    """The summary.json of one run: what the run was, its metrics, and any warnings.
+
+    by_split holds the headline numbers. Spec §7.2: a value that only a plot shows can't be read by a text-only
+    system, so figure-only questions are never in the headline. They get their own block, figure_only, by split.
+    by_source_type keeps every question, so figure-only questions also show there as "figure".
+    """
     retriever = run_retriever(config)
     cost_path = run_dir / "cost.json"
     summary = {
@@ -117,7 +122,8 @@ def run_summary(run_dir: Path, config: dict, scored: list[dict]) -> dict:
         "split": config["args"]["split"],
         "closed_book": retriever == "none",
         "cost_usd": _read_json(cost_path)["est_usd"] if cost_path.exists() else None,
-        "by_split": summarize(scored),
+        "by_split": summarize([row for row in scored if not row["figure_only"]]),
+        "figure_only": summarize([row for row in scored if row["figure_only"]]),
         "by_source_type": summarize_by_source_type(scored),
     }
     warning = closed_book_warning(summary)
@@ -147,13 +153,21 @@ def closed_book_warning(summary: dict) -> str | None:
 
 
 def format_run(summary: dict) -> str:
-    """The run's metrics for each split, then retrieval and accuracy by source type, then any warnings."""
+    """The run's table: for each split, the headline metrics with the figure-only ones beside them.
+
+    Below them come the metrics by source type, and last any warnings.
+    """
     cost = "-" if summary["cost_usd"] is None else f"${summary['cost_usd']:.4f}"
     lines = [f"run {summary['run']}: retriever {summary['retriever']}, k {summary['k']}, cost {cost}"]
-    for split, metrics in summary["by_split"].items():
-        lines += ["", f"{split}: {metrics['n']} questions, {metrics['n_answerable']} of them answerable"]
-        lines += _table(["metric", "value"], [[name, _show(metrics[name])] for name in RUN_METRICS])
-        lines += ["", *_source_type_table(summary["by_source_type"][split])]
+    # by_source_type holds every question, so it names every split, even one with only figure-only questions.
+    for split, by_source_type in summary["by_source_type"].items():
+        headline = summary["by_split"].get(split, {})
+        figure_only = summary["figure_only"].get(split, {})
+        counts = f"{headline.get('n', 0)} questions in the headline, {headline.get('n_answerable', 0)} answerable"
+        lines += ["", f"{split}: {counts}; {figure_only.get('n', 0)} figure-only questions apart"]
+        rows = [[name, _show(headline.get(name)), _show(figure_only.get(name))] for name in RUN_METRICS]
+        lines += _table(["metric", "headline", "figure_only"], rows)
+        lines += ["", *_source_type_table(by_source_type)]
     return "\n".join(lines + _loud(summary["warnings"]))
 
 

@@ -150,6 +150,7 @@ def question(**overrides) -> dict:
         "sibling_values": [{"value": 1006.0, "unit": "megapascal", "process_text": "", "conditions": "at 600 °C"}],
         "source": "Table 2",
         "source_type": "table",
+        "figure_only": False,
     }
     return record | overrides
 
@@ -182,6 +183,12 @@ def test_a_right_answer_with_a_good_citation():
     assert result["other_paper"] is False
     assert (result["abstained"], result["false_abstain"], result["refusal"], result["error"]) == (False,) * 4
     assert (result["unit_assumed"], result["unit_error"]) == (False, False)
+
+
+def test_each_score_says_whether_its_question_is_figure_only():
+    assert score()["figure_only"] is False
+    figure = question(source="Figure 3b caption", source_type="figure", figure_only=True)
+    assert score(q=figure, gold_ids=[f"{GOLD}::0002"])["figure_only"] is True
 
 
 def test_hit_at_k_uses_the_rank_of_the_first_gold_chunk():

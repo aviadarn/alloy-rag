@@ -189,6 +189,7 @@ def score_answer(
         "split": question["split"],
         "source_type": question["source_type"],
         "answerable": question["answerable"],
+        "figure_only": question["figure_only"],
         "gold_chunk_ids": gold_chunk_ids,
         "gold_chunk_found": found,
     }
