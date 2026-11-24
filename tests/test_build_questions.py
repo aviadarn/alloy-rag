@@ -119,3 +119,42 @@ def test_limit_words_only_the_first_questions(tmp_path, monkeypatch):
 def test_limit_needs_llm(tmp_path):
     with pytest.raises(SystemExit):
         build_questions.main(["--limit", "3", "--out", str(tmp_path)])
+
+
+def _saved(record, **extra):
+    return {
+        "qid": record["qid"],
+        "template": record["question"],
+        "question": "Reworded: " + record["question"],
+        "wording": "llm",
+        "wording_note": "",
+        "usage": {"calls": 1, "failed_calls": 0, "input_tokens": 10, "output_tokens": 5},
+        **extra,
+    }
+
+
+def _no_client(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a client was created without --llm")
+
+    monkeypatch.setattr(build_questions.anthropic, "Anthropic", refuse)
+
+
+def test_offline_rebuild_reuses_saved_wordings_and_skips_changed_templates(tmp_path, monkeypatch, capsys):
+    _no_client(monkeypatch)
+    build_questions.main(["--seed", "0", "--out", str(tmp_path)])
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    saved = [_saved(r) for r in records[:3]]
+    saved[2]["template"] = "A different template."  # the builder changed this question
+    progress = tmp_path / build_questions.PROGRESS_FILE
+    progress.write_text("".join(json.dumps(s) + "\n" for s in saved), encoding="utf-8")
+
+    build_questions.main(["--seed", "0", "--out", str(tmp_path)])
+    out = read_jsonl(tmp_path / "questions.jsonl")
+    assert out[0]["wording"] == out[1]["wording"] == "llm"
+    assert out[0]["question"] == "Reworded: " + records[0]["question"]
+    assert out[2]["wording"] == "template" and out[2]["question"] == records[2]["question"]
+    meta = json.loads((tmp_path / "questions_meta.json").read_text(encoding="utf-8"))
+    assert meta["counts"]["wording"] == {"llm": 2, "template": len(records) - 2}
+    assert f"saved wordings: 2 reused, {len(records) - 2} left as template" in capsys.readouterr().out
+    assert not (tmp_path / "questions_cost.json").exists()

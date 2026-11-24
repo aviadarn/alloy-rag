@@ -172,7 +172,9 @@ files to `data/`:
 | `questions_review.csv` | 50 random answerable questions, with empty `ok` and `note` columns for a hand check. |
 | `questions_meta.json` | The seed, the dev papers and all counts. |
 
-Without `--llm` the questions keep their template wording and nothing goes over the network. With `--llm`, Claude
+Without `--llm` nothing goes over the network and no client is created. The questions keep their template
+wording, except those with a saved wording in `questions_wording_progress.jsonl` whose template is unchanged: an
+offline rebuild reuses those paid wordings and prints how many were reused and how many stayed template. With `--llm`, Claude
 Opus 5.5 rewords every question, and automatic checks make sure the new wording still names the exact alloy and
 process and never states the answer. This needs an API key (`ANTHROPIC_API_KEY`, or `ant auth login`) and costs
 about $2. It also writes `questions_cost.json`, and it saves each finished question to
@@ -183,7 +185,7 @@ test.
 `distractor_alloy_mentions` is the number of kept distractor papers that mention the question's alloy, by formula or
 by name pattern. It is counted from `data/papers/distractors/*.md`, so it is `null` until `build-data` has run.
 
-Counts with seed 0 (template wording):
+Counts with seed 0 (321 questions, all worded by the LLM, about $1.15 in total for the 321 calls):
 
 | Split | Answerable | Unanswerable | Figure only |
 | --- | --- | --- | --- |
