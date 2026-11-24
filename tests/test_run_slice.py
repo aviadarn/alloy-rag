@@ -105,11 +105,36 @@ def test_a_dry_run_writes_the_config_and_the_retrieved_ids_of_each_dev_question(
     assert lines[1]["retrieved_chunk_ids"][0].startswith("gold_b::")
     assert all(len(line["retrieved_chunk_ids"]) == len(line["retrieved_scores"]) == 2 for line in lines)
     assert "value" not in lines[0]
-    assert all(line["retrieval_seconds"] >= 0 for line in lines)
+    assert all("retrieval_seconds" not in line for line in lines)  # timing lives in timing.jsonl, not here
+    timing = read_lines(run_dir / "timing.jsonl")
+    assert [row["qid"] for row in timing] == ["q1", "q2"]
+    assert all(set(row) == {"qid", "seconds"} and row["seconds"] >= 0 for row in timing)
 
     assert json.loads((run_dir / "cost.json").read_text(encoding="utf-8"))["est_usd"] == 0
     assert summary["questions"] == 2
     assert summary["gold_paper_in_top_k"] == 1.0
+
+
+def test_two_identical_runs_write_byte_identical_answers(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "one")))
+    run(parse_args(args_for(data_dir, "--run-id", "two")))
+    runs = data_dir.parent / "runs"
+    assert (runs / "one" / "answers.jsonl").read_bytes() == (runs / "two" / "answers.jsonl").read_bytes()
+
+
+def test_the_summary_reads_seconds_per_query_from_timing_jsonl(data_dir, capsys):
+    run_dir = data_dir.parent / "runs" / "timed"
+    run(parse_args(args_for(data_dir, "--run-id", "timed", "--limit", "1")))
+    run(parse_args(args_for(data_dir, "--run-id", "timed")))  # a resume adds q2 to timing.jsonl
+    assert [row["qid"] for row in read_lines(run_dir / "timing.jsonl")] == ["q1", "q2"]
+
+    (run_dir / "timing.jsonl").write_text(
+        '{"qid": "q1", "seconds": 1.0}\n{"qid": "q2", "seconds": 3.0}\n', encoding="utf-8"
+    )
+    summary = run(parse_args(args_for(data_dir, "--run-id", "timed")))  # nothing left to answer
+    assert summary["seconds_per_query"] == 2.0
+    main(args_for(data_dir, "--run-id", "timed"))
+    assert "2.000 s per query" in capsys.readouterr().out
 
 
 def test_main_prints_a_short_summary(data_dir, capsys):

@@ -7,8 +7,10 @@ The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank and non
 the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless --cache-dir says
 otherwise.
 
-Writes runs/<run_id>/config.json, answers.jsonl (one line per question) and cost.json. Each line is appended as soon
-as its question is done, so a crash keeps the finished work, and a rerun with the same run_id skips those questions.
+Writes runs/<run_id>/config.json, answers.jsonl (one line per question), timing.jsonl and cost.json. Each line is
+appended as soon as its question is done, so a crash keeps the finished work, and a rerun with the same run_id skips
+those questions. The retrieval seconds go in timing.jsonl and not in answers.jsonl, because answers.jsonl is
+committed and two identical runs must give the same lines, apart from the model's own output.
 """
 
 import argparse
@@ -89,16 +91,19 @@ def run(args: argparse.Namespace, client=None) -> dict:
     retriever = make_retriever(args.retriever, chunks, cache_dir=cache_dir, device=args.device)
     build_seconds = time.perf_counter() - started
     answers_path = run_dir / "answers.jsonl"
+    timing_path = run_dir / "timing.jsonl"
     finished = {line["qid"] for line in _read_lines(answers_path)}
     for record in questions:
         if record["qid"] not in finished:
-            line = question_line(record, retriever, args.k, client if args.llm else None, args.effort)
+            line, retrieval_seconds = question_line(record, retriever, args.k, client if args.llm else None, args.effort)
             _append_line(line, answers_path)
+            _append_line({"qid": record["qid"], "seconds": round(retrieval_seconds, 4)}, timing_path)
 
     lines = _read_lines(answers_path)
     cost = cost_summary(lines)
     _write_json(cost, run_dir / "cost.json")
-    return summarize(lines, cost) | {"build_seconds": build_seconds}
+    seconds = {row["qid"]: row["seconds"] for row in _read_lines(timing_path)}
+    return summarize(lines, cost, seconds) | {"build_seconds": build_seconds}
 
 
 def load_questions(path: Path, split: str, limit: int | None) -> list[dict]:
@@ -108,11 +113,11 @@ def load_questions(path: Path, split: str, limit: int | None) -> list[dict]:
     return in_split if limit is None else in_split[:limit]
 
 
-def question_line(record: dict, retriever: Retriever, k: int, client, effort: str) -> dict:
+def question_line(record: dict, retriever: Retriever, k: int, client, effort: str) -> tuple[dict, float]:
     """Retrieve k chunks for one question and, when a client is given, answer it from them.
 
     Only the question text goes to the retriever and the answer model. The gold value in the record never does.
-    The line records how long the retrieval alone took, without the answer step.
+    Returns the answers.jsonl line and, apart from it, how long the retrieval alone took, without the answer step.
     """
     started = time.perf_counter()
     results = retriever.search(record["question"], k)
@@ -123,11 +128,10 @@ def question_line(record: dict, retriever: Retriever, k: int, client, effort: st
         "retrieved_chunk_ids": [chunk.chunk_id for chunk, _ in results],
         "retrieved_scores": [round(score, 6) for _, score in results],
         "gold_paper_chunks": sum(chunk.paper_id == record["paper_id"] for chunk, _ in results),
-        "retrieval_seconds": round(retrieval_seconds, 4),
     }
     if client is not None:
         line |= answer_question(client, record["question"], [chunk for chunk, _ in results], effort)
-    return line
+    return line, retrieval_seconds
 
 
 def cost_summary(lines: list[dict]) -> dict:
@@ -138,10 +142,13 @@ def cost_summary(lines: list[dict]) -> dict:
     return {"model": MODEL, "input_tokens": input_tokens, "output_tokens": output_tokens, "est_usd": round(est_usd, 4)}
 
 
-def summarize(lines: list[dict], cost: dict) -> dict:
-    """How often retrieval reached the gold paper, how fast it was, how many answers failed, and what it cost."""
+def summarize(lines: list[dict], cost: dict, seconds: dict[str, float]) -> dict:
+    """How often retrieval reached the gold paper, how fast it was, how many answers failed, and what it cost.
+
+    `seconds` is the retrieval time of each qid from timing.jsonl. A question with no entry is left out of the mean.
+    """
     n = len(lines)
-    timed = [line["retrieval_seconds"] for line in lines if "retrieval_seconds" in line]
+    timed = [seconds[line["qid"]] for line in lines if line["qid"] in seconds]
     return {
         "questions": n,
         "mean_gold_chunks": sum(line["gold_paper_chunks"] for line in lines) / n if n else 0.0,
