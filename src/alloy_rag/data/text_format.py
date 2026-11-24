@@ -5,11 +5,12 @@ import re
 _DISPLAY_MATH = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _MATH_SPAN = re.compile(r"(\s*)\$([^$]+)\$")
 # Wrappers that keep only their content: \mathrm{X}, \text{X}, \bar{X}, _{X}, ^{X}.
-_WRAPPER = re.compile(r"\\(?:mathrm|mathbf|mathit|text|bar|overline)\{([^{}]*)\}|[_^]\{([^{}]*)\}")
+_WRAPPER = re.compile(r"\\(?:mathrm|mathbf|mathit|text|bar|overline|dot)\{([^{}]*)\}|[_^]\{([^{}]*)\}")
 _BARE_GROUP = re.compile(r"(?<![\\\w_^}])\{([^{}]*)\}")
 _TAG = re.compile(r"\\tag\{([^{}]*)\}")
 # A table separator such as "| --- |" must keep its hyphens.
 _DOUBLE_HYPHEN = re.compile(r"(?<!-)--(?!-)")
+_LEFTOVER_COMMAND = re.compile(r"\\+([A-Za-z]+)")
 _FRACTION = re.compile(r"\\frac\{([^{}]*)\}\{([^{}]*)\}")
 _SQRT = re.compile(r"\\sqrt\{([^{}]*)\}")
 _MATH_SYMBOLS = {
@@ -41,6 +42,74 @@ _MATH_SYMBOLS = {
     r"\Omega": "Ω",
     r"\varepsilon": "ε",
 }
+_GREEK = [
+    "α",
+    "β",
+    "γ",
+    "δ",
+    "ε",
+    "ζ",
+    "η",
+    "θ",
+    "ι",
+    "κ",
+    "λ",
+    "μ",
+    "ν",
+    "ξ",
+    "π",
+    "ρ",
+    "σ",
+    "τ",
+    "υ",
+    "φ",
+    "χ",
+    "ψ",
+    "ω",
+]
+_GREEK_UPPER = ["Γ", "Δ", "Θ", "Λ", "Ξ", "Π", "Σ", "Φ", "Ψ", "Ω"]
+_MATH_SYMBOLS.update(
+    {
+        "\\" + name: letter
+        for name, letter in zip(
+            [
+                "alpha",
+                "beta",
+                "gamma",
+                "delta",
+                "epsilon",
+                "zeta",
+                "eta",
+                "theta",
+                "iota",
+                "kappa",
+                "lambda",
+                "mu",
+                "nu",
+                "xi",
+                "pi",
+                "rho",
+                "sigma",
+                "tau",
+                "upsilon",
+                "phi",
+                "chi",
+                "psi",
+                "omega",
+            ],
+            _GREEK,
+        )
+    }
+)
+_MATH_SYMBOLS.update(
+    {
+        "\\" + name: letter
+        for name, letter in zip(
+            ["Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Phi", "Psi", "Omega"], _GREEK_UPPER
+        )
+    }
+)
+_MATH_SYMBOLS.update({r"\AA": "Å", r"\cdot": "·"})
 # Longest command first, so that \varepsilon is not read as another command's prefix.
 _SYMBOL = re.compile("|".join(re.escape(c) for c in sorted(_MATH_SYMBOLS, key=len, reverse=True)))
 _UNITS = ("min", "h", "s", "°C", "K", "μm", "nm", "mm", "MPa", "GPa", "HV")
@@ -88,6 +157,9 @@ def _clean(text: str) -> str:
     text = _unwrap(text)
     text = _DOUBLE_HYPHEN.sub("–", text)
     text = re.sub(r"[ \t]+", " ", text)
+    text = _SYMBOL.sub(lambda m: _MATH_SYMBOLS[m.group()], text)
+    # Fallback: drop the backslash of any remaining \command (also OCR garbage outside math).
+    text = _LEFTOVER_COMMAND.sub(r"\1", text)
     return _SPACE_BEFORE_PUNCT.sub(r"\1", text)
 
 

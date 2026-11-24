@@ -20,3 +20,11 @@ def test_headings_tables_references():
     assert "## 3.1. Results" in out
     assert "| a | b |" in out and "| 1 | 2 |" in out
     assert "References" not in out and "Foo" not in out
+
+
+def test_symbols_and_leftover_commands_lose_the_backslash():
+    assert normalize_inline("$\\gamma$ and $\\Sigma$") == "γ and Σ"
+    assert normalize_inline("1.5 \\AA") == "1.5 Å"
+    assert normalize_inline("$\\overline{x}$") == "x"
+    assert normalize_inline("$\\dot{x}$") == "x"
+    assert normalize_inline("the \\lnci value") == "the lnci value"

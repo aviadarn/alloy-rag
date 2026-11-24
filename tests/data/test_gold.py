@@ -1,3 +1,5 @@
+import re
+
 from litxbench.core.utils import doi_to_name
 from litxbench.litxalloy import papers
 
@@ -33,6 +35,7 @@ def test_export_gold_papers_clean(tmp_path):
     for p in paths:
         text = p.read_text()
         assert len(text.split()) > 1000
+        assert re.search(r"\\[A-Za-z]+", text) is None, p.name
         for residue in ("$", "\\mathrm", "_{", "^{", "!["):
             assert residue not in text, (p.name, residue)
     e = (tmp_path / "doi_10_3390__e21050448.md").read_text()
