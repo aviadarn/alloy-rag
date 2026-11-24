@@ -7,6 +7,9 @@ chunk, even when that chunk is larger than the limit. Text is cut only between p
 Every chunk gets a free header that names its paper and section, such as
 "[Paper: Microstructure of CoCrFeNi | Section: 3. Results]". The header is indexed and shown to the answer model,
 so a table that never names its alloy can still be found through the alloy in the paper title.
+
+chunk_paper_fixed is the comparison row (D16): fixed windows of about 300 tokens that ignore the structure, so they
+can cut a table in two.
 """
 
 import re
@@ -15,6 +18,10 @@ from pathlib import Path
 from typing import Literal
 
 MAX_TOKENS = 400
+# D16: the fixed windows hold about 300 tokens, and each one repeats the last 50 tokens of the window before it.
+FIXED_WINDOW_TOKENS = 300
+FIXED_OVERLAP_TOKENS = 50
+CHUNKING_STRATEGIES = ("section", "fixed")
 # A rough token count with no tokenizer dependency: English runs at about 1.3 tokens per word.
 TOKENS_PER_WORD = 1.3
 HEADING = "## "
@@ -62,14 +69,21 @@ def estimate_tokens(text: str) -> float:
     return len(text.split()) * TOKENS_PER_WORD
 
 
-def load_corpus(data_dir: Path) -> list[Chunk]:
+def load_corpus(data_dir: Path, strategy: str = "section") -> list[Chunk]:
     """Chunk every gold and distractor paper in data_dir/papers. The paper id is the file name without ".md".
 
-    The chunks are returned sorted by chunk_id, so every run sees them in the same order.
+    strategy is "section" (chunk_paper, the default) or "fixed" (chunk_paper_fixed). The chunks are returned sorted
+    by chunk_id, so every run sees them in the same order.
     """
+    if strategy == "section":
+        chunker = chunk_paper
+    elif strategy == "fixed":
+        chunker = chunk_paper_fixed
+    else:
+        raise ValueError(f"unknown chunking {strategy!r}; choose one of {', '.join(CHUNKING_STRATEGIES)}")
     papers = data_dir / "papers"
     paths = [*(papers / "gold").glob("*.md"), *(papers / "distractors").glob("*.md")]
-    chunks = [chunk for path in paths for chunk in chunk_paper(path.stem, path.read_text(encoding="utf-8"))]
+    chunks = [chunk for path in paths for chunk in chunker(path.stem, path.read_text(encoding="utf-8"))]
     return sorted(chunks, key=lambda chunk: chunk.chunk_id)
 
 
@@ -95,6 +109,77 @@ def chunk_paper(paper_id: str, markdown: str, max_tokens: int = MAX_TOKENS) -> l
                 )
             )
     return chunks
+
+
+def chunk_paper_fixed(
+    paper_id: str,
+    markdown: str,
+    window_tokens: float = FIXED_WINDOW_TOKENS,
+    overlap_tokens: float = FIXED_OVERLAP_TOKENS,
+) -> list[Chunk]:
+    """Cut one paper into fixed windows of words that ignore the structure (D16), numbered like chunk_paper's.
+
+    Tokens are estimated as words * 1.3, so 300 tokens are 230 words and 50 tokens are 38 words (rounded down).
+    Each window holds 230 words, and starts 192 words after the one before it, so two windows in a row share 38
+    words. The last window may be shorter. A window can start or end in the middle of a line, a table or a section.
+
+    The windows run over the same text that chunk_paper uses: the paper without its "## " heading lines. So only
+    where the cuts fall differs between the two. Each window keeps the paper's own line breaks, and gets the same
+    kind of header as a section chunk, with the section where the window starts. A window is a "table" when one of
+    its lines is a table row ("| ... |").
+    """
+    window = int(window_tokens / TOKENS_PER_WORD)
+    step = window - int(overlap_tokens / TOKENS_PER_WORD)
+    lines = markdown.splitlines()
+    title = _title(lines)
+    text, words = _text_and_words(lines)
+    chunks: list[Chunk] = []
+    for start in range(0, len(words), step):
+        end = min(start + window, len(words))
+        section = words[start].section
+        body = text[words[start].start : words[end - 1].end]
+        chunks.append(
+            Chunk(
+                chunk_id=f"{paper_id}::{len(chunks):04d}",
+                paper_id=paper_id,
+                section=section,
+                kind="table" if any(_is_table_line(line) for line in body.splitlines()) else "text",
+                header=f"[Paper: {title} | Section: {section}]",
+                body=body,
+            )
+        )
+        if end == len(words):
+            break
+    return chunks
+
+
+@dataclass(frozen=True)
+class _Word:
+    """Where one word sits in the text (start and end positions), and the section it belongs to."""
+
+    start: int
+    end: int
+    section: str
+
+
+def _text_and_words(lines: list[str]) -> tuple[str, list[_Word]]:
+    """The paper's text without its "## " heading lines, and every word of that text, in order.
+
+    A word is any run of characters without a space or a line break. A heading line is left out of the text, and
+    the words after it belong to its section. Words before the first heading are in the "(front)" section.
+    """
+    kept: list[str] = []
+    words: list[_Word] = []
+    offset = 0  # where the current line starts in the text
+    section = FRONT_SECTION
+    for line in lines:
+        if line.startswith(HEADING):
+            section = line.removeprefix(HEADING).strip()
+            continue
+        words += [_Word(offset + m.start(), offset + m.end(), section) for m in re.finditer(r"\S+", line)]
+        kept.append(line)
+        offset += len(line) + 1  # the line and the "\n" that joins it to the next one
+    return "\n".join(kept), words
 
 
 def _title(lines: list[str]) -> str:

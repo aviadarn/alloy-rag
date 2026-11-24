@@ -1,8 +1,11 @@
 import json
 from dataclasses import asdict, replace
+from itertools import pairwise
 from pathlib import Path
 
-from alloy_rag.chunking import Chunk, chunk_paper, estimate_tokens, load_corpus
+import pytest
+
+from alloy_rag.chunking import Chunk, chunk_paper, chunk_paper_fixed, estimate_tokens, load_corpus
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -203,3 +206,97 @@ def test_section_chunking_of_the_fixture_paper_matches_the_saved_snapshot():
     markdown = (FIXTURES / "chunking_paper.md").read_text(encoding="utf-8")
     snapshot = json.loads((FIXTURES / "chunking_paper_sections.json").read_text(encoding="utf-8"))
     assert [asdict(chunk) for chunk in chunk_paper("fixture_paper", markdown)] == snapshot
+
+
+# --- fixed windows (D16) ---
+
+
+def numbered_words(first: int, count: int) -> list[str]:
+    """Distinct words w<first> ... w<first + count - 1>, so a test can tell exactly where a window starts and ends."""
+    return [f"w{n}" for n in range(first, first + count)]
+
+
+def test_fixed_windows_hold_230_words_and_overlap_by_38():
+    # 300 tokens / 1.3 tokens per word = 230 words, and 50 / 1.3 = 38 words. So each window starts 192 words after
+    # the one before it. 1000 words give windows at 0, 192, 384, 576, 768 and 960; the last one is shorter.
+    all_words = numbered_words(0, 1000)
+    chunks = chunk_paper_fixed("p", paper(f"## {TITLE}", " ".join(all_words)))
+
+    windows = [chunk.body.split() for chunk in chunks]
+    assert windows == [all_words[start : start + 230] for start in (0, 192, 384, 576, 768, 960)]
+    assert all(len(window) <= 230 for window in windows)
+    assert all(before[-38:] == after[:38] for before, after in pairwise(windows))
+    assert all(estimate_tokens(chunk.body) <= 300 and not chunk.oversize for chunk in chunks)
+    assert [chunk.chunk_id for chunk in chunks] == [f"p::{n:04d}" for n in range(6)]
+
+
+def test_a_short_paper_is_one_window_and_an_empty_one_has_none():
+    assert [c.body for c in chunk_paper_fixed("p", paper(f"## {TITLE}", "Only a few words."))] == ["Only a few words."]
+    assert chunk_paper_fixed("p", "") == []
+
+
+def test_the_window_sizes_can_be_changed():
+    # 14 tokens are 10 words (10.8, rounded down) and 3 tokens are 2 words (2.3), so the windows start 8 words apart.
+    all_words = numbered_words(0, 20)
+    chunks = chunk_paper_fixed("p", " ".join(all_words), window_tokens=14, overlap_tokens=3)
+    assert [c.body.split() for c in chunks] == [all_words[0:10], all_words[8:18], all_words[16:20]]
+
+
+def test_the_header_names_the_section_where_the_window_starts():
+    # Section A has 200 words and section B 300. The window at word 192 starts in A, though most of it is in B.
+    markdown = paper(
+        f"## {TITLE}",
+        "## 2. Methods",
+        " ".join(numbered_words(0, 200)),
+        "## 3. Results",
+        " ".join(numbered_words(200, 300)),
+    )
+    chunks = chunk_paper_fixed("p", markdown)
+
+    assert [(c.body.split()[0], c.section) for c in chunks] == [
+        ("w0", "2. Methods"),
+        ("w192", "2. Methods"),
+        ("w384", "3. Results"),
+    ]
+    assert chunks[1].header == f"[Paper: {TITLE} | Section: 2. Methods]"
+    assert chunks[2].header == f"[Paper: {TITLE} | Section: 3. Results]"
+
+
+def test_heading_lines_are_left_out_so_the_text_is_the_same_as_in_section_chunks():
+    markdown = paper(f"## {TITLE}", "Intro text.", "## 2. Methods", "Arc melting.", CAPTION, TABLE)
+    fixed = chunk_paper_fixed("p", markdown)
+    sections = chunk_paper("p", markdown)
+
+    assert not any("##" in chunk.body for chunk in fixed)
+    assert " ".join(c.body for c in fixed).split() == " ".join(c.body for c in sections).split()
+
+
+def test_a_window_keeps_the_line_breaks_so_a_table_stays_readable():
+    chunks = chunk_paper_fixed("p", paper(f"## {TITLE}", "Text above.", CAPTION, TABLE))
+    assert len(chunks) == 1
+    assert chunks[0].body == "Text above.\n\n" + CAPTION + "\n\n" + TABLE
+
+
+def test_a_window_is_a_table_when_it_holds_a_pipe_line_and_a_table_can_be_cut():
+    # 300 words of text, then the table: window 0 is all text, window 1 holds the end of the text and the table.
+    rows = "\n".join(f"| Al{n} | {100 + n} |" for n in range(40))  # 40 rows of 5 words
+    markdown = paper(f"## {TITLE}", " ".join(numbered_words(0, 300)), "| Alloy | HV |\n| --- | --- |\n" + rows)
+    chunks = chunk_paper_fixed("p", markdown)
+
+    assert [c.kind for c in chunks] == ["text", "table", "table"]
+    # The table's 40 rows do not fit in one window, so the cut falls inside the table.
+    assert "| Al0 | 100 |" in chunks[1].body and "| Al39 | 139 |" not in chunks[1].body
+    assert "| Al39 | 139 |" in chunks[2].body
+
+
+def test_load_corpus_can_cut_fixed_windows(tmp_path):
+    gold = tmp_path / "papers" / "gold"
+    gold.mkdir(parents=True)
+    (tmp_path / "papers" / "distractors").mkdir(parents=True)
+    markdown = paper("## Gold A", " ".join(numbered_words(0, 500)))
+    (gold / "doi_a.md").write_text(markdown, encoding="utf-8")
+
+    assert load_corpus(tmp_path, strategy="fixed") == chunk_paper_fixed("doi_a", markdown)
+    assert load_corpus(tmp_path) == load_corpus(tmp_path, strategy="section") == chunk_paper("doi_a", markdown)
+    with pytest.raises(ValueError, match="section, fixed"):
+        load_corpus(tmp_path, strategy="sentences")
