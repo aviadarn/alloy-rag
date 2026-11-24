@@ -1,0 +1,98 @@
+"""Build the test questions and write them to disk.
+
+Run: uv run python -m alloy_rag.build_questions [--llm] [--seed 0] [--out data]
+
+Without --llm the questions keep their template wording and nothing is sent over the network.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import anthropic
+
+from alloy_rag.data.ground_truth import build_ground_truth
+from alloy_rag.questions import (
+    assign_split,
+    build_question_records,
+    count_summary,
+    split_papers,
+    write_dropped_csv,
+    write_questions_jsonl,
+    write_review_csv,
+)
+from alloy_rag.wording import word_questions
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    rows = build_ground_truth()
+    records, dropped = build_question_records(rows, seed=args.seed)
+    dev_paper_ids, seed_used = split_papers({row.paper_id for row in rows}, records, seed=args.seed)
+    assign_split(records, dev_paper_ids)
+
+    cost = None
+    if args.llm:
+        cost = word_questions(anthropic.Anthropic(), records)
+        _write_json(cost, out / "questions_cost.json")
+
+    write_questions_jsonl(records, out / "questions.jsonl")
+    write_dropped_csv(dropped, rows, out / "questions_dropped.csv")
+    write_review_csv(records, out / "questions_review.csv", seed=args.seed)
+    meta = {
+        "seed": args.seed,
+        "seed_used": seed_used,
+        "dev_paper_ids": sorted(dev_paper_ids),
+        "counts": count_summary(records, dropped),
+        "cost": cost,
+    }
+    _write_json(meta, out / "questions_meta.json")
+    print(format_summary(meta))
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Build the test questions from the ground-truth table.")
+    parser.add_argument("--llm", action="store_true", help="word the questions with the LLM (costs money)")
+    parser.add_argument("--seed", type=int, default=0, help="seed for the unanswerable questions, split and review")
+    parser.add_argument("--out", default="data", help="output folder")
+    return parser.parse_args(argv)
+
+
+def _write_json(data: dict, path: Path) -> None:
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def format_summary(meta: dict) -> str:
+    """A short printout of the counts in questions_meta.json."""
+    counts = meta["counts"]
+    lines = [
+        f"Questions (seed {meta['seed']}, split seed used {meta['seed_used']})",
+        f"  {'split':<6}{'answerable':>12}{'unanswerable':>14}{'figure_only':>13}",
+    ]
+    for split in ("dev", "test"):
+        c = counts[split]
+        lines.append(f"  {split:<6}{c['answerable']:>12}{c['unanswerable']:>14}{c['figure_only']:>13}")
+    lines += [
+        f"  unanswerable kinds: {_join_counts(counts['unanswerable_kind'])}",
+        f"  dropped: {_join_counts(counts['dropped'])}",
+        f"  wording: {_join_counts(counts['wording'])}",
+        f"  dev papers: {', '.join(meta['dev_paper_ids'])}",
+    ]
+    if meta["cost"] is not None:
+        cost = meta["cost"]
+        lines.append(
+            f"  cost: {cost['calls']} calls, {cost['input_tokens']} input and {cost['output_tokens']} output tokens, "
+            f"about ${cost['est_usd']:.2f}"
+        )
+    return "\n".join(lines)
+
+
+def _join_counts(counts: dict) -> str:
+    return ", ".join(f"{name} {n}" for name, n in counts.items())
+
+
+if __name__ == "__main__":
+    main()
