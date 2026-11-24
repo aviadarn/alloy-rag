@@ -198,3 +198,71 @@ Counts with seed 0 (321 questions, all worded by the LLM, about $1.15 in total f
 - Distractor papers that mention the question's alloy: 0 for 209 questions, 1 for 19, 2 for 8, 3 for 19, 4 for 6,
   9 for 14, 11 for 46. The most mentioned alloys are CrCoNi, AlCoCrFeNi2.1 and Inconel 718 (11 papers each), then
   HfNbTaTiZr and Q235 steel (9 each).
+
+## Running the evaluation
+
+Two commands, one to run and one to score. Run them from the repository root, with `--data data`.
+
+### Running a slice: `run_slice`
+
+```
+uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 --retriever hybrid --llm --run-id dev-hybrid
+```
+
+Without `--llm` it only retrieves: nothing goes over the network and it costs nothing. With `--llm` it also asks the
+answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gitignored) with `config.json`,
+`answers.jsonl`, `timing.jsonl` and `cost.json`.
+
+| Option | Meaning |
+| --- | --- |
+| `--retriever bm25` | Keyword search, the default. |
+| `--retriever dense` | Search by meaning with `BAAI/bge-small-en-v1.5`. |
+| `--retriever hybrid` | BM25 and dense, merged with reciprocal rank fusion. |
+| `--retriever hybrid_rerank` | The hybrid's top 30, re-ordered by the `BAAI/bge-reranker-base` cross-encoder. |
+| `--retriever none` | Retrieves nothing. This is the closed-book row. |
+| `--llm` | Also ask the answer model. Needs an API key and costs money. |
+| `--effort` | Thinking effort of the answer model: `low` (the default), `medium`, `high`, `xhigh` or `max`. |
+| `--limit N` | Only the first N questions of the split. |
+| `--run-id NAME` | The run folder name. The default is the date and time. |
+| `--cache-dir DIR` | Where the dense retrievers keep the chunk embeddings. The default is `data/cache/embeddings`. |
+
+Other options are `--split` (`dev` or `test`), `--k` (chunks per question, 10 by default), `--device` (where the
+models run, `cpu` by default) and `--runs-dir`.
+
+- **Resume.** Each answer is saved as soon as it is done. If a run stops, run the same command again, and it only
+  does the questions that are left. A rerun with the same `--run-id` is refused when `--data`, `--split`, `--k`,
+  `--llm`, `--effort`, `--retriever` or `--device` changed, when the data files changed, or when the answer code
+  changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`, `tokenize.py`, `run_slice.py` and
+  `data/compositions.py`. Changing the scorer does not block a resume. Use a new `--run-id` to start again.
+  `--limit` is not checked, so a run made with `--limit 20` can be continued without it.
+- **Timing.** `answers.jsonl` has no timings, so that two identical runs give the same lines, apart from the
+  model's own output. The retrieval time of each question is in `timing.jsonl`.
+- **Truncation.** `config.json` records how many chunks the embedding model cut short (`embedding_truncated`) for
+  `dense`, `hybrid` and `hybrid_rerank`, and the `device`.
+
+### Scoring: `score`
+
+```
+uv run python -m alloy_rag.score --run runs/dev-hybrid --data data
+uv run python -m alloy_rag.score --compare runs/dev-bm25 runs/dev-hybrid runs/dev-closed
+```
+
+`--run` scores one run. It writes `scores.jsonl` and `summary.json` into the run folder and prints the table of
+that run. `--compare` reads the `summary.json` of several scored runs and prints one row per run.
+
+- **Tolerance (D10).** After the unit is converted to the gold unit, a value is right when it is within 0.5 % of an
+  exact gold value, or within 2 % of an approximate one such as "~400". Reference-electrode suffixes, as in
+  "V vs. SCE", are stripped from the unit first.
+- **Figure-only questions.** A value that only a plot shows cannot be read from text, so these questions are not in
+  the headline numbers. They are reported separately (spec §7.2).
+- **Closed-book gate (D12).** If the closed-book row is right on more than 15 % of the answerable dev questions, the
+  scorer prints a loud warning: the model may have memorized the papers, and then the retrieval rows prove little.
+  If the run has no dev headline rows, it prints "closed-book gate: no dev headline rows" instead.
+
+### API key and cost
+
+`--llm` needs `ANTHROPIC_API_KEY` in the environment, or a login with `ant auth login`. A wrong key stops the run
+at the first question.
+
+A 130-question dev row with Opus 5.5 at k=10 and effort low costs about $3–4. This is an estimate. Replace it with
+the measured number once a paid run exists. `cost.json` of each run holds the tokens and the price estimate.
