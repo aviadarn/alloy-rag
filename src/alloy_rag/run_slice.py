@@ -25,7 +25,8 @@ from alloy_rag.answer import MODEL, USD_PER_MILLION_INPUT_TOKENS, USD_PER_MILLIO
 from alloy_rag.chunking import Chunk, load_corpus
 from alloy_rag.retrieval import RETRIEVER_NAMES, Retriever, make_retriever
 
-# A rerun that resumes a run must keep these and the same data files, or answers.jsonl would mix two runs.
+# A rerun that resumes a run must keep these, the same data files and the same code, or answers.jsonl would mix
+# two runs.
 SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort", "retriever")
 
 
@@ -58,14 +59,18 @@ def run(args: argparse.Namespace, client=None) -> dict:
     Returns the summary of every question in answers.jsonl, including those finished by an earlier call.
     """
     if args.llm and client is None:
-        client = anthropic.Anthropic()  # fails at once when no API key is set, before any work is done
+        # This builds even with no API key. A missing key fails at the first request, with an error that
+        # answer_question does not catch, so the run stops before it writes a line for that question.
+        client = anthropic.Anthropic()
     run_dir = args.runs_dir / args.run_id
     chunks = load_corpus(args.data)
     questions = load_questions(args.data / "questions.jsonl", args.split, args.limit)
     config = _config(args, chunks)
-    _check_same_settings(run_dir / "config.json", config)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    _write_json(config, run_dir / "config.json")
+    config_path = run_dir / "config.json"
+    _check_same_settings(config_path, config)
+    if not config_path.exists():  # a resume keeps the config of the run it continues
+        run_dir.mkdir(parents=True, exist_ok=True)
+        _write_json(config, config_path)
 
     started = time.perf_counter()
     cache_dir = args.cache_dir or args.data / "cache" / "embeddings"
@@ -156,6 +161,7 @@ def _config(args: argparse.Namespace, chunks: list[Chunk]) -> dict:
     return {
         "args": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
         "data_sha256": _data_fingerprint(args.data),
+        "code_sha256": _code_fingerprint(),
         "git_commit": _git_commit(),
         "corpus": {
             "papers": len({chunk.paper_id for chunk in chunks}),
@@ -175,6 +181,8 @@ def _check_same_settings(config_path: Path, config: dict) -> None:
     changed = [name for name in SETTINGS_THAT_CHANGE_ANSWERS if old["args"].get(name) != config["args"][name]]
     if old.get("data_sha256") != config["data_sha256"]:
         changed.append("data files")
+    if old.get("code_sha256") != config["code_sha256"]:
+        changed.append("code (src/alloy_rag)")
     if changed:
         raise SystemExit(f"run {config['args']['run_id']} exists with other {', '.join(changed)}; use a new --run-id")
 
@@ -184,6 +192,19 @@ def _data_fingerprint(data_dir: Path) -> str:
     digest = hashlib.sha256()
     for path in [data_dir / "questions.jsonl", *sorted((data_dir / "papers").glob("*/*.md"))]:
         digest.update(path.relative_to(data_dir).as_posix().encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def _code_fingerprint() -> str:
+    """A short hash of every .py file under src/alloy_rag, so a resume can tell that the code has changed.
+
+    The git commit is not enough: it misses uncommitted edits, and a new commit may change only tests or docs.
+    """
+    package = Path(__file__).parent
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*.py")):
+        digest.update(path.relative_to(package).as_posix().encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()[:16]
 

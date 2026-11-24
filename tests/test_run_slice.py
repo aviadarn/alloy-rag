@@ -96,6 +96,7 @@ def test_a_dry_run_writes_the_config_and_the_retrieved_ids_of_each_dev_question(
     assert config["model"] is None
     assert config["git_commit"]
     assert config["args"]["retriever"] == "bm25"  # the default
+    assert len(config["code_sha256"]) == 16
 
     lines = read_lines(run_dir / "answers.jsonl")
     assert [line["qid"] for line in lines] == ["q1", "q2"]
@@ -159,14 +160,33 @@ def test_a_rerun_with_another_retriever_is_refused(data_dir):
         run(parse_args(args_for(data_dir, "--run-id", "switch", "--retriever", "none")))
 
 
-def test_a_run_made_before_the_retriever_flag_is_refused_cleanly(data_dir):
+def test_a_rerun_after_a_code_change_is_refused(data_dir, monkeypatch):
+    run(parse_args(args_for(data_dir, "--run-id", "edited")))
+    # Any edit under src/alloy_rag changes the fingerprint. A fixed fake value stands in for one.
+    monkeypatch.setattr(alloy_rag.run_slice, "_code_fingerprint", lambda: "0123456789abcdef")
+    with pytest.raises(SystemExit, match="code"):
+        run(parse_args(args_for(data_dir, "--run-id", "edited")))
+
+
+def test_a_resume_keeps_the_config_of_the_run_it_continues(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "kept", "--limit", "1")))
+    config_path = data_dir.parent / "runs" / "kept" / "config.json"
+    before = config_path.read_bytes()
+
+    run(parse_args(args_for(data_dir, "--run-id", "kept")))  # resumes and adds q2; --limit is not guarded
+
+    assert config_path.read_bytes() == before
+    assert [line["qid"] for line in read_lines(config_path.parent / "answers.jsonl")] == ["q1", "q2"]
+
+
+def test_a_run_made_before_the_retriever_and_code_fields_is_refused_cleanly(data_dir):
     run(parse_args(args_for(data_dir, "--run-id", "old")))
     config_path = data_dir.parent / "runs" / "old" / "config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    del config["args"]["retriever"]
+    del config["args"]["retriever"], config["code_sha256"]
     config_path.write_text(json.dumps(config), encoding="utf-8")
 
-    with pytest.raises(SystemExit, match="retriever"):  # a clear refusal, not a KeyError
+    with pytest.raises(SystemExit, match="retriever, code"):  # a clear refusal, not a KeyError
         run(parse_args(args_for(data_dir, "--run-id", "old")))
 
 
