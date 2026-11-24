@@ -19,8 +19,9 @@ MAX_TOKENS = 400
 TOKENS_PER_WORD = 1.3
 HEADING = "## "
 FRONT_SECTION = "(front)"
-# The first line of a table caption, such as "Table 2. Ultimate tensile strength ...".
-TABLE_CAPTION = re.compile(r"^Table \d+\.")
+# The first line of a table caption, such as "Table 2. Ultimate tensile strength ...", "Table1.", "TABLE 1:" or
+# "Table 1 The ...". Some text must follow the number, so a sentence like "Tables 2 and 3 show" does not match.
+TABLE_CAPTION = re.compile(r"^table\s*\d+\s*[.:]?\s", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -116,18 +117,37 @@ def _sections(lines: list[str]) -> list[tuple[str, list[str]]]:
 
 
 def _blocks(lines: list[str]) -> list[_Block]:
-    """Turn a section's lines into text paragraphs and tables. A "Table N." caption right above a table joins it."""
+    """Turn a section's lines into text paragraphs and tables, each table with its caption first.
+
+    A caption right above a table joins it. Failing that, a caption right below a table joins it, unless that
+    caption is followed by another table, because then it belongs to that table.
+    """
+    paragraphs = ["\n".join(paragraph) for paragraph in _paragraphs(lines)]
     blocks: list[_Block] = []
-    for paragraph in _paragraphs(lines):
-        text = "\n".join(paragraph)
+    for index, text in enumerate(paragraphs):
         previous = blocks[-1] if blocks else None
-        if not _is_table_line(paragraph[0]):
-            blocks.append(_Block("text", text))
-        elif previous and previous.kind == "text" and TABLE_CAPTION.match(previous.text):
-            blocks[-1] = _Block("table", previous.text + "\n\n" + text)
+        next_text = paragraphs[index + 1] if index + 1 < len(paragraphs) else ""
+        if _is_table_text(text):
+            if previous and previous.kind == "text" and TABLE_CAPTION.match(previous.text):
+                blocks[-1] = _Block("table", previous.text + "\n\n" + text)
+            else:
+                blocks.append(_Block("table", text))
+        elif (
+            previous
+            and previous.kind == "table"
+            and _is_table_text(previous.text)  # the table has no caption above it yet
+            and TABLE_CAPTION.match(text)
+            and not _is_table_text(next_text)
+        ):
+            blocks[-1] = _Block("table", text + "\n\n" + previous.text)
         else:
-            blocks.append(_Block("table", text))
+            blocks.append(_Block("text", text))
     return blocks
+
+
+def _is_table_text(text: str) -> bool:
+    """A paragraph of table rows. A table block that already has a caption starts with the caption, so it is not."""
+    return _is_table_line(text)
 
 
 def _paragraphs(lines: list[str]) -> list[list[str]]:
