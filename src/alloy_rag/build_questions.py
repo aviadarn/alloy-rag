@@ -23,6 +23,8 @@ from alloy_rag.questions import (
 )
 from alloy_rag.wording import word_questions
 
+PROGRESS_FILE = "questions_wording_progress.jsonl"
+
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
@@ -36,7 +38,8 @@ def main(argv: list[str] | None = None) -> None:
 
     cost = None
     if args.llm:
-        cost = word_questions(anthropic.Anthropic(), records)
+        # Progress is saved after every question, so a crash keeps what was paid for; rerun to continue.
+        cost = word_questions(anthropic.Anthropic(), records, out / PROGRESS_FILE)
         _write_json(cost, out / "questions_cost.json")
 
     write_questions_jsonl(records, out / "questions.jsonl")

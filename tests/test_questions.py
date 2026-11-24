@@ -11,6 +11,9 @@ from alloy_rag.data.compositions import composition_key
 from alloy_rag.data.ground_truth import build_ground_truth
 from alloy_rag.questions import (
     HAND_ALIASES,
+    PROPERTY_FAMILY,
+    _shift_last_temperature,
+    _shiftable_temperatures,
     assign_split,
     build_question_records,
     condition_text,
@@ -47,6 +50,7 @@ RECORD_FIELDS = {
     "process_text",
     "conditions",
     "wording",
+    "wording_note",
     "unanswerable_kind",
 }
 
@@ -144,31 +148,31 @@ def test_condition_text(rows):
 def test_paper_alloy_name_exact_uses_the_papers_spelling():
     # The paper writes "Co33W07Al33Nb24Cr03", with zero padding, not the computed "Co33W7Al33Nb24Cr3".
     text = gold_paper_text("doi_10_1038__s41467_019_10533_1")
-    assert paper_alloy_name("Co33W7Al33Nb24Cr3", text) == ("Co33W07Al33Nb24Cr03", "exact")
+    assert paper_alloy_name("Co33W7Al33Nb24Cr3", text, "p") == ("Co33W07Al33Nb24Cr03", "exact")
 
 
 def test_paper_alloy_name_exact_picks_the_most_frequent_spelling():
     text = "Hf-Mo-Nb-Ta-Ti-Zr was cast. HfMoNbTaTiZr is hard. HfMoNbTaTiZr is brittle."
-    assert paper_alloy_name("HfMoNbTaTiZr", text) == ("HfMoNbTaTiZr", "exact")
+    assert paper_alloy_name("HfMoNbTaTiZr", text, "p") == ("HfMoNbTaTiZr", "exact")
 
 
 def test_paper_alloy_name_closest_names_a_measured_composition_by_its_nominal_name():
     text = "The nominal AlCoCrFeNi alloy and the NbTaTiZr alloy were cast."
-    assert paper_alloy_name("Al0.21Co0.2Cr0.19Fe0.2Ni0.2", text) == ("AlCoCrFeNi", "closest")
+    assert paper_alloy_name("Al0.21Co0.2Cr0.19Fe0.2Ni0.2", text, "p") == ("AlCoCrFeNi", "closest")
 
 
 def test_paper_alloy_name_never_borrows_the_name_of_another_studied_alloy():
     text = "The AlCoCrFeNi alloy was compared with its Mo-containing variant."
     other_alloys = {composition_key("AlCoCrFeNi")}
-    assert paper_alloy_name("Al0.2Co0.2Cr0.19Fe0.2Ni0.2Mo0.01", text, other_alloys) == (
+    assert paper_alloy_name("Al0.2Co0.2Cr0.19Fe0.2Ni0.2Mo0.01", text, "p", other_alloys) == (
         "Al0.2Co0.2Cr0.19Fe0.2Ni0.2Mo0.01",
         "formula",
     )
 
 
 def test_paper_alloy_name_falls_back_to_the_formula():
-    assert paper_alloy_name("Al0.5CoCrFeNi", "Only NbTaTiZr is named here.") == ("Al0.5CoCrFeNi", "formula")
-    assert paper_alloy_name(Composition("CoCrFeNiMo0.2"), "No formula at all.") == ("CoCrFeNiMo0.2", "formula")
+    assert paper_alloy_name("Al0.5CoCrFeNi", "Only NbTaTiZr is named here.", "p") == ("Al0.5CoCrFeNi", "formula")
+    assert paper_alloy_name(Composition("CoCrFeNiMo0.2"), "No formula at all.", "p") == ("CoCrFeNiMo0.2", "formula")
 
 
 def test_records_name_alloys_as_their_papers_do(records):
@@ -204,9 +208,9 @@ def test_hand_aliases_name_real_alloys_and_keep_materials_apart(rows):
 def test_paper_alloy_name_checks_the_hand_aliases_first(rows):
     for (paper_id, key), alias in HAND_ALIASES.items():
         formula = next(r.composition for r in rows if (r.paper_id, r.composition_key) == (paper_id, key))
-        assert paper_alloy_name(formula, gold_paper_text(paper_id), paper_id=paper_id) == (alias, "hand_alias")
+        assert paper_alloy_name(formula, gold_paper_text(paper_id), paper_id) == (alias, "hand_alias")
     # Without a paper id there is no alias to look up.
-    assert paper_alloy_name("Al0.5CoCrFeNi", "Only NbTaTiZr.")[1] == "formula"
+    assert paper_alloy_name("Al0.5CoCrFeNi", "Only NbTaTiZr.", "p")[1] == "formula"
 
 
 def test_no_answerable_question_of_the_alias_papers_falls_back_to_a_formula(records):
@@ -376,6 +380,66 @@ def test_property_swap_asks_for_a_property_never_measured(rows, records):
         assert q["property"] not in measured
         assert q["sibling_values"] == []
         assert q["answerable"] is False
+
+
+def test_property_swap_never_picks_a_property_of_the_same_family(rows, records):
+    def family(prop):
+        return PROPERTY_FAMILY.get(prop, prop)
+
+    for q in (r for r in records if r["unanswerable_kind"] == "property_swap"):
+        comp_key = composition_key_of(rows, q["material_id"])
+        measured = {r.property for r in rows if r.paper_id == q["paper_id"] and r.composition_key == comp_key}
+        assert family(q["property"]) not in {family(p) for p in measured}, q["qid"]
+
+
+def test_the_two_reviewed_swaps_no_longer_ask_for_a_near_twin(records):
+    # The old q0307 asked for compressive yield strength and q0314 for ultimate tensile strength, both next to
+    # strengths the paper measures for that alloy.
+    for material_id in ("doi_10_3390__e21020122#m5", "doi_10_3390__met9030351#m2"):
+        swaps = [r for r in records if r["unanswerable_kind"] == "property_swap" and r["material_id"] == material_id]
+        assert all(r["property"] not in ("yield_strength_compression", "ultimate_tensile_strength") for r in swaps)
+
+
+def event(kind, temperature):
+    return {
+        "kind": kind,
+        "temperature": temperature,
+        "temperature_unit": "degree_Celsius",
+        "duration": "",
+        "duration_unit": "",
+    }
+
+
+def test_temperature_shift_leaves_melting_alone():
+    events = [event("InductionMelting", "1400"), event("Annealing", "900"), event("Press", "")]
+    shifted = _shift_last_temperature(events, taken=set())
+    assert [e["temperature"] for e in shifted] == ["1400", "950", ""]
+    # A step at the same temperature as the melt is not moved with the anneal.
+    same = [event("InductionMelting", "900"), event("Annealing", "900")]
+    assert [e["temperature"] for e in _shift_last_temperature(same, taken=set())] == ["900", "950"]
+
+
+def test_a_row_with_only_a_melting_temperature_is_not_a_shift_candidate():
+    only_melting = [event("InductionMelting", "1400"), event("AsCast", "")]
+    assert _shiftable_temperatures(only_melting) == []
+
+
+def test_shifted_questions_keep_their_melting_steps(records):
+    originals = {r["material_id"]: r["process_text"] for r in records if r["answerable"]}
+    for q in (r for r in records if r["unanswerable_kind"] == "temperature_shift"):
+        for step in q["process_text"].split(", then "):
+            if "melting" in step:
+                assert step in originals[q["material_id"]], q["qid"]
+
+
+def test_qids_are_shuffled_so_unanswerable_questions_are_not_the_last_block(rows, records):
+    unanswerable = [int(r["qid"][1:]) for r in records if not r["answerable"]]
+    answerable = [int(r["qid"][1:]) for r in records if r["answerable"]]
+    assert min(unanswerable) < max(answerable)
+    assert max(unanswerable) - min(unanswerable) + 1 > len(unanswerable)
+    assert sorted(unanswerable + answerable) == list(range(1, len(records) + 1))
+    again, _ = build_question_records(rows, seed=0)
+    assert [(r["qid"], r["question"]) for r in again] == [(r["qid"], r["question"]) for r in records]
 
 
 # --- split ---

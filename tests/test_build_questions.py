@@ -54,3 +54,29 @@ def test_llm_run_words_every_question_and_writes_the_cost(tmp_path, monkeypatch)
     assert cost["input_tokens"] == 10 * len(records)
     meta = json.loads((tmp_path / "questions_meta.json").read_text(encoding="utf-8"))
     assert meta["cost"] == cost
+
+
+class CrashingClient(RefusingClient):
+    """Refuses like RefusingClient, but crashes on the 5th call."""
+
+    def parse(self, **kwargs):
+        if self.calls == 4:
+            raise RuntimeError("power cut")
+        return super().parse(**kwargs)
+
+
+def test_llm_run_that_crashes_resumes_from_its_progress_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_questions.anthropic, "Anthropic", lambda: CrashingClient())
+    try:
+        build_questions.main(["--llm", "--seed", "0", "--out", str(tmp_path)])
+    except RuntimeError:
+        pass
+    progress = tmp_path / "questions_wording_progress.jsonl"
+    assert len(progress.read_text(encoding="utf-8").splitlines()) == 4
+
+    client = RefusingClient()
+    monkeypatch.setattr(build_questions.anthropic, "Anthropic", lambda: client)
+    build_questions.main(["--llm", "--seed", "0", "--out", str(tmp_path)])
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    assert client.calls == len(records) - 4
+    assert {r["wording_note"] for r in records} == {"the model refused"}

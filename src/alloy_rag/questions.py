@@ -82,6 +82,27 @@ SWAP_PROPERTIES = {
     "fracture_toughness": "megapascal * meter ** 0.5",
 }
 
+# Properties that measure nearly the same thing. A swap never picks one that shares a family with a property
+# measured for the alloy, because "tensile yield strength" would then have a near-twin answer in the paper.
+# A property that is not listed is a family of its own.
+PROPERTY_FAMILY = {
+    "yield_strength_tension": "strength",
+    "yield_strength_compression": "strength",
+    "ultimate_tensile_strength": "strength",
+    "ultimate_compressive_strength": "strength",
+    "fracture_strength_compression": "strength",
+    "transverse_strength": "strength",
+    "true_stress_tension": "strength",
+    "vickers_hardness": "hardness",
+    "berkovich_hardness": "hardness",
+    "fracture_strain_tension": "strain",
+    "fracture_strain_compression": "strain",
+    "fracture_strain_bending": "strain",
+    "ultimate_strain_compression": "strain",
+    "fracture_toughness": "toughness",
+    "work_of_fracture": "toughness",
+}
+
 # Temperature changes tried in this order, in the step's own unit. Small steps keep the new temperature realistic.
 TEMPERATURE_OFFSETS = (50, -50, 100, -100, 150, -150, 200, -200)
 
@@ -225,7 +246,7 @@ HAND_ALIASES: dict[tuple[str, str], str] = {
 
 
 def paper_alloy_name(
-    composition: Composition | str, paper_text: str, other_alloys: Collection[str] = (), paper_id: str = ""
+    composition: Composition | str, paper_text: str, paper_id: str, other_alloys: Collection[str] = ()
 ) -> tuple[str, str]:
     """Name the alloy the way its paper writes it, because search cannot match a name the paper never uses.
 
@@ -323,7 +344,9 @@ def build_question_records(rows: list[GroundTruthRow], seed: int) -> tuple[list[
     n_unanswerable = round(UNANSWERABLE_SHARE * len(answerable))
     unanswerable = _unanswerable_records(kept, n_unanswerable, random.Random(seed), lookup)
 
+    # Number the questions after a seeded shuffle, so the unanswerable ones are not one block at the end.
     records = answerable + unanswerable
+    random.Random(f"qid-order-{seed}").shuffle(records)
     for n, record in enumerate(records, start=1):
         record["qid"] = f"q{n:04d}"
     dropped = [{"row_id": row_id, "reason": reason} for row_id, reason in sorted(reasons.items())]
@@ -383,6 +406,7 @@ def _answerable_record(row: GroundTruthRow, lookup: _Lookup) -> dict:
         "process_text": process_text(row),
         "conditions": condition_text(row),
         "wording": "template",
+        "wording_note": "",  # why an LLM attempt failed, if one did; see wording.py
         "unanswerable_kind": "",
     }
     record["question"] = template_question(record)
@@ -433,7 +457,7 @@ def _unanswerable_records(kept: list[GroundTruthRow], n: int, rng: random.Random
 
 def _temperature_shift_records(kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup) -> list[dict]:
     """Make n temperature-shift questions from different materials. Fails loudly if there are too few candidates."""
-    candidates = [row for row in kept if any(event["temperature"] for event in _events(row))]
+    candidates = [row for row in kept if _shiftable_temperatures(_events(row))]
     records: list[dict] = []
     for row in _one_row_per_material(candidates, rng):
         if len(records) == n:
@@ -456,7 +480,8 @@ def _property_swap_records(kept: list[GroundTruthRow], n: int, rng: random.Rando
         if len(records) == n:
             break
         measured = _properties_of_alloy(row, lookup)
-        unmeasured = [prop for prop in SWAP_PROPERTIES if prop not in measured]
+        measured_families = {_family(prop) for prop in measured}
+        unmeasured = [prop for prop in SWAP_PROPERTIES if _family(prop) not in measured_families]
         if not unmeasured:
             continue
         record = _property_swap_record(row, rng.choice(unmeasured), lookup)
@@ -465,6 +490,10 @@ def _property_swap_records(kept: list[GroundTruthRow], n: int, rng: random.Rando
     if len(records) < n:
         raise ValueError(f"Only {len(records)} property-swap questions are possible, but {n} are needed")
     return records
+
+
+def _family(prop: str) -> str:
+    return PROPERTY_FAMILY.get(prop, prop)
 
 
 def _one_row_per_material(rows: list[GroundTruthRow], rng: random.Random) -> list[GroundTruthRow]:
@@ -497,13 +526,24 @@ def _properties_of_alloy(row: GroundTruthRow, lookup: _Lookup) -> set[str]:
     return {other.property for other in lookup.all_rows if lookup.same_alloy(other, row)}
 
 
+def _is_melting_or_casting(event: dict) -> bool:
+    """Melting and casting temperatures are not shifted: a changed melt temperature is not a realistic new state."""
+    return "Melting" in event["kind"] or "Cast" in event["kind"] or event["kind"] == "VacuumFurnace"
+
+
+def _shiftable_temperatures(events: list[dict]) -> list[float]:
+    return [
+        float(event["temperature"]) for event in events if event["temperature"] and not _is_melting_or_casting(event)
+    ]
+
+
 def _shift_last_temperature(events: list[dict], taken: set[float]) -> list[dict] | None:
-    """Move the last process temperature to a nearby value that no material of this alloy has in the paper.
+    """Move the last non-melting process temperature to a nearby value that no material of this alloy has.
 
     Steps at that same temperature move with it, so a heat-up step and its hold stay at one temperature.
     Returns the changed events, or None when every offset lands on a temperature the paper already has.
     """
-    old = [float(event["temperature"]) for event in events if event["temperature"]][-1]
+    old = _shiftable_temperatures(events)[-1]
     for offset in TEMPERATURE_OFFSETS:
         new = old + offset
         if new not in taken:
@@ -513,7 +553,7 @@ def _shift_last_temperature(events: list[dict], taken: set[float]) -> list[dict]
 
 def _with_temperature(event: dict, old: float, new: float) -> dict:
     """Return a copy of the event, with its temperature set to `new` if it was `old`."""
-    if event["temperature"] and float(event["temperature"]) == old:
+    if event["temperature"] and float(event["temperature"]) == old and not _is_melting_or_casting(event):
         return {**event, "temperature": f"{new:g}"}
     return dict(event)
 
