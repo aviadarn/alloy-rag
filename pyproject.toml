@@ -1,0 +1,23 @@
+[project]
+name = "alloy-rag"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Aviad Arnias", email = "aviad@a.team" }
+]
+requires-python = ">=3.12"
+dependencies = ["litxbench==0.1.3", "httpx"]
+
+[project.scripts]
+alloy-rag = "alloy_rag.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.0,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.ruff]
+line-length = 120
