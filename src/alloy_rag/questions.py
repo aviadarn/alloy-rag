@@ -9,9 +9,17 @@ import json
 import random
 import re
 from collections import Counter, defaultdict
+from collections.abc import Collection
+from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
+from litxbench.core.utils import load_transcribed_paper_text_only
+from pymatgen.core import Composition
+
+from alloy_rag.data.compositions import atomic_fractions, composition_key, display_formula, find_compositions
 from alloy_rag.data.ground_truth import GroundTruthRow
+from alloy_rag.data.text_format import normalize_markdown
 
 IN_SCOPE_QUALIFIERS = ("EXACT", "APPROXIMATE")
 UNANSWERABLE_SHARE = 0.10
@@ -19,6 +27,8 @@ DEV_PAPER_COUNT = 6
 MIN_DEV_ANSWERABLE = 80
 MAX_SPLIT_TRIES = 1000
 REVIEW_SAMPLE_SIZE = 50
+# The largest L1 distance between atomic fractions at which a paper's formula still names an alloy.
+MAX_NAME_DISTANCE = 0.10
 
 # Short symbols for the units of process steps and test conditions.
 UNIT_SYMBOLS = {"degree_Celsius": "°C", "kelvin": "K", "hour": "h", "minute": "min", "second": "s"}
@@ -189,6 +199,88 @@ def template_question(record: dict) -> str:
     )
 
 
+# --- The alloy name a question uses ---
+
+
+@cache
+def gold_paper_text(paper_id: str) -> str:
+    """The gold paper as normalized markdown: the same text the search will see. Each paper is read once."""
+    return normalize_markdown(load_transcribed_paper_text_only(paper_id))
+
+
+def paper_alloy_name(
+    composition: Composition | str, paper_text: str, other_alloys: Collection[str] = ()
+) -> tuple[str, str]:
+    """Name the alloy the way its paper writes it, because search cannot match a name the paper never uses.
+
+    Returns (name, how):
+    - "exact": the paper's most frequent spelling of this very composition, for example "Co33W07Al33Nb24Cr03".
+    - "closest": otherwise, the paper's formula nearest to this composition (L1 distance between atomic
+      fractions), if that distance is at most 0.10. This covers a measured composition next to a nominal name.
+      A formula whose key is in `other_alloys` (the other alloys this paper studies) is never borrowed,
+      because in this paper that name means a different alloy.
+    - "formula": otherwise, the computed formula.
+    """
+    found = _compositions_in(paper_text)
+    key = composition_key(composition)
+    exact = Counter(form for form, form_key in found if form_key == key)
+    if exact:
+        return exact.most_common(1)[0][0], "exact"
+    target = atomic_fractions(composition)
+    # One entry per spelling, in order of first appearance, so a tie goes to the earliest one.
+    candidates = dict.fromkeys(form for form, form_key in found if form_key not in other_alloys)
+    distances = {form: _l1_distance(target, atomic_fractions(form)) for form in candidates}
+    if distances:
+        nearest = min(distances, key=distances.get)
+        if distances[nearest] <= MAX_NAME_DISTANCE:
+            return nearest, "closest"
+    return _formula_text(composition), "formula"
+
+
+@cache
+def _compositions_in(paper_text: str) -> tuple[tuple[str, str], ...]:
+    """find_compositions, cached per text, because every alloy of a paper scans the same text."""
+    return tuple(find_compositions(paper_text))
+
+
+def _l1_distance(a: dict[str, float], b: dict[str, float]) -> float:
+    """Sum of the absolute differences in atomic fraction, over every element of either alloy."""
+    return sum(abs(a.get(element, 0.0) - b.get(element, 0.0)) for element in a.keys() | b.keys())
+
+
+def _formula_text(composition: Composition | str) -> str:
+    return composition if isinstance(composition, str) else display_formula(composition)
+
+
+def _alloy_names(rows: list[GroundTruthRow]) -> dict[tuple[str, str], tuple[str, str]]:
+    """Name every alloy of every paper, as (name, how). One name per alloy, so all of its rows agree."""
+    alloys_by_paper: dict[str, dict[str, str]] = defaultdict(dict)  # paper_id -> {composition_key: formula}
+    for row in rows:
+        alloys_by_paper[row.paper_id].setdefault(row.composition_key, row.composition)
+    names = {}
+    for paper_id, alloys in alloys_by_paper.items():
+        text = gold_paper_text(paper_id)
+        for key, formula in alloys.items():
+            names[(paper_id, key)] = paper_alloy_name(formula, text, other_alloys=alloys.keys() - {key})
+    return names
+
+
+@dataclass(frozen=True)
+class _Lookup:
+    """What the builder looks things up in: every row, the rows in scope, and each alloy's name in its paper."""
+
+    all_rows: list[GroundTruthRow]
+    in_scope_rows: list[GroundTruthRow]
+    names: dict[tuple[str, str], tuple[str, str]]  # (paper_id, composition_key) -> (name, how)
+
+    def alloy_name(self, row: GroundTruthRow) -> tuple[str, str]:
+        return self.names[(row.paper_id, row.composition_key)]
+
+    def same_alloy(self, a: GroundTruthRow, b: GroundTruthRow) -> bool:
+        """True when a reader of the question cannot tell the two alloys apart: same paper, same name."""
+        return a.paper_id == b.paper_id and self.alloy_name(a)[0] == self.alloy_name(b)[0]
+
+
 # --- Building all records ---
 
 
@@ -200,15 +292,15 @@ def build_question_records(rows: list[GroundTruthRow], seed: int) -> tuple[list[
     assign_split fill it in, because the split needs the finished records.
     """
     in_scope = [(row_id, row) for row_id, row in enumerate(rows) if _in_scope(row)]
-    in_scope_rows = [row for _, row in in_scope]
-    reasons = _drop_reasons(in_scope)
+    lookup = _Lookup(all_rows=rows, in_scope_rows=[row for _, row in in_scope], names=_alloy_names(rows))
+    reasons = _drop_reasons(in_scope, lookup)
     kept = [row for row_id, row in in_scope if row_id not in reasons]
 
     # Siblings come from every in-scope row, dropped ones too: a dropped value is still in the paper,
     # so a system can still answer with it by mistake.
-    answerable = [_answerable_record(row, in_scope_rows) for row in kept]
+    answerable = [_answerable_record(row, lookup) for row in kept]
     n_unanswerable = round(UNANSWERABLE_SHARE * len(answerable))
-    unanswerable = _unanswerable_records(kept, rows, in_scope_rows, n_unanswerable, random.Random(seed))
+    unanswerable = _unanswerable_records(kept, n_unanswerable, random.Random(seed), lookup)
 
     records = answerable + unanswerable
     for n, record in enumerate(records, start=1):
@@ -217,15 +309,15 @@ def build_question_records(rows: list[GroundTruthRow], seed: int) -> tuple[list[
     return records, dropped
 
 
-def _drop_reasons(in_scope: list[tuple[int, GroundTruthRow]]) -> dict[int, str]:
+def _drop_reasons(in_scope: list[tuple[int, GroundTruthRow]], lookup: _Lookup) -> dict[int, str]:
     """Find the rows that cannot become a fair question, with the reason for each.
 
     - no_process: the material has no processing history, so a question could not name its state.
-    - ambiguous: another row in the same paper would get the very same question (same alloy, process, property
-      and conditions), so the question would have two valid answers. This covers one material listed twice
-      under the same conditions, and two materials whose full process reads the same because the difference
-      (for example a sintering pressure) lives only in a step's free-text description. All rows of such a
-      group are dropped, because there is no fair way to pick one.
+    - ambiguous: another row in the same paper would get the very same question (same alloy name, process,
+      property and conditions), so the question would have two valid answers. This covers one material listed
+      twice under the same conditions; two materials whose full process reads the same because the difference
+      (for example a sintering pressure) lives only in a step's free-text description; and two alloys that
+      share one name in their paper. All rows of such a group are dropped, because there is no fair way to pick one.
     """
     reasons = {}
     groups = defaultdict(list)
@@ -233,7 +325,7 @@ def _drop_reasons(in_scope: list[tuple[int, GroundTruthRow]]) -> dict[int, str]:
         if not _events(row):
             reasons[row_id] = "no_process"
         else:
-            groups[_question_key(row)].append(row_id)
+            groups[_question_key(row, lookup)].append(row_id)
     for row_ids in groups.values():
         if len(row_ids) > 1:
             for row_id in row_ids:
@@ -241,12 +333,14 @@ def _drop_reasons(in_scope: list[tuple[int, GroundTruthRow]]) -> dict[int, str]:
     return reasons
 
 
-def _question_key(row: GroundTruthRow) -> tuple[str, ...]:
+def _question_key(row: GroundTruthRow, lookup: _Lookup) -> tuple[str, ...]:
     """Everything a question about this row says. Two rows with the same key would get the same question."""
-    return (row.paper_id, row.composition_key, process_text(row), row.property, condition_text(row))
+    name, _ = lookup.alloy_name(row)
+    return (row.paper_id, name, process_text(row), row.property, condition_text(row))
 
 
-def _answerable_record(row: GroundTruthRow, in_scope_rows: list[GroundTruthRow]) -> dict:
+def _answerable_record(row: GroundTruthRow, lookup: _Lookup) -> dict:
+    name, how = lookup.alloy_name(row)
     record = {
         "qid": "",  # numbered once every record exists
         "paper_id": row.paper_id,
@@ -256,13 +350,15 @@ def _answerable_record(row: GroundTruthRow, in_scope_rows: list[GroundTruthRow])
         "gold_value": float(row.value_num),  # LitXBench stores some values as int
         "gold_unit": row.unit,
         "qualifier": row.qualifier,
-        "sibling_values": _sibling_values(row, in_scope_rows),
+        "sibling_values": _sibling_values(row, lookup),
         "source": row.source,
         "source_type": row.source_type,
         "figure_only": row.source_type == "figure",
         "answerable": True,
         "split": "",  # filled by assign_split
-        "composition": row.composition,
+        "composition": name,
+        "composition_formula": row.composition,
+        "alloy_name_source": how,
         "process_text": process_text(row),
         "conditions": condition_text(row),
         "wording": "template",
@@ -272,26 +368,21 @@ def _answerable_record(row: GroundTruthRow, in_scope_rows: list[GroundTruthRow])
     return record
 
 
-def _sibling_values(row: GroundTruthRow, in_scope_rows: list[GroundTruthRow]) -> list[dict]:
+def _sibling_values(row: GroundTruthRow, lookup: _Lookup) -> list[dict]:
     """Values of the same alloy and property in the same paper, from another process state or other conditions.
 
     The scorer uses them to catch the main failure in this field: a number taken from the wrong state.
+    "Same alloy" means the same name in the paper, so alloys that share a name count as siblings too.
     """
     return [
         _sibling(other)
-        for other in _same_alloy_and_property(row, in_scope_rows)
+        for other in _same_alloy_and_property(row, lookup)
         if not (other.material_id == row.material_id and condition_text(other) == condition_text(row))
     ]
 
 
-def _same_alloy_and_property(row: GroundTruthRow, in_scope_rows: list[GroundTruthRow]) -> list[GroundTruthRow]:
-    return [
-        other
-        for other in in_scope_rows
-        if other.paper_id == row.paper_id
-        and other.composition_key == row.composition_key
-        and other.property == row.property
-    ]
+def _same_alloy_and_property(row: GroundTruthRow, lookup: _Lookup) -> list[GroundTruthRow]:
+    return [other for other in lookup.in_scope_rows if lookup.same_alloy(other, row) and other.property == row.property]
 
 
 def _sibling(row: GroundTruthRow) -> dict:
@@ -306,13 +397,7 @@ def _sibling(row: GroundTruthRow) -> dict:
 # --- Unanswerable questions ---
 
 
-def _unanswerable_records(
-    kept: list[GroundTruthRow],
-    all_rows: list[GroundTruthRow],
-    in_scope_rows: list[GroundTruthRow],
-    n: int,
-    rng: random.Random,
-) -> list[dict]:
+def _unanswerable_records(kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup) -> list[dict]:
     """Make n questions that look real but have no answer: half move a process temperature, half swap the property.
 
     Each one starts from a real question and changes one thing. Its material_id keeps the material it was made
@@ -320,28 +405,22 @@ def _unanswerable_records(
     "not in the corpus".
     """
     n_shift = n // 2
-    shifted = _temperature_shift_records(kept, all_rows, in_scope_rows, n_shift, rng)
-    swapped = _property_swap_records(kept, all_rows, in_scope_rows, n - n_shift, rng)
+    shifted = _temperature_shift_records(kept, n_shift, rng, lookup)
+    swapped = _property_swap_records(kept, n - n_shift, rng, lookup)
     return shifted + swapped
 
 
-def _temperature_shift_records(
-    kept: list[GroundTruthRow],
-    all_rows: list[GroundTruthRow],
-    in_scope_rows: list[GroundTruthRow],
-    n: int,
-    rng: random.Random,
-) -> list[dict]:
+def _temperature_shift_records(kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup) -> list[dict]:
     """Make n temperature-shift questions from different materials. Fails loudly if there are too few candidates."""
     candidates = [row for row in kept if any(event["temperature"] for event in _events(row))]
     records: list[dict] = []
     for row in _one_row_per_material(candidates, rng):
         if len(records) == n:
             break
-        new_events = _shift_last_temperature(_events(row), _temperatures_of_alloy(row, all_rows))
+        new_events = _shift_last_temperature(_events(row), _temperatures_of_alloy(row, lookup))
         if new_events is None:
             continue
-        record = _temperature_shift_record(row, new_events, in_scope_rows)
+        record = _temperature_shift_record(row, new_events, lookup)
         if not _same_question_exists(record, records):
             records.append(record)
     if len(records) < n:
@@ -349,23 +428,17 @@ def _temperature_shift_records(
     return records
 
 
-def _property_swap_records(
-    kept: list[GroundTruthRow],
-    all_rows: list[GroundTruthRow],
-    in_scope_rows: list[GroundTruthRow],
-    n: int,
-    rng: random.Random,
-) -> list[dict]:
+def _property_swap_records(kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup) -> list[dict]:
     """Make n property-swap questions from different materials. Fails loudly if there are too few candidates."""
     records: list[dict] = []
     for row in _one_row_per_material(kept, rng):
         if len(records) == n:
             break
-        measured = _properties_of_alloy(row, all_rows)
+        measured = _properties_of_alloy(row, lookup)
         unmeasured = [prop for prop in SWAP_PROPERTIES if prop not in measured]
         if not unmeasured:
             continue
-        record = _property_swap_record(row, rng.choice(unmeasured), in_scope_rows)
+        record = _property_swap_record(row, rng.choice(unmeasured), lookup)
         if not _same_question_exists(record, records):
             records.append(record)
     if len(records) < n:
@@ -387,24 +460,20 @@ def _same_question_exists(record: dict, records: list[dict]) -> bool:
     return any(other["question"] == record["question"] for other in records)
 
 
-def _temperatures_of_alloy(row: GroundTruthRow, all_rows: list[GroundTruthRow]) -> set[float]:
+def _temperatures_of_alloy(row: GroundTruthRow, lookup: _Lookup) -> set[float]:
     """Every temperature written for this alloy in this paper, in process steps or as a test temperature."""
     temperatures = set()
-    for other in all_rows:
-        if other.paper_id == row.paper_id and other.composition_key == row.composition_key:
+    for other in lookup.all_rows:
+        if lookup.same_alloy(other, row):
             temperatures |= {float(event["temperature"]) for event in _events(other) if event["temperature"]}
             if other.test_temperature:
                 temperatures.add(float(other.test_temperature))
     return temperatures
 
 
-def _properties_of_alloy(row: GroundTruthRow, all_rows: list[GroundTruthRow]) -> set[str]:
+def _properties_of_alloy(row: GroundTruthRow, lookup: _Lookup) -> set[str]:
     """Every property measured for this alloy in this paper, at any level and with any qualifier."""
-    return {
-        other.property
-        for other in all_rows
-        if other.paper_id == row.paper_id and other.composition_key == row.composition_key
-    }
+    return {other.property for other in lookup.all_rows if lookup.same_alloy(other, row)}
 
 
 def _shift_last_temperature(events: list[dict], taken: set[float]) -> list[dict] | None:
@@ -428,19 +497,19 @@ def _with_temperature(event: dict, old: float, new: float) -> dict:
     return dict(event)
 
 
-def _temperature_shift_record(row: GroundTruthRow, new_events: list[dict], in_scope_rows: list[GroundTruthRow]) -> dict:
+def _temperature_shift_record(row: GroundTruthRow, new_events: list[dict], lookup: _Lookup) -> dict:
     """A real question with one process temperature moved to a value the paper never used."""
-    record = _answerable_record(row, in_scope_rows)
+    record = _answerable_record(row, lookup)
     record["process_text"] = events_text(new_events)
     # Every real value of this alloy and property comes from another state, so all of them are siblings.
-    record["sibling_values"] = [_sibling(other) for other in _same_alloy_and_property(row, in_scope_rows)]
+    record["sibling_values"] = [_sibling(other) for other in _same_alloy_and_property(row, lookup)]
     _clear_answer(record, "temperature_shift")
     return record
 
 
-def _property_swap_record(row: GroundTruthRow, new_property: str, in_scope_rows: list[GroundTruthRow]) -> dict:
+def _property_swap_record(row: GroundTruthRow, new_property: str, lookup: _Lookup) -> dict:
     """A real question that asks for a property the paper never measured for this alloy."""
-    record = _answerable_record(row, in_scope_rows)
+    record = _answerable_record(row, lookup)
     record["property"] = new_property
     record["gold_unit"] = SWAP_PROPERTIES[new_property]
     # The old conditions, such as a test temperature, belonged to the old property.
@@ -510,6 +579,7 @@ def count_summary(records: list[dict], dropped: list[dict]) -> dict:
     reasons = Counter(d["reason"] for d in dropped)
     summary["dropped"] = {"ambiguous": reasons["ambiguous"], "no_process": reasons["no_process"]}
     summary["wording"] = dict(Counter(r["wording"] for r in records))
+    summary["alloy_name_source"] = dict(Counter(r["alloy_name_source"] for r in records))
     return summary
 
 

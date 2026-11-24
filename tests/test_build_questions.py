@@ -23,6 +23,7 @@ def test_template_run_writes_every_output(tmp_path, capsys):
     assert {r["split"] for r in records} == {"dev", "test"}
     assert meta["counts"]["dev"]["answerable"] >= 80
     assert meta["counts"]["wording"] == {"template": len(records)}
+    assert sum(meta["counts"]["alloy_name_source"].values()) == len(records)
     assert meta["cost"] is None
     assert "dev" in capsys.readouterr().out
 

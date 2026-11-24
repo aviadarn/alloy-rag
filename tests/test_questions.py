@@ -5,12 +5,16 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+from pymatgen.core import Composition
 
+from alloy_rag.data.compositions import composition_key
 from alloy_rag.data.ground_truth import build_ground_truth
 from alloy_rag.questions import (
     assign_split,
     build_question_records,
     condition_text,
+    gold_paper_text,
+    paper_alloy_name,
     process_text,
     select_rows,
     split_papers,
@@ -18,6 +22,7 @@ from alloy_rag.questions import (
 )
 
 E21050448 = "doi_10_3390__e21050448"
+SUBSCRIPT_DIGITS = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 NCOMMS = "doi_10_1038__ncomms10602"
 
 RECORD_FIELDS = {
@@ -36,6 +41,8 @@ RECORD_FIELDS = {
     "answerable",
     "split",
     "composition",
+    "composition_formula",
+    "alloy_name_source",
     "process_text",
     "conditions",
     "wording",
@@ -128,6 +135,66 @@ def test_condition_text(rows):
     assert condition_text(plain) == ""
     percentile = next(r for r in rows if r.measurement_group == "ASTM E-112 optical comparison;p60")
     assert condition_text(percentile) == "measured by ASTM E-112 optical comparison, 60th percentile"
+
+
+# --- the alloy name a question uses ---
+
+
+def test_paper_alloy_name_exact_uses_the_papers_spelling():
+    # The paper writes "Co33W07Al33Nb24Cr03", with zero padding, not the computed "Co33W7Al33Nb24Cr3".
+    text = gold_paper_text("doi_10_1038__s41467_019_10533_1")
+    assert paper_alloy_name("Co33W7Al33Nb24Cr3", text) == ("Co33W07Al33Nb24Cr03", "exact")
+
+
+def test_paper_alloy_name_exact_picks_the_most_frequent_spelling():
+    text = "Hf-Mo-Nb-Ta-Ti-Zr was cast. HfMoNbTaTiZr is hard. HfMoNbTaTiZr is brittle."
+    assert paper_alloy_name("HfMoNbTaTiZr", text) == ("HfMoNbTaTiZr", "exact")
+
+
+def test_paper_alloy_name_closest_names_a_measured_composition_by_its_nominal_name():
+    text = "The nominal AlCoCrFeNi alloy and the NbTaTiZr alloy were cast."
+    assert paper_alloy_name("Al0.21Co0.2Cr0.19Fe0.2Ni0.2", text) == ("AlCoCrFeNi", "closest")
+
+
+def test_paper_alloy_name_never_borrows_the_name_of_another_studied_alloy():
+    text = "The AlCoCrFeNi alloy was compared with its Mo-containing variant."
+    other_alloys = {composition_key("AlCoCrFeNi")}
+    assert paper_alloy_name("Al0.2Co0.2Cr0.19Fe0.2Ni0.2Mo0.01", text, other_alloys) == (
+        "Al0.2Co0.2Cr0.19Fe0.2Ni0.2Mo0.01",
+        "formula",
+    )
+
+
+def test_paper_alloy_name_falls_back_to_the_formula():
+    assert paper_alloy_name("Al0.5CoCrFeNi", "Only NbTaTiZr is named here.") == ("Al0.5CoCrFeNi", "formula")
+    assert paper_alloy_name(Composition("CoCrFeNiMo0.2"), "No formula at all.") == ("CoCrFeNiMo0.2", "formula")
+
+
+def test_records_name_alloys_as_their_papers_do(records):
+    for r in records:
+        assert r["alloy_name_source"] in {"exact", "closest", "formula"}
+        if r["alloy_name_source"] == "formula":
+            assert r["composition"] == r["composition_formula"]
+        else:
+            assert r["composition"] in gold_paper_text(r["paper_id"]).translate(SUBSCRIPT_DIGITS)
+    renamed = find_record(records, "doi_10_1038__s41467_019_10533_1#m0", "vickers_hardness")
+    assert renamed["composition"] == "Co33W07Al33Nb24Cr03"
+    assert renamed["question"].startswith("What is the Vickers hardness of Co33W07Al33Nb24Cr03 after")
+
+
+def test_coatings_questions_have_no_long_fractions_unless_they_fall_back(records):
+    coatings = [r for r in records if r["paper_id"] == "doi_10_3390__coatings9010016"]
+    assert coatings
+    for r in coatings:
+        assert r["alloy_name_source"] == "formula" or not re.search(r"\d\.\d{4,}", r["composition"])
+
+
+def test_a_variant_alloy_is_not_named_after_the_base_alloy(records):
+    # e21020169 studies a base alloy and Mo and Hf variants; the variants sit within 0.02 of the base alloy.
+    base = "Al10Co25Cr8Fe15Ni36Ti6"
+    variants = [r for r in records if r["paper_id"] == "doi_10_3390__e21020169" and r["composition_formula"] != base]
+    assert variants
+    assert all(r["composition"] != base for r in variants)
 
 
 # --- records ---

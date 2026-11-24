@@ -79,6 +79,7 @@ def format_summary(meta: dict) -> str:
         f"  unanswerable kinds: {_join_counts(counts['unanswerable_kind'])}",
         f"  dropped: {_join_counts(counts['dropped'])}",
         f"  wording: {_join_counts(counts['wording'])}",
+        f"  alloy names: {_join_counts(counts['alloy_name_source'])}",
         f"  dev papers: {', '.join(meta['dev_paper_ids'])}",
     ]
     if meta["cost"] is not None:
