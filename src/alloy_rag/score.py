@@ -17,10 +17,14 @@ from collections import defaultdict
 from pathlib import Path
 
 from alloy_rag.chunking import Chunk, load_corpus
+
+# The hash of questions.jsonl and the papers that run_slice records in config.json, to check a run's data.
 from alloy_rag.run_slice import _data_fingerprint
 from alloy_rag.scoring import locate_gold_chunks, score_answer, summarize, summarize_by_source_type
 
+# D12: the highest closed-book accuracy on answerable dev questions that passes without a warning.
 CLOSED_BOOK_GATE = 0.15
+# The metrics in the run table, the source type table and the comparison table, in print order.
 RUN_METRICS = [
     "gold_chunk_found_rate",
     "hit@1",
@@ -39,8 +43,18 @@ RUN_METRICS = [
 ]
 SOURCE_TYPE_METRICS = ["n", "gold_chunk_found_rate", "hit@1", "hit@5", "hit@10", "accuracy", "wrong_state_rate"]
 COMPARE_METRICS = ["n", "hit@10", "accuracy", "wrong_state_rate", "citation_ok_rate", "abstention_accuracy"]
-COMPARE_HEADER = ["run", "retriever", "k", "n", "hit@10", "accuracy", "wrong_state", "citation_ok"]
-COMPARE_HEADER += ["abstention_accuracy", "cost $"]
+COMPARE_HEADER = [
+    "run",
+    "retriever",
+    "k",
+    "n",
+    "hit@10",
+    "accuracy",
+    "wrong_state",
+    "citation_ok",
+    "abstention_accuracy",
+    "cost $",
+]
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -130,13 +144,16 @@ def format_run(summary: dict) -> str:
     for split, metrics in summary["by_split"].items():
         lines += ["", f"{split}: {metrics['n']} questions, {metrics['n_answerable']} of them answerable"]
         lines += _table(["metric", "value"], [[name, _show(metrics[name])] for name in RUN_METRICS])
-        by_type = summary["by_source_type"][split]
-        rows = [
-            [source_type] + [_show(metrics[name]) for name in SOURCE_TYPE_METRICS]
-            for source_type, metrics in by_type.items()
-        ]
-        lines += ["", *_table(["source_type", *SOURCE_TYPE_METRICS], rows)]
+        lines += ["", *_source_type_table(summary["by_source_type"][split])]
     return "\n".join(lines + _loud(summary["warnings"]))
+
+
+def _source_type_table(by_source_type: dict[str, dict]) -> list[str]:
+    rows = [
+        [source_type, *(_show(group[name]) for name in SOURCE_TYPE_METRICS)]
+        for source_type, group in by_source_type.items()
+    ]
+    return _table(["source_type", *SOURCE_TYPE_METRICS], rows)
 
 
 def format_comparison(summaries: list[dict]) -> str:
