@@ -1,6 +1,11 @@
-"""Run the thin slice: BM25 retrieval for each question and, with --llm, the answer step.
+"""Run the thin slice: retrieval for each question and, with --llm, the answer step.
 
-    uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--llm] [--effort low] [--run-id NAME]
+    uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--retriever bm25] [--llm]
+        [--effort low] [--run-id NAME]
+
+The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank and none. none retrieves nothing, which is
+the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless --cache-dir says
+otherwise.
 
 Writes runs/<run_id>/config.json, answers.jsonl (one line per question) and cost.json. Each line is appended as soon
 as its question is done, so a crash keeps the finished work, and a rerun with the same run_id skips those questions.
@@ -10,6 +15,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -17,10 +23,10 @@ import anthropic
 
 from alloy_rag.answer import MODEL, USD_PER_MILLION_INPUT_TOKENS, USD_PER_MILLION_OUTPUT_TOKENS, answer_question
 from alloy_rag.chunking import Chunk, load_corpus
-from alloy_rag.retrieval import BM25Retriever, Retriever
+from alloy_rag.retrieval import RETRIEVER_NAMES, Retriever, make_retriever
 
 # A rerun that resumes a run must keep these and the same data files, or answers.jsonl would mix two runs.
-SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort")
+SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort", "retriever")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -35,6 +41,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--split", choices=["dev", "test"], default="dev")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions of the split")
     parser.add_argument("--k", type=int, default=10, help="chunks retrieved per question")
+    parser.add_argument("--retriever", choices=RETRIEVER_NAMES, default="bm25", help="none means closed book")
+    parser.add_argument("--device", default="cpu", help="where the embedding and re-rank models run")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="default <data>/cache/embeddings")
     parser.add_argument("--llm", action="store_true", help="also ask the answer model")
     parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="low")
     parser.add_argument("--run-id", default=datetime.now().strftime("%Y%m%d-%H%M%S"))
@@ -58,7 +67,10 @@ def run(args: argparse.Namespace, client=None) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
     _write_json(config, run_dir / "config.json")
 
-    retriever = BM25Retriever(chunks)
+    started = time.perf_counter()
+    cache_dir = args.cache_dir or args.data / "cache" / "embeddings"
+    retriever = make_retriever(args.retriever, chunks, cache_dir=cache_dir, device=args.device)
+    build_seconds = time.perf_counter() - started
     answers_path = run_dir / "answers.jsonl"
     finished = {line["qid"] for line in _read_lines(answers_path)}
     for record in questions:
@@ -69,7 +81,7 @@ def run(args: argparse.Namespace, client=None) -> dict:
     lines = _read_lines(answers_path)
     cost = cost_summary(lines)
     _write_json(cost, run_dir / "cost.json")
-    return summarize(lines, cost)
+    return summarize(lines, cost) | {"build_seconds": build_seconds}
 
 
 def load_questions(path: Path, split: str, limit: int | None) -> list[dict]:
@@ -83,14 +95,18 @@ def question_line(record: dict, retriever: Retriever, k: int, client, effort: st
     """Retrieve k chunks for one question and, when a client is given, answer it from them.
 
     Only the question text goes to the retriever and the answer model. The gold value in the record never does.
+    The line records how long the retrieval alone took, without the answer step.
     """
+    started = time.perf_counter()
     results = retriever.search(record["question"], k)
+    retrieval_seconds = time.perf_counter() - started
     line = {
         "qid": record["qid"],
         "paper_id": record["paper_id"],
         "retrieved_chunk_ids": [chunk.chunk_id for chunk, _ in results],
         "retrieved_scores": [round(score, 6) for _, score in results],
         "gold_paper_chunks": sum(chunk.paper_id == record["paper_id"] for chunk, _ in results),
+        "retrieval_seconds": round(retrieval_seconds, 4),
     }
     if client is not None:
         line |= answer_question(client, record["question"], [chunk for chunk, _ in results], effort)
@@ -106,22 +122,26 @@ def cost_summary(lines: list[dict]) -> dict:
 
 
 def summarize(lines: list[dict], cost: dict) -> dict:
-    """How often retrieval reached the gold paper, how many answers failed, and what it cost."""
+    """How often retrieval reached the gold paper, how fast it was, how many answers failed, and what it cost."""
     n = len(lines)
+    timed = [line["retrieval_seconds"] for line in lines if "retrieval_seconds" in line]
     return {
         "questions": n,
         "mean_gold_chunks": sum(line["gold_paper_chunks"] for line in lines) / n if n else 0.0,
         "gold_paper_in_top_k": sum(line["gold_paper_chunks"] > 0 for line in lines) / n if n else 0.0,
         "refusals": sum(line.get("stop_reason") == "refusal" for line in lines),
         "errors": sum(line.get("error") is not None for line in lines),
+        "seconds_per_query": sum(timed) / len(timed) if timed else 0.0,
         "cost": cost,
     }
 
 
 def format_summary(summary: dict, args: argparse.Namespace) -> str:
     cost = summary["cost"]
+    timing = f"built in {summary['build_seconds']:.1f} s, {summary['seconds_per_query']:.3f} s per query"
     lines = [
         f"run {args.run_id}: {summary['questions']} {args.split} questions",
+        f"retriever {args.retriever}: {timing}",
         f"mean chunks from the gold paper in the top {args.k}: {summary['mean_gold_chunks']:.2f}",
         f"questions with the gold paper in the top {args.k}: {summary['gold_paper_in_top_k']:.0%}",
     ]
@@ -151,7 +171,8 @@ def _check_same_settings(config_path: Path, config: dict) -> None:
     if not config_path.exists():
         return
     old = json.loads(config_path.read_text(encoding="utf-8"))
-    changed = [name for name in SETTINGS_THAT_CHANGE_ANSWERS if old["args"][name] != config["args"][name]]
+    # .get, because a run made before a setting existed has no value for it, and then counts as changed.
+    changed = [name for name in SETTINGS_THAT_CHANGE_ANSWERS if old["args"].get(name) != config["args"][name]]
     if old.get("data_sha256") != config["data_sha256"]:
         changed.append("data files")
     if changed:
