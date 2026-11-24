@@ -140,6 +140,11 @@ def test_records_have_the_contract_fields(records):
     assert len(set(qids)) == len(qids)
 
 
+def test_gold_and_sibling_values_are_floats(records):
+    assert all(isinstance(r["gold_value"], float) for r in records if r["answerable"])
+    assert all(isinstance(s["value"], float) for r in records for s in r["sibling_values"])
+
+
 def test_template_question(records):
     q = find_record(records, f"{E21050448}#m2", "fracture_strain_tension")
     assert q["question"] == (

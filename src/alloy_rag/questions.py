@@ -251,7 +251,7 @@ def _answerable_record(row: GroundTruthRow, in_scope_rows: list[GroundTruthRow])
         "material_id": row.material_id,
         "question": "",  # written below from the other fields
         "property": row.property,
-        "gold_value": row.value_num,
+        "gold_value": float(row.value_num),  # LitXBench stores some values as int
         "gold_unit": row.unit,
         "qualifier": row.qualifier,
         "sibling_values": _sibling_values(row, in_scope_rows),
@@ -294,7 +294,7 @@ def _same_alloy_and_property(row: GroundTruthRow, in_scope_rows: list[GroundTrut
 
 def _sibling(row: GroundTruthRow) -> dict:
     return {
-        "value": row.value_num,
+        "value": float(row.value_num),
         "unit": row.unit,
         "process_text": process_text(row),
         "conditions": condition_text(row),
