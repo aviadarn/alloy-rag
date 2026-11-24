@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -166,6 +167,35 @@ def test_a_rerun_after_a_code_change_is_refused(data_dir, monkeypatch):
     monkeypatch.setattr(alloy_rag.run_slice, "_code_fingerprint", lambda: "0123456789abcdef")
     with pytest.raises(SystemExit, match="code"):
         run(parse_args(args_for(data_dir, "--run-id", "edited")))
+
+
+@pytest.fixture
+def package_copy(tmp_path) -> Path:
+    """A copy of src/alloy_rag, so a test can edit modules without touching the real ones."""
+    copy = tmp_path / "alloy_rag_copy"
+    shutil.copytree(Path(alloy_rag.run_slice.__file__).parent, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    return copy
+
+
+@pytest.mark.parametrize("module", alloy_rag.run_slice.CODE_FILES_THAT_CHANGE_ANSWERS)
+def test_editing_a_module_that_changes_the_answers_changes_the_code_fingerprint(package_copy, module):
+    before = alloy_rag.run_slice._code_fingerprint(package_copy)
+    with (package_copy / module).open("a", encoding="utf-8") as f:
+        f.write("\n# an edit\n")
+    assert alloy_rag.run_slice._code_fingerprint(package_copy) != before
+
+
+@pytest.mark.parametrize("module", ["scoring.py", "score.py", "units.py", "wording.py"])
+def test_editing_a_scoring_module_keeps_the_code_fingerprint(package_copy, module):
+    before = alloy_rag.run_slice._code_fingerprint(package_copy)
+    with (package_copy / module).open("a", encoding="utf-8") as f:
+        f.write("\n# an edit\n")
+    assert alloy_rag.run_slice._code_fingerprint(package_copy) == before
+
+
+def test_every_listed_module_exists():
+    package = Path(alloy_rag.run_slice.__file__).parent
+    assert all((package / name).is_file() for name in alloy_rag.run_slice.CODE_FILES_THAT_CHANGE_ANSWERS)
 
 
 def test_a_resume_keeps_the_config_of_the_run_it_continues(data_dir):

@@ -28,6 +28,18 @@ from alloy_rag.retrieval import RETRIEVER_NAMES, Retriever, make_retriever
 # A rerun that resumes a run must keep these, the same data files and the same code, or answers.jsonl would mix
 # two runs.
 SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort", "retriever")
+# Only these modules decide what a question's answer line contains: the chunks, the retrievers, the tokenizer (and
+# data/compositions.py, which the tokenizer uses), the prompt and this file. The scorer, the unit code and the wording
+# code run after the answers are saved. Editing them must not block resuming a paid run, which would pay again.
+# Paths are relative to src/alloy_rag.
+CODE_FILES_THAT_CHANGE_ANSWERS = (
+    "answer.py",
+    "retrieval.py",
+    "chunking.py",
+    "tokenize.py",
+    "run_slice.py",
+    "data/compositions.py",
+)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -182,7 +194,7 @@ def _check_same_settings(config_path: Path, config: dict) -> None:
     if old.get("data_sha256") != config["data_sha256"]:
         changed.append("data files")
     if old.get("code_sha256") != config["code_sha256"]:
-        changed.append("code (src/alloy_rag)")
+        changed.append("code (the modules that change answers)")
     if changed:
         raise SystemExit(f"run {config['args']['run_id']} exists with other {', '.join(changed)}; use a new --run-id")
 
@@ -196,16 +208,17 @@ def data_fingerprint(data_dir: Path) -> str:
     return digest.hexdigest()[:16]
 
 
-def _code_fingerprint() -> str:
-    """A short hash of every .py file under src/alloy_rag, so a resume can tell that the code has changed.
+def _code_fingerprint(package: Path | None = None) -> str:
+    """A short hash of the modules in CODE_FILES_THAT_CHANGE_ANSWERS, so a resume can tell that they changed.
 
     The git commit is not enough: it misses uncommitted edits, and a new commit may change only tests or docs.
+    `package` is the src/alloy_rag folder to read. Tests pass a copy of it.
     """
-    package = Path(__file__).parent
+    package = package or Path(__file__).parent
     digest = hashlib.sha256()
-    for path in sorted(package.rglob("*.py")):
-        digest.update(path.relative_to(package).as_posix().encode())
-        digest.update(path.read_bytes())
+    for name in CODE_FILES_THAT_CHANGE_ANSWERS:
+        digest.update(name.encode())
+        digest.update((package / name).read_bytes())
     return digest.hexdigest()[:16]
 
 
