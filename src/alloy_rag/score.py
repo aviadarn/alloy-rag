@@ -24,7 +24,7 @@ from alloy_rag.scoring import locate_gold_chunks, score_answer, summarize, summa
 
 # D12: the highest closed-book accuracy on answerable dev questions that passes without a warning.
 CLOSED_BOOK_GATE = 0.15
-# The metrics in the run table, the source type table and the comparison table, in print order.
+# The metrics in the run table and in the source type table, in print order.
 RUN_METRICS = [
     "gold_chunk_found_rate",
     "hit@1",
@@ -43,18 +43,15 @@ RUN_METRICS = [
     "unit_errors",
 ]
 SOURCE_TYPE_METRICS = ["n", "gold_chunk_found_rate", "hit@1", "hit@5", "hit@10", "accuracy", "wrong_state_rate"]
-COMPARE_METRICS = ["n", "hit@10", "accuracy", "wrong_state_rate", "citation_ok_rate", "abstention_accuracy"]
-COMPARE_HEADER = [
-    "run",
-    "retriever",
-    "k",
-    "n",
-    "hit@10",
-    "accuracy",
-    "wrong_state",
-    "citation_ok",
-    "abstention_accuracy",
-    "cost $",
+# The --compare columns between "run, retriever, k" and "cost $": (header, metric in the split's summary).
+COMPARE_COLUMNS = [
+    ("n", "n"),
+    ("hit@10", "hit@10"),
+    ("accuracy", "accuracy"),
+    ("wrong_state", "wrong_state_rate"),
+    ("wrong_other_paper", "wrong_other_paper_rate"),
+    ("citation_ok", "citation_ok_rate"),
+    ("abstention_accuracy", "abstention_accuracy"),
 ]
 
 
@@ -180,15 +177,16 @@ def _source_type_table(by_source_type: dict[str, dict]) -> list[str]:
 
 
 def format_comparison(summaries: list[dict]) -> str:
-    """One row per run, on the run's own split, then the warnings of every run."""
+    """One row per run with the headline metrics of the run's own split, then the warnings of every run."""
+    header = ["run", "retriever", "k", *(column for column, _ in COMPARE_COLUMNS), "cost $"]
     rows = []
     for summary in summaries:
         metrics = summary["by_split"].get(summary["split"], {})
+        values = [_show(metrics.get(name)) for _, name in COMPARE_COLUMNS]
         cost = "-" if summary["cost_usd"] is None else f"{summary['cost_usd']:.4f}"
-        values = [_show(metrics.get(name)) for name in COMPARE_METRICS]
         rows.append([summary["run"], summary["retriever"], str(summary["k"]), *values, cost])
     warnings = [warning for summary in summaries for warning in summary["warnings"]]
-    return "\n".join(_table(COMPARE_HEADER, rows) + _loud(warnings))
+    return "\n".join(_table(header, rows) + _loud(warnings))
 
 
 def _table(header: list[str], rows: list[list[str]]) -> list[str]:

@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from alloy_rag.run_slice import _data_fingerprint
-from alloy_rag.score import main
+from alloy_rag.score import closed_book_warning, main
 
 GOLD_A = """## Annealing of CoCrFeNiMo0.2
 
@@ -96,11 +96,17 @@ def answer(qid: str, retrieved: list[str], value=None, unit=None, cited=(), not_
     }
 
 
-def make_run(data_dir: Path, run_id: str, k: int, lines: list[dict], est_usd: float = 0.0) -> Path:
-    """A run folder as run_slice writes it: config.json, answers.jsonl and cost.json."""
+def make_run(
+    data_dir: Path, run_id: str, k: int, lines: list[dict], est_usd: float = 0.0, retriever: str | None = None
+) -> Path:
+    """A run folder as run_slice writes it: config.json, answers.jsonl and cost.json.
+
+    With no retriever, the config has no "retriever" arg, like a run made before that flag existed.
+    """
     run_dir = data_dir.parent / "runs" / run_id
     run_dir.mkdir(parents=True)
-    config = {"args": {"run_id": run_id, "split": "dev", "k": k}, "data_sha256": _data_fingerprint(data_dir)}
+    args = {"run_id": run_id, "split": "dev", "k": k} | ({"retriever": retriever} if retriever else {})
+    config = {"args": args, "data_sha256": _data_fingerprint(data_dir)}
     (run_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (run_dir / "answers.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
     (run_dir / "cost.json").write_text(json.dumps({"est_usd": est_usd}), encoding="utf-8")
@@ -192,6 +198,7 @@ def test_compare_prints_one_row_per_scored_run(bm25_run, closed_book_run, data_d
     main(["--compare", str(bm25_run), str(closed_book_run)])
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].split()[:4] == ["run", "retriever", "k", "n"] and lines[0].endswith("cost $")
+    assert "wrong_other_paper" in lines[0].split()
     rows = [line.split() for line in lines[1:] if line.split() and line.split()[0] in ("bm25", "closed")]
     assert [row[:4] for row in rows] == [["bm25", "bm25", "3", "3"], ["closed", "none", "0", "3"]]
 
@@ -226,6 +233,30 @@ def test_a_closed_book_run_at_or_below_15_percent_prints_no_warning(data_dir, ca
     run_dir = make_run(data_dir, "closed-low", 0, lines)
     score(run_dir, data_dir)
     assert "WARNING" not in capsys.readouterr().out
+
+
+def closed_book_summary(accuracy: float, closed_book: bool = True) -> dict:
+    return {"closed_book": closed_book, "by_split": {"dev": {"accuracy": accuracy}}}
+
+
+def test_the_closed_book_gate_fires_above_15_percent_and_not_at_it():
+    assert closed_book_warning(closed_book_summary(0.15)) is None
+    assert closed_book_warning(closed_book_summary(3 / 20)) is None  # 3 right out of 20
+    assert closed_book_warning(closed_book_summary(0.151)) == (
+        "closed-book accuracy 15.1% > 15%: check memorization before trusting retrieval rows"
+    )
+    assert closed_book_warning(closed_book_summary(0.9, closed_book=False)) is None
+
+
+def test_a_run_with_retriever_none_is_closed_book_even_with_k_above_zero(data_dir, capsys):
+    lines = [answer("q1", [], 350.0, "HV"), answer("q2", [], 1.0, "MPa"), answer("q3", [], not_found=True)]
+    run_dir = make_run(data_dir, "none-k10", 10, lines, retriever="none")
+    score(run_dir, data_dir)
+
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert (summary["retriever"], summary["k"], summary["closed_book"]) == ("none", 10, True)
+    assert summary["by_split"]["dev"]["hit@1"] is None
+    assert "closed-book accuracy 50.0% > 15%" in capsys.readouterr().out
 
 
 def test_scoring_warns_when_the_data_changed_since_the_run(bm25_run, data_dir, capsys):
