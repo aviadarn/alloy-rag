@@ -1,0 +1,188 @@
+"""Run the thin slice: BM25 retrieval for each question and, with --llm, the answer step.
+
+    uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--llm] [--effort low] [--run-id NAME]
+
+Writes runs/<run_id>/config.json, answers.jsonl (one line per question) and cost.json. Each line is appended as soon
+as its question is done, so a crash keeps the finished work, and a rerun with the same run_id skips those questions.
+"""
+
+import argparse
+import json
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+import anthropic
+
+from alloy_rag.answer import MODEL, USD_PER_MILLION_INPUT_TOKENS, USD_PER_MILLION_OUTPUT_TOKENS, answer_question
+from alloy_rag.chunking import Chunk, load_corpus
+from alloy_rag.retrieval import BM25Retriever
+
+# A rerun that resumes a run must keep these, or answers.jsonl would mix two different runs.
+SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort")
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    summary = run(args)
+    print(format_summary(summary, args))
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--data", type=Path, required=True, help="folder with papers/ and questions.jsonl")
+    parser.add_argument("--split", choices=["dev", "test"], default="dev")
+    parser.add_argument("--limit", type=int, default=None, help="only the first N questions of the split")
+    parser.add_argument("--k", type=int, default=10, help="chunks retrieved per question")
+    parser.add_argument("--llm", action="store_true", help="also ask the answer model")
+    parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="low")
+    parser.add_argument("--run-id", default=datetime.now().strftime("%Y%m%d-%H%M%S"))
+    parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    return parser.parse_args(argv)
+
+
+def run(args: argparse.Namespace, client=None) -> dict:
+    """Retrieve (and with --llm, answer) every question of the split that this run has not finished yet.
+
+    The client is created here only for an --llm run without one; tests pass a fake client instead.
+    Returns the summary of every question in answers.jsonl, including those finished by an earlier call.
+    """
+    if args.llm and client is None:
+        client = anthropic.Anthropic()  # fails at once when no API key is set, before any work is done
+    run_dir = args.runs_dir / args.run_id
+    chunks = load_corpus(args.data)
+    questions = load_questions(args.data / "questions.jsonl", args.split, args.limit)
+    config = _config(args, chunks)
+    _check_same_settings(run_dir / "config.json", config)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(config, run_dir / "config.json")
+
+    retriever = BM25Retriever(chunks)
+    answers_path = run_dir / "answers.jsonl"
+    finished = {line["qid"] for line in _read_lines(answers_path)}
+    for record in questions:
+        if record["qid"] not in finished:
+            line = question_line(record, retriever, args.k, client if args.llm else None, args.effort)
+            _append_line(line, answers_path)
+
+    lines = _read_lines(answers_path)
+    cost = cost_summary(lines)
+    _write_json(cost, run_dir / "cost.json")
+    return summarize(lines, cost)
+
+
+def load_questions(path: Path, split: str, limit: int | None) -> list[dict]:
+    """The questions of one split, in file order, cut to the first `limit` when a limit is given."""
+    records = _read_lines(path)
+    in_split = [record for record in records if record["split"] == split]
+    return in_split if limit is None else in_split[:limit]
+
+
+def question_line(record: dict, retriever: BM25Retriever, k: int, client, effort: str) -> dict:
+    """Retrieve k chunks for one question and, when a client is given, answer it from them.
+
+    Only the question text goes to the retriever and the answer model. The gold value in the record never does.
+    """
+    results = retriever.search(record["question"], k)
+    line = {
+        "qid": record["qid"],
+        "paper_id": record["paper_id"],
+        "retrieved_chunk_ids": [chunk.chunk_id for chunk, _ in results],
+        "retrieved_scores": [round(score, 6) for _, score in results],
+        "gold_paper_chunks": sum(chunk.paper_id == record["paper_id"] for chunk, _ in results),
+    }
+    if client is not None:
+        line |= answer_question(client, record["question"], [chunk for chunk, _ in results], effort)
+    return line
+
+
+def cost_summary(lines: list[dict]) -> dict:
+    """Sum the tokens of every answered question and price them at $4 and $20 per million tokens."""
+    input_tokens = sum(line.get("input_tokens", 0) for line in lines)
+    output_tokens = sum(line.get("output_tokens", 0) for line in lines)
+    est_usd = (input_tokens * USD_PER_MILLION_INPUT_TOKENS + output_tokens * USD_PER_MILLION_OUTPUT_TOKENS) / 1_000_000
+    return {"model": MODEL, "input_tokens": input_tokens, "output_tokens": output_tokens, "est_usd": round(est_usd, 4)}
+
+
+def summarize(lines: list[dict], cost: dict) -> dict:
+    """How often retrieval reached the gold paper, how many answers failed, and what it cost."""
+    n = len(lines)
+    return {
+        "questions": n,
+        "mean_gold_chunks": sum(line["gold_paper_chunks"] for line in lines) / n if n else 0.0,
+        "gold_paper_in_top_k": sum(line["gold_paper_chunks"] > 0 for line in lines) / n if n else 0.0,
+        "refusals": sum(line.get("stop_reason") == "refusal" for line in lines),
+        "errors": sum(line.get("error") is not None for line in lines),
+        "cost": cost,
+    }
+
+
+def format_summary(summary: dict, args: argparse.Namespace) -> str:
+    cost = summary["cost"]
+    lines = [
+        f"run {args.run_id}: {summary['questions']} {args.split} questions",
+        f"mean chunks from the gold paper in the top {args.k}: {summary['mean_gold_chunks']:.2f}",
+        f"questions with the gold paper in the top {args.k}: {summary['gold_paper_in_top_k']:.0%}",
+    ]
+    if args.llm:
+        lines.append(f"refusals: {summary['refusals']}, errors: {summary['errors']}")
+    lines.append(f"cost: ${cost['est_usd']:.4f} ({cost['input_tokens']} input, {cost['output_tokens']} output tokens)")
+    lines.append(f"written to {args.runs_dir / args.run_id}")
+    return "\n".join(lines)
+
+
+def _config(args: argparse.Namespace, chunks: list[Chunk]) -> dict:
+    return {
+        "args": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
+        "git_commit": _git_commit(),
+        "corpus": {
+            "papers": len({chunk.paper_id for chunk in chunks}),
+            "chunks": len(chunks),
+            "oversize_chunks": sum(chunk.oversize for chunk in chunks),
+        },
+        "model": MODEL if args.llm else None,
+    }
+
+
+def _check_same_settings(config_path: Path, config: dict) -> None:
+    """Stop when this run_id already exists with other settings. A rerun resumes the run, so it must match."""
+    if not config_path.exists():
+        return
+    old = json.loads(config_path.read_text(encoding="utf-8"))["args"]
+    changed = [name for name in SETTINGS_THAT_CHANGE_ANSWERS if old[name] != config["args"][name]]
+    if changed:
+        raise SystemExit(f"run {config['args']['run_id']} exists with other {', '.join(changed)}; use a new --run-id")
+
+
+def _git_commit() -> str:
+    """The commit of the code that made this run, with "-dirty" when tracked files have uncommitted changes."""
+    here = Path(__file__).parent
+    try:
+        commit = _git(["rev-parse", "HEAD"], here)
+        dirty = _git(["status", "--porcelain", "--untracked-files=no"], here)
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return commit + ("-dirty" if dirty else "")
+
+
+def _git(command: list[str], cwd: Path) -> str:
+    return subprocess.run(["git", *command], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _read_lines(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _append_line(line: dict, path: Path) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def _write_json(data: dict, path: Path) -> None:
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
