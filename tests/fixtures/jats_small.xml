@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<article xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:mml="http://www.w3.org/1998/Math/MathML">
+  <front>
+    <article-meta>
+      <title-group><article-title>Tensile behavior of a CoCrFeNi alloy</article-title></title-group>
+    </article-meta>
+  </front>
+  <body>
+    <sec>
+      <title>1. Introduction</title>
+      <p>The CoCrFeNi<sub>0.5</sub> alloy was cast and annealed <xref ref-type="bibr" rid="B1">[1]</xref> at 700 <sup>o</sup>C. See <xref ref-type="fig" rid="F2">Figure 2</xref>.</p>
+    </sec>
+    <sec>
+      <title>2. Results</title>
+      <p>The lattice strain was <inline-formula><mml:math><mml:msub><mml:mi>ε</mml:mi><mml:mn>0</mml:mn></mml:msub></mml:math></inline-formula> in all samples.</p>
+      <table-wrap id="T1">
+        <label>Table 1</label>
+        <caption><p>Hardness of the samples.</p></caption>
+        <table>
+          <thead><tr><th>Sample</th><th>HV</th></tr></thead>
+          <tbody><tr><td>A1</td><td>250</td></tr></tbody>
+        </table>
+      </table-wrap>
+      <table-wrap id="T2">
+        <label>Table 2</label>
+        <caption><p>Image-only table of phases.</p></caption>
+        <graphic xlink:href="t2.jpg"/>
+      </table-wrap>
+      <fig id="F2">
+        <label>Figure 2</label>
+        <caption><p>Microstructure after annealing.</p></caption>
+        <graphic xlink:href="f2.jpg"/>
+      </fig>
+    </sec>
+  </body>
+  <back>
+    <ref-list>
+      <title>References</title>
+      <ref id="B1"><mixed-citation>Someone, A. Some paper. 2010.</mixed-citation></ref>
+    </ref-list>
+  </back>
+</article>
