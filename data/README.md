@@ -7,8 +7,26 @@ The paper text itself is **not committed**. `data/papers/` and `data/raw/` are g
 ## Credit and independence
 
 The gold papers and the measurement annotations come from **LitXBench** (Chong & Colindres 2026, arXiv 2604.07649,
-MIT licence), used through the `litxbench` package. This project is not affiliated with or endorsed by Radical AI.
-Distractor papers are open-access full texts from Europe PMC. Each keeps its own licence, listed in `distractors.csv`.
+MIT licence), used through the `litxbench` package. `ground_truth.csv` is derived from LitXBench, so its licence
+notice is kept in [`LICENSE-litxbench.txt`](LICENSE-litxbench.txt). This project is not affiliated with or endorsed
+by Radical AI. Distractor papers are open-access full texts from Europe PMC. Each keeps its own licence, listed in
+`distractors.csv`.
+
+## Rebuilding
+
+`build-data` exports the 19 gold papers, writes `ground_truth.csv`, and builds the distractor set.
+
+- **The candidate list is fixed.** When `distractors.csv` exists, `build-data` walks its candidates again, in the
+  same order, and never searches. XML that is missing from the cache (`data/raw/europepmc/`) is fetched. The
+  conversion, the length rule and the collision rule are applied again, so a change to a rule can change the
+  statuses, but a fresh clone gets the same corpus. A live search would not: most kept papers are from 2025 and
+  2026, so the results drift as new papers appear.
+- `--refresh-search` runs a new live Europe PMC search (3 times `--distractors` candidates, or `--max-results`)
+  and replaces the list. Cached XML is reused.
+- When fewer papers than `--distractors` are kept, `build-data` prints a warning on stderr.
+
+A rebuild from the committed list with a warm cache takes about 5 seconds and gives a byte-identical
+`distractors.csv`.
 
 ## Files
 
@@ -41,42 +59,71 @@ Distractor papers are open-access full texts from Europe PMC. Each keeps its own
 
 | Column | Meaning |
 | --- | --- |
-| `pmcid`, `doi`, `title`, `year`, `journal`, `license` | Europe PMC metadata. |
+| `pmcid`, `doi`, `title`, `year`, `journal`, `license` | Europe PMC metadata. Titles are plain text (no `<sub>` markup). |
 | `status` | Outcome, see below. |
 | `n_words` | Word count of the converted text, 0 when it was never converted. |
+| `gold_mentions_max` | Mentions of the most frequent gold alloy in the paper, by formula or by name (see the collision rule). |
 | `error` | For `dropped_fetch_error` only: exception class and short message (at most 120 characters). Empty otherwise. |
-| `gold_mentions_max` | Mentions of the most frequent gold composition in the paper. |
 
 Statuses: `kept`, `dropped_gold_doi` (is a gold paper), `dropped_correction` (erratum, retraction and similar),
-`dropped_no_fulltext` (404), `dropped_fetch_error`, `dropped_collision`, `dropped_duplicate`, and `not_needed`
-(the target was already reached). The CSV has no paper text.
+`dropped_no_fulltext` (404), `dropped_fetch_error`, `dropped_too_short` (converted text under 1,500 words, so a
+letter or an abstract rather than a full paper), `dropped_collision`, `dropped_duplicate`, and `not_needed` (the
+target was already reached). The CSV has no paper text.
+
+### `LICENSE-litxbench.txt`
+
+The MIT licence of LitXBench, copied from the installed `litxbench` 0.1.3 package.
 
 ## Shared text format
 
 Gold papers (OCR with LaTeX) and distractors (JATS XML) are both converted to the same plain markdown by
-`alloy_rag.data.text_format`: `##` headings for the top two section levels (deeper section titles become a plain line ending in a period), pipe tables, `Table N.` and `Figure N.` caption lines, no LaTeX or XML,
-no reference list. The aim is that nothing in the format tells a retriever which paper is gold.
+`alloy_rag.data.text_format`: `##` headings for the top two section levels (deeper section titles become a plain
+line ending in a period), pipe tables, `Table N.` and `Figure N.` caption lines, numeric citations such as `[12]`,
+no LaTeX, XML or HTML entities, no reference list. The aim is that nothing in the format tells a retriever which
+paper is gold.
+
+- **Distractors** keep the title, the main abstract (not graphical abstracts, highlights or teasers), the body, and
+  the `<floats-group>`. Many Europe PMC papers keep their tables and figures in that group, after the body, so
+  their tables come at the end of the text. A table or figure inside a paragraph becomes its own block after the
+  paragraph. `Footnotes` sections (publisher notes) are dropped, because gold papers never have one.
+- **Gold papers** lose the publisher front matter that distractors never have: `Received`/`Accepted`/`Published`
+  date lines, `Keywords`, `Academic Editor`, `Citation`, `Copyright` and `Correspondence` lines, and every email
+  address. Escaped LaTeX braces stay braces (`{111}`), and no backslash is left.
 
 ## Collision rule
 
 A distractor must not be about an alloy that the ground truth asks about. Dropping every paper that mentions a gold
-composition once removes too much, because famous alloys such as CoCrFeNi appear in almost every introduction.
-So a paper is dropped as `dropped_collision` only when one gold composition occurs **at least 5 times** in its text
+alloy once removes too much, because famous alloys such as CoCrFeNi appear in almost every introduction. So a paper
+is dropped as `dropped_collision` only when one gold alloy occurs **at least 5 times** in its text
 (`--collision-min-mentions`). Such a paper studies that alloy instead of citing it.
 
-Sensitivity, over the 169 candidates whose text was fetched (the search found 450):
+A mention is a formula with the same composition key (so `CoCrFeNiMo0.2` and `Co-Cr-Fe-Ni-Mo0.2` match), or, for
+the two gold alloys that their papers name in words, a match of the name pattern in
+`alloy_rag.data.aliases.ALIAS_PATTERNS`: `Q235` (also the grades `Q235A` to `Q235D`) and `Inconel 718` (also `IN718`,
+`IN 718`, `alloy 718`). The two WC composites and "sample C3" get no pattern, because other papers use those words
+for other materials. The name patterns caught 9 papers that the formula check had kept, among them one that reports
+the hardness of commercial Q235 steel.
+
+Sensitivity, over the 187 candidates whose text was fetched (the list has 450):
 
 | Threshold (mentions) | Would be dropped |
 | --- | --- |
-| 1 | 58 |
-| 3 | 28 |
-| 5 (used) | 19 |
+| 1 | 91 |
+| 3 | 46 |
+| 5 (used) | 33 |
+
+**Gold alloys below the threshold stay in.** 56 of the 150 kept distractors mention a gold alloy 1 to 4 times
+(33 papers once, 10 twice, 5 three times, 8 four times). So a gold alloy is not unique to its paper: 112 of the 321
+questions have an alloy that at least one kept distractor mentions. Each question records this in its
+`distractor_alloy_mentions` field (see below). The "answered from another paper" metric will show whether these
+mentions mislead the answer step.
 
 ## Numbers from the build
 
 - 19 gold papers, 403 ground-truth rows: table 164, none 113, quote 102, section 12, figure 12.
-- Distractors: 450 candidates, **150 kept**, 19 dropped as collision, 0 fetch errors, 281 not needed. The first build had 8 fetch errors (no cached XML, so HTTP failures after 4 attempts); they succeeded on the rerun from cache.
-- Quote located rate: 0.333. Only 33% of the 102 `quote` rows have a source string that appears word for word
+- Distractors: 450 candidates, **150 kept**, 33 dropped as collision, 4 dropped as too short, 0 fetch errors,
+  263 not needed. Kept papers by year: 73 from 2026, 58 from 2025, 17 from 2024, 2 from 2023.
+- Quote located rate: 0.353. Only 36 of the 102 `quote` rows have a source string that appears word for word
   (after collapsing whitespace) in the gold text. Most of the others are the annotator's own wording, so treat
   `quote` sources as hints, not as exact spans.
 
@@ -84,14 +131,55 @@ Format-leak check, gold against kept distractors:
 
 | Statistic | Gold | Distractors |
 | --- | --- | --- |
-| words per paper | 4759.8 | 5895.5 |
-| table line fraction | 0.1865 | 0.1633 |
-| heading line fraction | 0.0799 | 0.1911 |
+| words per paper | 4731.8 | 6585.1 |
+| table line fraction | 0.1909 | 0.2420 |
+| tables per paper | 2.84 | 2.90 |
+| heading line fraction | 0.0817 | 0.1580 |
 | LaTeX residue per 10k words | 0.0000 | 0.0000 |
-| caption lines per paper | 13.05 | 9.95 |
+| caption lines per paper | 13.05 | 16.20 |
+| numeric citations per 10k words | 51.61 | 59.41 |
+| empty brackets per 10k words | 0.00 | 0.00 |
 
-LaTeX residue is zero in both corpora. Table share and captions are close. The heading share is 2.4 times higher in
-the distractors (it was 2.7 times before section titles nested deeper than 2 levels became plain lines). That is below
-the 3 times alarm level but above the 2 times target. The main cause is that the XML papers have shorter paragraphs
-(79 non-empty lines per paper against 118 for gold) and the sections that JATS marks up, in particular a `## Footnotes`
-heading in 62 of the 150 papers, which the OCR gold papers do not have. Nothing was tuned to hide this.
+LaTeX residue and empty brackets are zero in both corpora. Tables per paper and citation density are close. The
+previous converter skipped the floats-group (1.34 tables per paper instead of 2.90) and left 56 empty `[]` brackets
+per 10k words where it dropped the citation numbers. The heading share is 1.9 times higher in the
+distractors, just under the 2 times target. The cause is that JATS marks up every section, so distractors have 15.7
+headings per paper against 9.4 for gold, spread over fewer lines (99 non-empty lines per paper against 115).
+Nothing was tuned to hide this.
+
+## Questions
+
+`uv run python -m alloy_rag.build_questions --seed 0` turns the ground truth into test questions. It writes four
+files to `data/`:
+
+| File | Content |
+| --- | --- |
+| `questions.jsonl` | One question per line, with its gold value, unit, source, sibling values (same alloy and property, other state), split, and `distractor_alloy_mentions`. |
+| `questions_dropped.csv` | Ground-truth rows that could not become a fair question, with the reason. |
+| `questions_review.csv` | 50 random answerable questions, with empty `ok` and `note` columns for a hand check. |
+| `questions_meta.json` | The seed, the dev papers and all counts. |
+
+Without `--llm` the questions keep their template wording and nothing goes over the network. With `--llm`, Claude
+Opus 5.5 rewords every question, and automatic checks make sure the new wording still names the exact alloy and
+process and never states the answer. This needs an API key (`ANTHROPIC_API_KEY`, or `ant auth login`) and costs
+about $2. It also writes `questions_cost.json`, and it saves each finished question to
+`questions_wording_progress.jsonl` (gitignored), so a rerun after a crash only pays for the rest. A wrong key, a
+missing permission or a spending cap stops the run. `--limit N` words only the first N questions, as a cheap smoke
+test.
+
+`distractor_alloy_mentions` is the number of kept distractor papers that mention the question's alloy, by formula or
+by name pattern. It is counted from `data/papers/distractors/*.md`, so it is `null` until `build-data` has run.
+
+Counts with seed 0 (template wording):
+
+| Split | Answerable | Unanswerable | Figure only |
+| --- | --- | --- | --- |
+| dev (6 papers) | 116 | 14 | 5 |
+| test (13 papers) | 176 | 15 | 1 |
+
+- 321 questions in all. 19 rows were dropped as ambiguous (another row would get the same question).
+- Unanswerable kinds: 15 property swaps, 14 temperature shifts.
+- Alloy names: 269 use the paper's own spelling of the formula, 49 a hand-written name, 3 the computed formula.
+- Distractor papers that mention the question's alloy: 0 for 209 questions, 1 for 19, 2 for 8, 3 for 19, 4 for 6,
+  9 for 14, 11 for 46. The most mentioned alloys are CrCoNi, AlCoCrFeNi2.1 and Inconel 718 (11 papers each), then
+  HfNbTaTiZr and Q235 steel (9 each).

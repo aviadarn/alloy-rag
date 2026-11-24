@@ -5,3 +5,4 @@ runs/cache/
 .superpowers/
 data/raw/
 runs/
+data/questions_wording_progress.jsonl

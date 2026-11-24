@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from alloy_rag import build_questions
 
 OUTPUT_FILES = ["questions.jsonl", "questions_dropped.csv", "questions_review.csv", "questions_meta.json"]
@@ -26,6 +28,25 @@ def test_template_run_writes_every_output(tmp_path, capsys):
     assert sum(meta["counts"]["alloy_name_source"].values()) == len(records)
     assert meta["cost"] is None
     assert "dev" in capsys.readouterr().out
+    # No distractor papers in the output folder, so the mentions are unknown.
+    assert {r["distractor_alloy_mentions"] for r in records} == {None}
+    assert meta["counts"]["distractor_alloy_mentions"] is None
+
+
+def test_distractor_alloy_mentions_are_counted_from_the_distractor_papers(tmp_path):
+    papers = tmp_path / "papers" / "distractors"
+    papers.mkdir(parents=True)
+    (papers / "PMC1.md").write_text("The CoCrFeNiMo0.2 alloy and Inconel 718.", encoding="utf-8")
+    build_questions.main(["--seed", "0", "--out", str(tmp_path)])
+
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    mentions = {r["composition"]: r["distractor_alloy_mentions"] for r in records}
+    assert mentions["CoCrFeNiMo0.2"] == 1
+    assert mentions["Inconel 718 (IN718)"] == 1
+    assert set(mentions.values()) == {0, 1}
+    meta = json.loads((tmp_path / "questions_meta.json").read_text(encoding="utf-8"))
+    counts = meta["counts"]["distractor_alloy_mentions"]
+    assert sum(counts.values()) == len(records) and set(counts) == {"0", "1"}
 
 
 class RefusingClient:
@@ -80,3 +101,21 @@ def test_llm_run_that_crashes_resumes_from_its_progress_file(tmp_path, monkeypat
     records = read_jsonl(tmp_path / "questions.jsonl")
     assert client.calls == len(records) - 4
     assert {r["wording_note"] for r in records} == {"the model refused"}
+
+
+def test_limit_words_only_the_first_questions(tmp_path, monkeypatch):
+    client = RefusingClient()
+    monkeypatch.setattr(build_questions.anthropic, "Anthropic", lambda: client)
+    build_questions.main(["--llm", "--limit", "3", "--seed", "0", "--out", str(tmp_path)])
+
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    assert client.calls == 3
+    assert [r["wording"] for r in records[:3]] == ["template_fallback"] * 3
+    assert {r["wording"] for r in records[3:]} == {"template"}
+    cost = json.loads((tmp_path / "questions_cost.json").read_text(encoding="utf-8"))
+    assert cost["calls"] == 3
+
+
+def test_limit_needs_llm(tmp_path):
+    with pytest.raises(SystemExit):
+        build_questions.main(["--limit", "3", "--out", str(tmp_path)])

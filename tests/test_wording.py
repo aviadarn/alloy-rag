@@ -111,7 +111,7 @@ def test_bad_then_good_gives_llm_wording_after_two_calls():
     question, wording, usage, note = word_question(client, RECORD)
     assert (question, wording) == (GOOD, "llm")
     assert len(client.messages.calls) == 2
-    assert usage == {"calls": 2, "input_tokens": 200, "output_tokens": 40}
+    assert usage == {"calls": 2, "failed_calls": 0, "input_tokens": 200, "output_tokens": 40}
     assert "composition" in note
     feedback = client.messages.calls[1]["messages"][-1]
     assert feedback["role"] == "user" and "composition" in feedback["content"]
@@ -285,3 +285,64 @@ def test_progress_is_ignored_for_a_question_whose_template_changed(tmp_path):
     client = FakeClient([reply(GOOD)])
     word_questions(client, [dict(RECORD, qid="q1", question="new", wording="template")], progress)
     assert len(client.messages.calls) == 1
+
+
+# --- paid-run safety ---
+
+
+def status_error(cls, code):
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    return cls(message=f"error {code}", response=httpx.Response(code, request=request), body=None)
+
+
+@pytest.mark.parametrize(
+    ("cls", "code"),
+    [
+        (anthropic.AuthenticationError, 401),  # no or wrong API key
+        (anthropic.PermissionDeniedError, 403),
+        (anthropic.BadRequestError, 400),  # for example a spending cap or a credit balance that is too low
+    ],
+)
+def test_errors_that_a_retry_cannot_fix_stop_the_run(cls, code):
+    client = FakeClient([status_error(cls, code), reply(GOOD)])
+    with pytest.raises(cls):
+        word_question(client, RECORD)
+    assert len(client.messages.calls) == 1
+
+
+def test_a_question_whose_every_call_raised_is_not_saved_so_the_rerun_asks_again(tmp_path):
+    progress = tmp_path / "progress.jsonl"
+    records = [dict(RECORD, qid="q1", question="template 1", wording="template")]
+    word_questions(FakeClient([api_error(), api_error()]), records, progress)
+    assert records[0]["wording"] == "template_fallback"  # this run still writes the template question
+    assert not progress.exists() or progress.read_text(encoding="utf-8") == ""
+
+    client = FakeClient([reply(GOOD)])
+    records = [dict(RECORD, qid="q1", question="template 1", wording="template")]
+    word_questions(client, records, progress)
+    assert len(client.messages.calls) == 1
+    assert records[0]["wording"] == "llm"
+
+
+def test_a_question_with_one_answered_call_is_saved(tmp_path):
+    progress = tmp_path / "progress.jsonl"
+    records = [dict(RECORD, qid="q1", question="template 1", wording="template")]
+    word_questions(FakeClient([api_error(), reply(BAD)]), records, progress)
+    saved = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+    assert [item["wording"] for item in saved] == ["template_fallback"]
+
+
+def test_a_cut_off_last_line_is_skipped_with_a_warning_and_removed(tmp_path):
+    progress = tmp_path / "progress.jsonl"
+    first = FakeClient([reply(GOOD)])
+    word_questions(first, [dict(RECORD, qid="q1", question="template 1", wording="template")], progress)
+    with progress.open("a", encoding="utf-8") as f:
+        f.write('{"qid": "q2", "templ')  # a crash in the middle of writing
+
+    client = FakeClient([reply(GOOD)])
+    records = [dict(RECORD, qid=f"q{n}", question=f"template {n}", wording="template") for n in (1, 2)]
+    with pytest.warns(UserWarning, match="last line"):
+        word_questions(client, records, progress)
+    assert len(client.messages.calls) == 1  # q1 comes from the file, q2 is asked again
+    saved = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+    assert [item["qid"] for item in saved] == ["q1", "q2"]

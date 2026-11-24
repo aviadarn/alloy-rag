@@ -53,6 +53,6 @@ def export_gold_papers(out_dir: Path) -> list[Path]:
     paths = []
     for paper_id in gold_paper_ids():
         path = out_dir / f"{paper_id}.md"
-        path.write_text(normalize_markdown(load_transcribed_paper_text_only(paper_id)))
+        path.write_text(normalize_markdown(load_transcribed_paper_text_only(paper_id)), encoding="utf-8")
         paths.append(path)
     return paths

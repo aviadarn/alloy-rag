@@ -17,6 +17,7 @@ from alloy_rag.questions import (
     assign_split,
     build_question_records,
     condition_text,
+    count_distractor_mentions,
     gold_paper_text,
     paper_alloy_name,
     process_text,
@@ -52,6 +53,7 @@ RECORD_FIELDS = {
     "wording",
     "wording_note",
     "unanswerable_kind",
+    "distractor_alloy_mentions",
 }
 
 
@@ -494,3 +496,24 @@ def test_review_csv_has_50_answerable_questions_with_empty_check_columns(records
     answerable_qids = {r["qid"] for r in records if r["answerable"]}
     assert {line["qid"] for line in lines} <= answerable_qids
     assert all(line["ok"] == "" and line["note"] == "" for line in lines)
+
+
+def test_distractor_alloy_mentions_count_papers_by_formula_or_name(rows):
+    q235 = next(r.composition for r in rows if r.composition_key == "C0.007Fe0.984Mn0.005P0.000S0.000Si0.004")
+    records = [
+        {"composition_formula": "CoCrFeNiMo0.2"},
+        {"composition_formula": q235},
+        {"composition_formula": "AlCoCrFeNi"},
+    ]
+    texts = [
+        "We cast Co-Cr-Fe-Ni-Mo0.2 once, and CoCrFeNiMo0.2 again.",  # two mentions, one paper
+        "A Q235 steel plate next to FeCoCrNiMo0.2.",
+        "Nothing about these alloys.",
+    ]
+    count_distractor_mentions(records, texts)
+    assert [r["distractor_alloy_mentions"] for r in records] == [2, 1, 0]
+
+
+def test_distractor_alloy_mentions_is_unknown_until_counted(rows):
+    records, _ = build_question_records(rows, seed=0)
+    assert {r["distractor_alloy_mentions"] for r in records} == {None}

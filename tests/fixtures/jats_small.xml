@@ -3,12 +3,14 @@
   <front>
     <article-meta>
       <title-group><article-title>Tensile behavior of a CoCrFeNi alloy</article-title></title-group>
+      <abstract><p>The main abstract says the alloy is strong.</p></abstract>
+      <abstract abstract-type="graphical"><p>A graphical abstract line.</p></abstract>
     </article-meta>
   </front>
   <body>
     <sec>
       <title>1. Introduction</title>
-      <p>The CoCrFeNi<sub>0.5</sub> alloy was cast and annealed <xref ref-type="bibr" rid="B1">[1]</xref> at 700 <sup>o</sup>C. See <xref ref-type="fig" rid="F2">Figure 2</xref>.</p>
+      <p>The CoCrFeNi<sub>0.5</sub> alloy was cast and annealed [<xref ref-type="bibr" rid="B1">1</xref>,<xref ref-type="bibr" rid="B2">2</xref>] at 700 <sup>o</sup>C. Earlier work <xref ref-type="bibr" rid="B3">[3]</xref> agrees. See <xref ref-type="fig" rid="F2">Figure 2</xref>.</p>
     </sec>
     <sec>
       <title>2. Results</title>
@@ -31,6 +33,11 @@
         <caption><p>Microstructure after annealing.</p></caption>
         <graphic xlink:href="f2.jpg"/>
       </fig>
+      <p>Yield strengths are listed in <xref ref-type="table" rid="T3">Table 3</xref>.<table-wrap id="T3"><label>Table 3</label><caption><p>Yield strength of the samples.</p></caption><table><tr><td>A1</td><td>500</td></tr></table></table-wrap> The values are high.</p>
+    </sec>
+    <sec sec-type="fn-group">
+      <title>Footnotes</title>
+      <fn-group><fn><p>Disclaimer of the publisher.</p></fn></fn-group>
     </sec>
   </body>
   <back>
@@ -39,4 +46,15 @@
       <ref id="B1"><mixed-citation>Someone, A. Some paper. 2010.</mixed-citation></ref>
     </ref-list>
   </back>
+  <floats-group>
+    <table-wrap id="T4">
+      <label>Table 4</label>
+      <caption><p>Phases of the samples.</p></caption>
+      <table><tr><th>Sample</th><th>Phase</th></tr><tr><td>A1</td><td>FCC</td></tr></table>
+    </table-wrap>
+    <fig id="F5">
+      <label>Figure 5</label>
+      <caption><p>Fracture surface.</p></caption>
+    </fig>
+  </floats-group>
 </article>

@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 from litxbench.core.utils import doi_to_name
 from litxbench.litxalloy import papers
@@ -40,6 +41,24 @@ def test_export_gold_papers_clean(tmp_path):
             assert residue not in text, (p.name, residue)
         # A single-character LaTeX subscript such as "Cr_8" must not survive outside math.
         assert re.search(r"[A-Za-z\)]_\d", text) is None, p.name
+        assert "\\" not in text, p.name  # no backslash at all, not even from \{111\} or \,
+        assert re.search(r"&[a-z]+;", text) is None, p.name  # HTML entities are unescaped
+        # Front matter that distractors never have: date lines and email addresses.
+        assert re.search(r"^\W*Received\b", text, re.MULTILINE | re.IGNORECASE) is None, p.name
+        assert re.search(r"[\w.+-]+@[\w-]+\.\w", text) is None, p.name
     e = (tmp_path / "doi_10_3390__e21050448.md").read_text()
     assert "average grain size of approximately 20 μm" in e
     assert "CoCrFeNiMo0.2" in e
+
+
+def test_export_writes_utf8_whatever_the_locale(tmp_path, monkeypatch):
+    encodings = []
+    write_text = Path.write_text
+
+    def spy(self, data, encoding=None, **kwargs):
+        encodings.append(encoding)
+        return write_text(self, data, encoding=encoding, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", spy)
+    export_gold_papers(tmp_path)
+    assert set(encodings) == {"utf-8"}
