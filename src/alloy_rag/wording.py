@@ -230,6 +230,25 @@ def word_questions(client, records: list[dict], progress_path: Path | None = Non
     return cost_summary(usages)
 
 
+def reuse_saved_wordings(records: list[dict], progress_path: Path) -> tuple[dict | None, int, int]:
+    """Offline: copy the saved wordings into the records, never calling the model.
+
+    A saved wording is reused only when its template is the record's current question, the same check that
+    word_questions uses to resume. Other records keep their template. Returns (summed cost of the reused
+    wordings or None when nothing was reused, number reused, number left as template).
+    """
+    done = _read_progress(progress_path)
+    usages = []
+    for record in records:
+        saved = done.get(record["qid"])
+        if saved and saved["template"] == record["question"]:
+            record["question"] = saved["question"]
+            record["wording"] = saved["wording"]
+            record["wording_note"] = saved["wording_note"]
+            usages.append(saved["usage"])
+    return (cost_summary(usages) if usages else None), len(usages), len(records) - len(usages)
+
+
 def _read_progress(path: Path | None) -> dict[str, dict]:
     """Read the saved questions. A cut-off last line, left by a crash while writing, is dropped from the file."""
     if path is None or not path.exists():

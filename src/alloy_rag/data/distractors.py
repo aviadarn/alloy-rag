@@ -6,7 +6,6 @@ import re
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -14,10 +13,9 @@ from pathlib import Path
 
 import httpx
 
-from alloy_rag.data.aliases import ALIAS_PATTERNS
-from alloy_rag.data.compositions import find_composition_keys
+from alloy_rag.data.aliases import gold_alloy_mentions
 from alloy_rag.data.gold import EXCLUDED_DOIS, GOLD_DOIS, normalize_doi
-from alloy_rag.data.text_format import normalize_markdown
+from alloy_rag.data.text_format import is_back_matter_title, normalize_markdown
 
 BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 QUERY = (
@@ -230,15 +228,32 @@ def _floats_inside(el: ET.Element) -> list[ET.Element]:
     return found
 
 
-def _is_footnotes(sec: ET.Element) -> bool:
-    """True for a 'Footnotes' section (publisher notes). Gold papers never have one, so it would leak the source."""
+def _is_dropped_section(sec: ET.Element) -> bool:
+    """True for a 'Footnotes' section (publisher notes) or a back-matter section such as 'Funding'.
+
+    Gold papers never have a Footnotes section, and they write back matter as inline lines that the shared
+    markdown normalizer drops, so keeping these sections would leak the source.
+    """
     title = next((c for c in sec if _local(c) == "title"), None)
-    return title is not None and _inline(title).strip().lower() == "footnotes"
+    if title is None:
+        return False
+    text = _inline(title)
+    return text.strip().lower() == "footnotes" or is_back_matter_title(text)
 
 
-def _blocks(el: ET.Element, out: list[str], depth: int = 0) -> None:
+def _cited_ids(el: ET.Element) -> list[str]:
+    """The ids that the xrefs inside an element point to, in document order (an rid can hold several ids)."""
+    return [i for x in el.iter() if _local(x) == "xref" for i in x.get("rid", "").split()]
+
+
+def _blocks(el: ET.Element, out: list[str], depth: int = 0, pending: dict[str, ET.Element] | None = None) -> None:
+    """Append the markdown blocks of an element.
+
+    pending holds the floats of the floats-group by id. A paragraph that cites one of them is followed by that
+    float, which is then removed from pending, so each float is written once, after the paragraph that first cites it.
+    """
     tag = _local(el)
-    if tag in ("ref-list", "back") or (tag == "sec" and _is_footnotes(el)):
+    if tag in ("ref-list", "back") or (tag == "sec" and _is_dropped_section(el)):
         return
     if tag == "article-title":
         out.append("# " + _inline(el))
@@ -252,6 +267,9 @@ def _blocks(el: ET.Element, out: list[str], depth: int = 0) -> None:
         # A table or figure inside a paragraph becomes its own block right after it, not run-on text.
         for float_el in _floats_inside(el):
             _blocks(float_el, out, depth)
+        for float_id in _cited_ids(el) if pending else []:
+            if float_id in pending:
+                _blocks(pending.pop(float_id), out, depth)
     elif tag in _FLOATS:
         out.append(_caption(el))
         table = next((t for t in el.iter() if _local(t) == "table"), None)
@@ -259,7 +277,7 @@ def _blocks(el: ET.Element, out: list[str], depth: int = 0) -> None:
             out.append("\n".join(_pipe_table(table)))
     else:
         for child in el:
-            _blocks(child, out, depth + (tag == "sec"))
+            _blocks(child, out, depth + (tag == "sec"), pending)
 
 
 def _first(root: ET.Element, tag: str) -> ET.Element | None:
@@ -279,11 +297,18 @@ def _main_abstract(root: ET.Element) -> ET.Element | None:
     return next((a for a in abstracts if a.get("abstract-type") in (None, "unstructured")), None)
 
 
+def _abstract_paragraph(abstract: ET.Element) -> str:
+    """The abstract as one paragraph that starts with "Abstract: ", like the gold papers that write it inline."""
+    text = " ".join(t for p in abstract.iter() if _local(p) == "p" and (t := _inline(p)))
+    return f"Abstract: {text}" if text else ""
+
+
 def jats_to_markdown(xml: str) -> str:
     """Convert JATS to the shared markdown format: the title, the main abstract, the body, then the floats-group.
 
-    Many papers keep their tables and figures in a <floats-group> after the body, so it is converted too.
-    A paper without a body is converted whole.
+    Many papers keep their tables and figures in a <floats-group> after the body. Each of its floats is written
+    right after the first body paragraph that cites it, so that tables are not all at the end of the paper.
+    A float that no paragraph cites comes at the end. A paper without a body is converted whole.
     """
     root = ET.fromstring(xml)
     out: list[str] = []
@@ -291,9 +316,18 @@ def jats_to_markdown(xml: str) -> str:
     if body is None:
         _blocks(root, out)
     else:
-        for part in (_first(root, "article-title"), _main_abstract(root), body, _first(root, "floats-group")):
-            if part is not None:
-                _blocks(part, out)
+        group = _first(root, "floats-group")
+        floats = _floats_inside(group) if group is not None else []
+        pending = {f.get("id", ""): f for f in floats if f.get("id")}
+        title, abstract = _first(root, "article-title"), _main_abstract(root)
+        if title is not None:
+            _blocks(title, out)
+        if abstract is not None:
+            out.append(_abstract_paragraph(abstract))
+        _blocks(body, out, pending=pending)
+        for float_el in floats:  # the floats that no paragraph cited
+            if not float_el.get("id") or float_el.get("id") in pending:
+                _blocks(float_el, out)
     if not any(out):
         out = [_inline(root)]
     return normalize_markdown("\n\n".join(b for b in out if b.strip(". ")))
@@ -313,18 +347,8 @@ def _is_gold(doi: str) -> bool:
 
 
 def max_gold_mentions(markdown: str, gold_keys: set[str]) -> int:
-    """How often the most frequent gold alloy occurs, by formula or by name.
-
-    Formulas have no spaces, so they are counted per token. A gold alloy that its paper names in words,
-    such as "Q235 steel", is counted by its pattern in ALIAS_PATTERNS.
-    """
-    counts: Counter[str] = Counter()
-    for token in markdown.split():
-        counts.update(find_composition_keys(token) & gold_keys)
-    for key, pattern in ALIAS_PATTERNS.items():
-        if key in gold_keys:
-            counts[key] += len(pattern.findall(markdown))
-    return max(counts.values(), default=0)
+    """How often the most frequent gold alloy occurs, by formula or by name (see gold_alloy_mentions)."""
+    return max(gold_alloy_mentions(markdown, gold_keys).values(), default=0)
 
 
 def _fetch_outcome(fetch: Callable[[str], str | None], pmcid: str) -> tuple[str | None, str]:

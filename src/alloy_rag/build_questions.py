@@ -2,7 +2,8 @@
 
 Run: uv run python -m alloy_rag.build_questions [--llm [--limit N]] [--seed 0] [--out data]
 
-Without --llm the questions keep their template wording and nothing is sent over the network.
+Without --llm nothing is sent over the network. The questions keep their template wording, except those with a
+saved wording (questions_wording_progress.jsonl) for the same template, which reuse it.
 With --limit N only the first N questions are worded: a cheap smoke test before the full paid run.
 """
 
@@ -23,7 +24,7 @@ from alloy_rag.questions import (
     write_questions_jsonl,
     write_review_csv,
 )
-from alloy_rag.wording import word_questions
+from alloy_rag.wording import reuse_saved_wordings, word_questions
 
 PROGRESS_FILE = "questions_wording_progress.jsonl"
 
@@ -49,6 +50,10 @@ def main(argv: list[str] | None = None) -> None:
         to_word = records[: args.limit] if args.limit is not None else records
         cost = word_questions(anthropic.Anthropic(), to_word, out / PROGRESS_FILE)
         _write_json(cost, out / "questions_cost.json")
+    elif (out / PROGRESS_FILE).exists():
+        # An offline rebuild keeps the paid wordings whose template is unchanged. No client is created.
+        cost, reused, fallback = reuse_saved_wordings(records, out / PROGRESS_FILE)
+        print(f"saved wordings: {reused} reused, {fallback} left as template")
 
     write_questions_jsonl(records, out / "questions.jsonl")
     write_dropped_csv(dropped, rows, out / "questions_dropped.csv")

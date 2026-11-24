@@ -1,6 +1,9 @@
 """Names for the gold alloys that their papers write in words, so no formula in the text matches them."""
 
 import re
+from collections import Counter
+
+from alloy_rag.data.compositions import find_composition_keys
 
 # Three papers name their alloys in words. One entry per alloy:
 # (paper_id, composition_key) -> the name below, copied word for word from the phrase named in the comment.
@@ -31,3 +34,19 @@ ALIAS_PATTERNS: dict[str, re.Pattern[str]] = {
         r"\b(?:Inconel|INCONEL)\s*718\b|\bIN\s?718\b|\b[Aa]lloy 718\b"
     ),
 }
+
+
+def gold_alloy_mentions(text: str, gold_keys: set[str]) -> Counter[str]:
+    """How often each gold alloy occurs in the text, by formula or by name.
+
+    Formulas have no spaces, so they are counted per token: every token adds 1 to each gold key it holds.
+    A gold alloy that its paper names in words, such as "Q235 steel", is counted by its pattern in ALIAS_PATTERNS.
+    Only keys in gold_keys are counted, and a key that never occurs is missing from the result.
+    """
+    counts: Counter[str] = Counter()
+    for token in text.split():
+        counts.update(find_composition_keys(token) & gold_keys)
+    for key, pattern in ALIAS_PATTERNS.items():
+        if key in gold_keys:
+            counts[key] += len(pattern.findall(text))
+    return +counts  # unary plus drops zero counts
