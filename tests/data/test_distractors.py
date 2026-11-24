@@ -1,0 +1,208 @@
+from pathlib import Path
+
+import httpx
+import pytest
+
+from alloy_rag.data import distractors
+from alloy_rag.data.compositions import composition_key
+from alloy_rag.data.distractors import (
+    Candidate,
+    fetch_fulltext_xml,
+    jats_to_markdown,
+    make_client,
+    search_candidates,
+    select_distractors,
+)
+
+XML = (Path(__file__).parent.parent / "fixtures" / "jats_small.xml").read_text()
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(distractors, "REQUEST_DELAY_S", 0)
+
+
+def test_jats_to_markdown_shared_format():
+    md = jats_to_markdown(XML)
+    assert "## " in md and "CoCrFeNi0.5" in md
+    assert "Table 1." in md and "| " in md
+    assert "Table 2." in md  # image-only table keeps its caption
+    assert "Figure 2." in md
+    assert "<" not in md
+    assert "ref-list" not in md  # references dropped
+    assert "Some paper" not in md
+    assert "[1]" not in md  # bibliography xref dropped
+    assert "See Figure 2." in md  # other xrefs keep their text
+    assert "ε0" in md and "\\" not in md  # MathML flattened
+
+
+def cand(i, doi=None, title="HEA paper"):
+    doi = f"10.1/x{i}" if doi is None else doi
+    return Candidate(pmcid=f"PMC{i}", doi=doi, title=title, year=2020, journal="J", license="cc by")
+
+
+def make_cands():
+    return [
+        cand(0, doi="https://doi.org/10.3390/E21050448"),  # gold DOI, other form
+        cand(1),  # collision
+        cand(2),  # no full text
+        cand(3),
+        cand(4, title="Correction: Effects of ..."),
+        cand(5),
+        cand(6),
+    ]
+
+
+def test_select_filters_and_stops():
+    gold_key = composition_key("CoCrFeNiMo0.2")
+    texts = {"PMC1": "<article>…CoCrFeNiMo<sub>0.2</sub>…</article>", "PMC3": XML, "PMC5": XML}
+
+    def fetch(pmcid):
+        if pmcid == "PMC6":
+            raise RuntimeError("503")
+        return texts.get(pmcid)
+
+    recs = {r.pmcid: r for r in select_distractors(make_cands(), fetch, {gold_key}, target_n=2)}
+    status = {k: r.status for k, r in recs.items()}
+    assert status["PMC0"] == "dropped_gold_doi"
+    assert status["PMC1"] == "dropped_collision"
+    assert status["PMC2"] == "dropped_no_fulltext"
+    assert status["PMC4"] == "dropped_correction"
+    assert status["PMC3"] == "kept" and status["PMC5"] == "kept"
+    assert status["PMC6"] == "not_needed"  # target reached before it
+    assert recs["PMC3"].n_words > 20
+
+
+def test_fetch_error_is_recorded_and_loop_continues():
+    texts = {"PMC3": XML}
+
+    def fetch(pmcid):
+        if pmcid in ("PMC1", "PMC2"):
+            raise RuntimeError("503")
+        if pmcid == "PMC0":
+            return "<article><unclosed></article>"  # parse error
+        return texts.get(pmcid)
+
+    cands = [cand(0), cand(1), cand(2), cand(3)]
+    recs = {r.pmcid: r.status for r in select_distractors(cands, fetch, set(), target_n=1)}
+    assert recs == {
+        "PMC0": "dropped_fetch_error",
+        "PMC1": "dropped_fetch_error",
+        "PMC2": "dropped_fetch_error",
+        "PMC3": "kept",
+    }
+
+
+def test_make_client_sets_user_agent():
+    with make_client() as client:
+        assert client.headers["User-Agent"] == "alloy-rag/0.1 (research script)"
+
+
+def _result(i):
+    return {
+        "pmcid": f"PMC{i}",
+        "doi": f"10.1/{i}",
+        "title": f"T{i}",
+        "pubYear": "2021",
+        "license": "cc by",
+        "journalInfo": {"journal": {"title": "J"}},
+    }
+
+
+def test_search_candidates_pages_with_cursor():
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.url.params))
+        cursor = request.url.params["cursorMark"]
+        if cursor == "*":
+            body = {"resultList": {"result": [_result(1), {"doi": "no-pmcid"}]}, "nextCursorMark": "c2"}
+        else:
+            body = {"resultList": {"result": [_result(2), _result(3)]}, "nextCursorMark": "c2"}
+        return httpx.Response(200, json=body)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    got = search_candidates(client, max_results=3)
+    assert [c.pmcid for c in got] == ["PMC1", "PMC2", "PMC3"]
+    assert got[0] == Candidate("PMC1", "10.1/1", "T1", 2021, "J", "cc by")
+    assert len(seen) == 2  # second page returns the same cursor, so the loop stops
+    p = seen[0]
+    assert p["format"] == "json" and p["resultType"] == "core" and p["pageSize"] == "100"
+    assert "OPEN_ACCESS:y" in p["query"] and "HAS_FT:y" in p["query"]
+
+
+def test_fetch_fulltext_xml_statuses():
+    def handler(request):
+        if "PMC404" in request.url.path:
+            return httpx.Response(404)
+        if "PMC500" in request.url.path:
+            return httpx.Response(500)
+        assert request.url.path.endswith("/PMC1/fullTextXML")
+        return httpx.Response(200, text="<article/>")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert fetch_fulltext_xml(client, "PMC1") == "<article/>"
+    assert fetch_fulltext_xml(client, "PMC404") is None
+    with pytest.raises(httpx.HTTPStatusError):
+        fetch_fulltext_xml(client, "PMC500")
+
+
+def test_alternatives_use_mathml_only():
+    xml = (
+        "<article xmlns:mml='http://www.w3.org/1998/Math/MathML'><body><p>Strain "
+        "<inline-formula><alternatives><tex-math>\\documentclass{minimal}\\varepsilon</tex-math>"
+        "<mml:math><mml:mi>ε</mml:mi></mml:math></alternatives></inline-formula> ok</p>"
+        "<p>Bare <tex-math>\\alpha</tex-math>x</p></body></article>"
+    )
+    md = jats_to_markdown(xml)
+    assert "Strain ε ok" in md
+    assert "documentclass" not in md and "varepsilon" not in md and "\\" not in md
+
+
+def test_caption_label_period_and_label_only():
+    xml = (
+        "<article><body><table-wrap><label>Table 1.</label><caption><p>Cap.</p></caption></table-wrap>"
+        "<fig><label>Figure 3</label></fig></body></article>"
+    )
+    md = jats_to_markdown(xml)
+    assert "Table 1. Cap." in md and ".." not in md
+    assert "Figure 3." in md
+
+
+def test_duplicates_are_dropped_without_fetching():
+    fetched = []
+
+    def fetch(pmcid):
+        fetched.append(pmcid)
+        return XML
+
+    cands = [
+        cand(1, doi="10.1/a"),
+        cand(1, doi="10.1/b"),  # same pmcid
+        cand(2, doi="https://doi.org/10.1/A"),  # same DOI, other form
+        cand(3, doi=""),
+        cand(4, doi=""),  # empty DOIs never collide
+    ]
+    recs = {(i, r.pmcid): r.status for i, r in enumerate(select_distractors(cands, fetch, set(), target_n=10))}
+    assert [s for s in recs.values()] == ["kept", "dropped_duplicate", "dropped_duplicate", "kept", "kept"]
+    assert fetched == ["PMC1", "PMC3", "PMC4"]
+
+
+@pytest.mark.parametrize("title", ["Publisher Correction: x", "AUTHOR CORRECTION: x", "Retraction: x"])
+def test_more_correction_prefixes(title):
+    recs = select_distractors([cand(1, title=title)], lambda p: XML, set(), target_n=5)
+    assert recs[0].status == "dropped_correction"
+
+
+def test_search_stops_on_empty_page():
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.params["cursorMark"])
+        if request.url.params["cursorMark"] == "*":
+            return httpx.Response(200, json={"resultList": {"result": [_result(1)]}, "nextCursorMark": "c2"})
+        return httpx.Response(200, json={"resultList": {"result": []}, "nextCursorMark": "c3"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert [c.pmcid for c in search_candidates(client, 50)] == ["PMC1"]
+    assert calls == ["*", "c2"]
