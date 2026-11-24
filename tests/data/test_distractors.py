@@ -36,7 +36,8 @@ def test_jats_to_markdown_shared_format():
     assert "ε0" in md and "\\" not in md  # MathML flattened
 
 
-def cand(i, doi="10.1/x", title="HEA paper"):
+def cand(i, doi=None, title="HEA paper"):
+    doi = f"10.1/x{i}" if doi is None else doi
     return Candidate(pmcid=f"PMC{i}", doi=doi, title=title, year=2020, journal="J", license="cc by")
 
 
@@ -144,3 +145,64 @@ def test_fetch_fulltext_xml_statuses():
     assert fetch_fulltext_xml(client, "PMC404") is None
     with pytest.raises(httpx.HTTPStatusError):
         fetch_fulltext_xml(client, "PMC500")
+
+
+def test_alternatives_use_mathml_only():
+    xml = (
+        "<article xmlns:mml='http://www.w3.org/1998/Math/MathML'><body><p>Strain "
+        "<inline-formula><alternatives><tex-math>\\documentclass{minimal}\\varepsilon</tex-math>"
+        "<mml:math><mml:mi>ε</mml:mi></mml:math></alternatives></inline-formula> ok</p>"
+        "<p>Bare <tex-math>\\alpha</tex-math>x</p></body></article>"
+    )
+    md = jats_to_markdown(xml)
+    assert "Strain ε ok" in md
+    assert "documentclass" not in md and "varepsilon" not in md and "\\" not in md
+
+
+def test_caption_label_period_and_label_only():
+    xml = (
+        "<article><body><table-wrap><label>Table 1.</label><caption><p>Cap.</p></caption></table-wrap>"
+        "<fig><label>Figure 3</label></fig></body></article>"
+    )
+    md = jats_to_markdown(xml)
+    assert "Table 1. Cap." in md and ".." not in md
+    assert "Figure 3." in md
+
+
+def test_duplicates_are_dropped_without_fetching():
+    fetched = []
+
+    def fetch(pmcid):
+        fetched.append(pmcid)
+        return XML
+
+    cands = [
+        cand(1, doi="10.1/a"),
+        cand(1, doi="10.1/b"),  # same pmcid
+        cand(2, doi="https://doi.org/10.1/A"),  # same DOI, other form
+        cand(3, doi=""),
+        cand(4, doi=""),  # empty DOIs never collide
+    ]
+    recs = {(i, r.pmcid): r.status for i, r in enumerate(select_distractors(cands, fetch, set(), target_n=10))}
+    assert [s for s in recs.values()] == ["kept", "dropped_duplicate", "dropped_duplicate", "kept", "kept"]
+    assert fetched == ["PMC1", "PMC3", "PMC4"]
+
+
+@pytest.mark.parametrize("title", ["Publisher Correction: x", "AUTHOR CORRECTION: x", "Retraction: x"])
+def test_more_correction_prefixes(title):
+    recs = select_distractors([cand(1, title=title)], lambda p: XML, set(), target_n=5)
+    assert recs[0].status == "dropped_correction"
+
+
+def test_search_stops_on_empty_page():
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.params["cursorMark"])
+        if request.url.params["cursorMark"] == "*":
+            return httpx.Response(200, json={"resultList": {"result": [_result(1)]}, "nextCursorMark": "c2"})
+        return httpx.Response(200, json={"resultList": {"result": []}, "nextCursorMark": "c3"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert [c.pmcid for c in search_candidates(client, 50)] == ["PMC1"]
+    assert calls == ["*", "c2"]

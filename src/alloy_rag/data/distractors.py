@@ -20,7 +20,14 @@ QUERY = (
 USER_AGENT = "alloy-rag/0.1 (research script)"
 REQUEST_DELAY_S = 0.2
 MAX_RESULTS_CAP = 600
-_CORRECTION_PREFIXES = ("correction", "erratum", "corrigendum")
+_CORRECTION_PREFIXES = (
+    "correction",
+    "erratum",
+    "corrigendum",
+    "publisher correction",
+    "author correction",
+    "retraction",
+)
 
 
 @dataclass
@@ -69,7 +76,7 @@ def search_candidates(client: httpx.Client, max_results: int) -> list[Candidate]
                 )
             )
         next_cursor = data.get("nextCursorMark")
-        if not next_cursor or next_cursor == cursor:
+        if not data.get("resultList", {}).get("result") or not next_cursor or next_cursor == cursor:
             break
         cursor = next_cursor
         time.sleep(REQUEST_DELAY_S)
@@ -95,7 +102,12 @@ def _inline(el: ET.Element) -> str:
     """Flatten an element to text: sub/sup/MathML join in place, bibliography xrefs are dropped."""
     parts = [el.text or ""]
     for child in el:
-        if _local(child) == "xref" and child.get("ref-type") == "bibr":
+        if _local(child) == "alternatives":
+            # Keep one rendering only: MathML if present, else the first non-TeX child.
+            kids = [k for k in child if _local(k) != "tex-math"]
+            kid = next((k for k in kids if _local(k) == "math"), kids[0] if kids else None)
+            parts.append(_inline(kid) if kid is not None else "")
+        elif _local(child) in ("tex-math", "xref") and (_local(child) == "tex-math" or child.get("ref-type") == "bibr"):
             pass
         else:
             parts.append(_inline(child))
@@ -106,7 +118,10 @@ def _inline(el: ET.Element) -> str:
 def _caption(el: ET.Element) -> str:
     label = next((_inline(c) for c in el if _local(c) == "label"), "")
     cap = next((_inline(c) for c in el if _local(c) == "caption"), "")
-    return f"{label}. {cap}".strip(". ") + "." if label and cap else f"{label}{cap}"
+    label = label.rstrip(". ")
+    if not label:
+        return cap
+    return f"{label}. {cap}" if cap else f"{label}."
 
 
 def _pipe_table(table: ET.Element) -> list[str]:
@@ -170,10 +185,16 @@ def select_distractors(
     """Walk candidates in order, fetching only until target_n are kept. One failure never stops the loop."""
     records: list[DistractorRecord] = []
     kept = 0
+    seen: set[str] = set()
     for c in candidates:
         rec = DistractorRecord(**vars(c))
         records.append(rec)
-        if kept >= target_n:
+        keys = {c.pmcid} | ({normalize_doi(c.doi)} if c.doi.strip() else set())
+        duplicate = bool(keys & seen)
+        seen |= keys
+        if duplicate:
+            rec.status = "dropped_duplicate"
+        elif kept >= target_n:
             rec.status = "not_needed"
         elif _is_gold(c.doi):
             rec.status = "dropped_gold_doi"
