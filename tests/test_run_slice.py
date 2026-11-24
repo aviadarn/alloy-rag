@@ -2,8 +2,11 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
+import alloy_rag.retrieval
+import alloy_rag.run_slice
 from alloy_rag.answer import Answer
 from alloy_rag.run_slice import main, parse_args, run
 
@@ -92,6 +95,8 @@ def test_a_dry_run_writes_the_config_and_the_retrieved_ids_of_each_dev_question(
     assert config["corpus"] == {"papers": 2, "chunks": 4, "oversize_chunks": 0}
     assert config["model"] is None
     assert config["git_commit"]
+    assert config["args"]["retriever"] == "bm25"  # the default
+    assert len(config["code_sha256"]) == 16
 
     lines = read_lines(run_dir / "answers.jsonl")
     assert [line["qid"] for line in lines] == ["q1", "q2"]
@@ -99,6 +104,7 @@ def test_a_dry_run_writes_the_config_and_the_retrieved_ids_of_each_dev_question(
     assert lines[1]["retrieved_chunk_ids"][0].startswith("gold_b::")
     assert all(len(line["retrieved_chunk_ids"]) == len(line["retrieved_scores"]) == 2 for line in lines)
     assert "value" not in lines[0]
+    assert all(line["retrieval_seconds"] >= 0 for line in lines)
 
     assert json.loads((run_dir / "cost.json").read_text(encoding="utf-8"))["est_usd"] == 0
     assert summary["questions"] == 2
@@ -111,6 +117,7 @@ def test_main_prints_a_short_summary(data_dir, capsys):
     assert "2 dev questions" in out
     assert "mean chunks from the gold paper in the top 2" in out
     assert "cost: $0.0000" in out
+    assert "retriever bm25: built in" in out and "s per query" in out
 
 
 # --- resume ---
@@ -145,6 +152,101 @@ def test_a_rerun_over_changed_data_is_refused(data_dir):
     questions.write_text(questions.read_text(encoding="utf-8").replace("Vickers hardness", "hardness"), "utf-8")
     with pytest.raises(SystemExit, match="data"):
         run(parse_args(args_for(data_dir, "--run-id", "same-args")))
+
+
+def test_a_rerun_with_another_retriever_is_refused(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "switch")))
+    with pytest.raises(SystemExit, match="retriever"):
+        run(parse_args(args_for(data_dir, "--run-id", "switch", "--retriever", "none")))
+
+
+def test_a_rerun_after_a_code_change_is_refused(data_dir, monkeypatch):
+    run(parse_args(args_for(data_dir, "--run-id", "edited")))
+    # Any edit under src/alloy_rag changes the fingerprint. A fixed fake value stands in for one.
+    monkeypatch.setattr(alloy_rag.run_slice, "_code_fingerprint", lambda: "0123456789abcdef")
+    with pytest.raises(SystemExit, match="code"):
+        run(parse_args(args_for(data_dir, "--run-id", "edited")))
+
+
+def test_a_resume_keeps_the_config_of_the_run_it_continues(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "kept", "--limit", "1")))
+    config_path = data_dir.parent / "runs" / "kept" / "config.json"
+    before = config_path.read_bytes()
+
+    run(parse_args(args_for(data_dir, "--run-id", "kept")))  # resumes and adds q2; --limit is not guarded
+
+    assert config_path.read_bytes() == before
+    assert [line["qid"] for line in read_lines(config_path.parent / "answers.jsonl")] == ["q1", "q2"]
+
+
+def test_a_run_made_before_the_retriever_and_code_fields_is_refused_cleanly(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "old")))
+    config_path = data_dir.parent / "runs" / "old" / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    del config["args"]["retriever"], config["code_sha256"]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="retriever, code"):  # a clear refusal, not a KeyError
+        run(parse_args(args_for(data_dir, "--run-id", "old")))
+
+
+# --- choosing the retriever ---
+
+
+class OnesEncoder:
+    """A stand-in for the embedding model: every text gets the same vector, and one token per word."""
+
+    max_seq_length = 512
+
+    def encode(self, texts, **kwargs):
+        return np.ones((len(texts), 4), dtype=np.float32)
+
+    def tokenizer(self, texts, **kwargs):
+        return {"input_ids": [text.split() for text in texts]}
+
+
+@pytest.fixture
+def fake_encoder(monkeypatch):
+    monkeypatch.setattr(alloy_rag.retrieval, "_load_encoder", lambda model_name, device: OnesEncoder())
+
+
+def test_a_closed_book_dry_run_retrieves_nothing(data_dir):
+    summary = run(parse_args(args_for(data_dir, "--run-id", "closed", "--retriever", "none")))
+    run_dir = data_dir.parent / "runs" / "closed"
+
+    lines = read_lines(run_dir / "answers.jsonl")
+    assert [line["retrieved_chunk_ids"] for line in lines] == [[], []]
+    assert [line["gold_paper_chunks"] for line in lines] == [0, 0]
+    assert json.loads((run_dir / "config.json").read_text(encoding="utf-8"))["args"]["retriever"] == "none"
+    assert summary["gold_paper_in_top_k"] == 0.0
+
+
+def test_a_closed_book_llm_run_gives_the_answer_step_no_chunks(data_dir, monkeypatch):
+    seen = []
+
+    def spy(client, question, chunks, effort):
+        seen.append(chunks)
+        return {"value": None}
+
+    monkeypatch.setattr(alloy_rag.run_slice, "answer_question", spy)
+    run(parse_args(args_for(data_dir, "--run-id", "closed-llm", "--retriever", "none", "--llm")), client=FakeClient())
+    assert seen == [[], []]
+
+
+def test_a_dense_run_caches_the_chunk_vectors_in_the_cache_dir(data_dir, fake_encoder):
+    cache_dir = data_dir.parent / "embeddings"
+    args = args_for(data_dir, "--run-id", "dense", "--retriever", "dense", "--cache-dir", str(cache_dir))
+    summary = run(parse_args(args))
+
+    assert len(list(cache_dir.glob("*.npy"))) == 1
+    assert summary["questions"] == 2
+    lines = read_lines(data_dir.parent / "runs" / "dense" / "answers.jsonl")
+    assert all(len(line["retrieved_chunk_ids"]) == 2 for line in lines)
+
+
+def test_the_default_cache_dir_is_inside_the_data_folder(data_dir, fake_encoder):
+    run(parse_args(args_for(data_dir, "--run-id", "dense-default", "--retriever", "dense")))
+    assert len(list((data_dir / "cache" / "embeddings").glob("*.npy"))) == 1
 
 
 # --- with the answer model ---
