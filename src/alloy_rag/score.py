@@ -160,8 +160,8 @@ def format_run(summary: dict) -> str:
     for split, by_source_type in summary["by_source_type"].items():
         headline = summary["by_split"].get(split, {})
         figure_only = summary["figure_only"].get(split, {})
-        counts = f"{headline.get('n', 0)} questions in the headline, {headline.get('n_answerable', 0)} answerable"
-        lines += ["", f"{split}: {counts}; {figure_only.get('n', 0)} figure-only questions apart"]
+        counts = f"{headline.get('n', 0)} questions in the headline ({headline.get('n_answerable', 0)} answerable)"
+        lines += ["", f"{split}: {counts}, and figure-only questions apart: {figure_only.get('n', 0)}"]
         rows = [[name, _show(headline.get(name)), _show(figure_only.get(name))] for name in RUN_METRICS]
         lines += _table(["metric", "headline", "figure_only"], rows)
         lines += ["", *_source_type_table(by_source_type)]
