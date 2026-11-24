@@ -20,7 +20,7 @@ from alloy_rag.data.compositions import find_compositions
 # "Al₀.₅NbTiMoV" is found and removed as one piece.
 _UNIFY = str.maketrans({"µ": "μ", "℃": "°C", **dict(zip("₀₁₂₃₄₅₆₇₈₉", "0123456789"))})
 _ELEMENT = re.compile(r"[A-Z][a-z]?")
-# Longest unit first, so that "350 HV" is read as HV and not as h.
+# Longer units first, so that "hv" is tried before "h".
 _UNITS = ["wt.%", "at.%", "°c", "mpa", "gpa", "min", "μm", "nm", "mm", "hv", "%", "h", "k", "s"]
 # A number, then optionally a unit that is not the start of a longer word ("5 samples" has no unit).
 _NUMBER_WITH_UNIT = re.compile(r"(\d+(?:\.\d+)?)(?:\s*(" + "|".join(map(re.escape, _UNITS)) + r")(?![a-z]))?")
