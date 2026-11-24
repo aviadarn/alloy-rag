@@ -207,19 +207,38 @@ def test_a_wrong_value_that_is_no_sibling_is_not_a_wrong_state():
     assert (result["correct"], result["wrong_state"]) == (False, False)
 
 
-def test_the_citation_check_finds_the_number_as_the_chunk_writes_it():
-    def cites(body: str, value: float) -> bool:
-        cited = Chunk("x::0000", "x", "S", "text", "[Paper: T | Section: S]", body)
-        return score_answer(question(), answer(value=value, cited_chunk_ids=["x::0000"]), {"x::0000": cited}, [])[
-            "citation_ok"
-        ]
+def cites(body: str, value: float) -> bool:
+    """The citation check for an answer that cites one chunk with this body."""
+    cited = Chunk("x::0000", "x", "S", "text", "[Paper: T | Section: S]", body)
+    return score_answer(question(), answer(value=value, cited_chunk_ids=["x::0000"]), {"x::0000": cited}, [])[
+        "citation_ok"
+    ]
 
+
+def test_the_citation_check_finds_the_number_as_the_chunk_writes_it():
     assert cites("| A | 840 |", 840.0)
     assert cites("| A | 0.40 |", 0.4)  # a trailing zero
     assert cites("sUTS of 1,311 MPa at 77 K", 1311.0)  # a thousands comma
     assert cites("a potential of −0.25 V", -0.25)  # a unicode minus sign
     assert not cites("| A | 412 |", 41.0)  # 41 is not a number in "412"
     assert not cites("| A | 0.412 |", 412.0)
+
+
+@pytest.mark.parametrize("written", ["2.26 × 10-5", "2.26 × 10−5", "2.26×10^-5", "2.26E-5", "2.26e-5"])
+def test_the_citation_check_reads_scientific_notation(written):
+    assert cites(f"| icorr (A·cm-2) | {written} |", 2.26e-5)
+
+
+def test_the_citation_check_reads_no_part_of_a_number_or_a_formula_on_its_own():
+    # "1,311" is one number, so neither 1 nor 311 is in it.
+    assert not cites("sUTS of 1,311 MPa", 311.0)
+    assert not cites("sUTS of 1,311 MPa", 1.0)
+    # A number straight after a letter belongs to a formula or a name.
+    assert not cites("the Al0.5CoCrFeNi alloy", 0.5)
+    assert not cites("Al10Co25Cr8Fe15Ni36Ti6", 25.0)
+    assert not cites("tested with HV0.2", 0.2)
+    # Scientific notation is one number too, so its mantissa and power are not read alone.
+    assert not cites("icorr of 2.26 × 10-5 A/cm2", 2.26)
 
 
 def test_the_citation_check_fails_without_a_matching_citation_and_is_null_without_a_value():

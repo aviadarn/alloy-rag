@@ -28,9 +28,21 @@ HIT_KS = (1, 5, 10)
 
 # A section number at the start of a title: "3.2" in "3.2. Mechanical Properties" and in "3.2 Phase Identification".
 SECTION_NUMBER = re.compile(r"\d+(?:\.\d+)*")
-# A number as papers write it: "840", "0.87", and "1,311" with a thousands comma.
-NUMBER = re.compile(r"\d+(?:\.\d+)?")
-GROUPED_NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?")
+# A number as papers write it. The text is read from left to right, and each number is read whole, so "1,311"
+# gives 1311 only, never 1 or 311. A number straight after a letter, a digit, a dot or a comma is skipped, because it
+# belongs to a formula or a name, such as "Al0.5" or "HV0.2".
+WRITTEN_NUMBER = re.compile(
+    r"""
+    (?<![\w.,])
+    (?:
+        (?P<mantissa>\d+(?:\.\d+)?) \s*×\s* 10 \^? (?P<power>[-−]?\d+)   # 2.26 × 10-5, 2.26 × 10−5, 2.26×10^-5
+      | (?P<e_form>\d+(?:\.\d+)?[eE][-+]?\d+)                           # 2.26E-5
+      | (?P<grouped>\d{1,3}(?:,\d{3})+(?:\.\d+)?)                       # 1,311
+      | (?P<plain>\d+(?:\.\d+)?)                                        # 840, 0.40
+    )
+    """,
+    re.VERBOSE,
+)
 
 
 # --- Where is the gold value? ---
@@ -219,12 +231,21 @@ def _is_sibling_value(value: float | None, unit: str | None, question: dict) -> 
 def _holds_number(text: str, value: float) -> bool:
     """Is the value one of the numbers written in the text, exactly as answered (before any unit conversion)?
 
-    The numbers are compared as numbers, so "0.40" holds 0.4 and "1,311" holds 1311, but "412" does not hold 41.
-    The sign is ignored, because papers write minus signs in several ways ("-", "−", "–").
+    The numbers are compared as numbers, so "0.40" holds 0.4, "1,311" holds 1311 and "2.26 × 10-5" holds 2.26e-5,
+    but "412" does not hold 41. The sign is ignored, because papers write minus signs in several ways ("-", "−", "–").
     """
-    written = {float(n) for n in NUMBER.findall(text)}
-    written |= {float(n.replace(",", "")) for n in GROUPED_NUMBER.findall(text)}
-    return abs(value) in written
+    return abs(value) in _numbers_in(text)
+
+
+def _numbers_in(text: str) -> set[float]:
+    numbers = set()
+    for match in WRITTEN_NUMBER.finditer(text):
+        if match["mantissa"]:
+            # Parsing "2.26e-5" as one float gives exactly the float the answer holds; 2.26 * 10**-5 may not.
+            numbers.add(float(f"{match['mantissa']}e{match['power'].replace('−', '-')}"))
+        else:
+            numbers.add(float((match["e_form"] or match["grouped"] or match["plain"]).replace(",", "")))
+    return numbers
 
 
 def _paper_of(chunk_id: str) -> str:
