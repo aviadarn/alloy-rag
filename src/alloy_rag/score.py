@@ -139,9 +139,16 @@ def run_retriever(config: dict) -> str:
 
 
 def closed_book_warning(summary: dict) -> str | None:
-    """D12: the warning for a closed-book run that is right on more than 15 % of the answerable dev questions."""
+    """D12: the warning for a closed-book run that is right on more than 15 % of the answerable dev questions.
+
+    With no dev headline rows there is nothing to check, and the gate says so rather than staying silent.
+    """
+    if not summary["closed_book"]:
+        return None
     accuracy = summary["by_split"].get("dev", {}).get("accuracy")
-    if not summary["closed_book"] or accuracy is None or accuracy <= CLOSED_BOOK_GATE:
+    if accuracy is None:
+        return "closed-book gate: no dev headline rows"
+    if accuracy <= CLOSED_BOOK_GATE:
         return None
     return f"closed-book accuracy {accuracy:.1%} > {CLOSED_BOOK_GATE:.0%}: check memorization before trusting retrieval rows"
 

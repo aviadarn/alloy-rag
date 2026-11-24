@@ -248,6 +248,14 @@ def test_the_closed_book_gate_fires_above_15_percent_and_not_at_it():
     assert closed_book_warning(closed_book_summary(0.9, closed_book=False)) is None
 
 
+def test_a_closed_book_run_with_no_dev_headline_rows_says_so_instead_of_staying_silent():
+    summary = {"closed_book": True, "by_split": {"dev": {"accuracy": None}}}
+    assert closed_book_warning(summary) == "closed-book gate: no dev headline rows"
+    assert closed_book_warning({"closed_book": True, "by_split": {}}) == "closed-book gate: no dev headline rows"
+    # A run with a retriever has no gate to report.
+    assert closed_book_warning({"closed_book": False, "by_split": {}}) is None
+
+
 def test_a_run_with_retriever_none_is_closed_book_even_with_k_above_zero(data_dir, capsys):
     lines = [answer("q1", [], 350.0, "HV"), answer("q2", [], 1.0, "MPa"), answer("q3", [], not_found=True)]
     run_dir = make_run(data_dir, "none-k10", 10, lines, retriever="none")
