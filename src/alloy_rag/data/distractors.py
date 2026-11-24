@@ -1,8 +1,11 @@
 """Distractor papers from Europe PMC: search, fetch, JATS to markdown, selection."""
 
 import hashlib
+import html
 import json
+import os
 import re
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -25,6 +28,7 @@ QUERY = (
 USER_AGENT = "alloy-rag/0.1 (research script)"
 REQUEST_DELAY_S = 0.2
 MAX_RESULTS_CAP = 600
+MAX_HEADING_DEPTH = 2  # section nesting levels that still render as '## ' headings
 SEARCH_PAGE_SIZE = 25  # 100-record core pages time out or return 502
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 RETRY_BACKOFF_S = (2.0, 4.0, 8.0)  # waits between the 4 attempts
@@ -53,12 +57,26 @@ class DistractorRecord(Candidate):
     status: str = "not_needed"
     n_words: int = 0
     gold_mentions_max: int = 0  # most mentions of any single gold composition in the paper
+    error: str = ""  # exception class and short message for dropped_fetch_error
     markdown: str = field(default="", repr=False)  # only filled for kept papers
 
 
 # Generous timeout: Europe PMC core search pages can be slow.
 def make_client() -> httpx.Client:
     return httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=120.0, follow_redirects=True)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write via a temp file in the same folder and os.replace, so a crash never leaves a truncated file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def _get(client: httpx.Client, url: str, params: dict[str, str] | None = None) -> httpx.Response:
@@ -114,7 +132,7 @@ def search_candidates(client: httpx.Client, max_results: int, cache_dir: Path | 
                 Candidate(
                     pmcid=r["pmcid"],
                     doi=r.get("doi", ""),
-                    title=r.get("title", ""),
+                    title=html.unescape(r.get("title", "")),
                     year=int(r.get("pubYear") or 0),
                     journal=journal,
                     license=r.get("license", ""),
@@ -127,8 +145,7 @@ def search_candidates(client: httpx.Client, max_results: int, cache_dir: Path | 
         time.sleep(REQUEST_DELAY_S)
     out = out[:max_results]
     if cache_file is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps([asdict(c) for c in out]), encoding="utf-8")
+        _atomic_write_text(cache_file, json.dumps([asdict(c) for c in out]))
     return out
 
 
@@ -147,13 +164,11 @@ def fetch_fulltext_xml(client: httpx.Client, pmcid: str, cache_dir: Path | None 
     resp = _get(client, f"{BASE_URL}/{pmcid}/fullTextXML")
     if resp.status_code == 404:
         if cache_dir is not None:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            (cache_dir / f"{pmcid}.none").write_text("")
+            _atomic_write_text(cache_dir / f"{pmcid}.none", "")
         return None
     resp.raise_for_status()
     if cache_dir is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        (cache_dir / f"{pmcid}.xml").write_text(resp.text, encoding="utf-8")
+        _atomic_write_text(cache_dir / f"{pmcid}.xml", resp.text)
     return resp.text
 
 
@@ -202,14 +217,17 @@ def _pipe_table(table: ET.Element) -> list[str]:
     return lines
 
 
-def _blocks(el: ET.Element, out: list[str]) -> None:
+def _blocks(el: ET.Element, out: list[str], depth: int = 0) -> None:
     tag = _local(el)
     if tag in ("ref-list", "back", "xref"):
         return
     if tag == "article-title":
         out.append("# " + _inline(el))
     elif tag == "title":
-        out.append("## " + _inline(el))
+        title = _inline(el)
+        # Only the top two section levels are headings. Deeper titles become a plain sentence-like line,
+        # because OCR gold papers have few headings and many nested ones would leak the source format.
+        out.append("## " + title if depth <= MAX_HEADING_DEPTH else (title if title.endswith(".") else title + "."))
     elif tag == "p":
         out.append(_inline(el))
     elif tag in ("table-wrap", "fig"):
@@ -219,7 +237,7 @@ def _blocks(el: ET.Element, out: list[str]) -> None:
             out.append("\n".join(_pipe_table(table)))
     else:
         for child in el:
-            _blocks(child, out)
+            _blocks(child, out, depth + (tag == "sec"))
 
 
 def jats_to_markdown(xml: str) -> str:
@@ -256,13 +274,13 @@ def max_gold_mentions(markdown: str, gold_keys: set[str]) -> int:
     return max(counts.values(), default=0)
 
 
-def _fetch_outcome(fetch: Callable[[str], str | None], pmcid: str) -> tuple[str | None, bool]:
-    """Fetch and convert one paper. Returns (markdown or None, failed)."""
+def _fetch_outcome(fetch: Callable[[str], str | None], pmcid: str) -> tuple[str | None, str]:
+    """Fetch and convert one paper. Returns (markdown or None, error text, empty on success)."""
     try:
         xml = fetch(pmcid)
-        return (jats_to_markdown(xml) if xml is not None else None), False
-    except Exception:  # noqa: BLE001 - any fetch or parse failure is recorded, never fatal
-        return None, True
+        return (jats_to_markdown(xml) if xml is not None else None), ""
+    except Exception as exc:  # noqa: BLE001 - any fetch or parse failure is recorded, never fatal
+        return None, " ".join(f"{type(exc).__name__}: {exc}".split())[:120]
 
 
 def select_distractors(
@@ -281,7 +299,7 @@ def select_distractors(
     order, so the result does not depend on thread timing. One failure never stops the loop.
     """
     records = [DistractorRecord(**vars(c)) for c in candidates]
-    outcomes: dict[str, tuple[str | None, bool]] = {}
+    outcomes: dict[str, tuple[str | None, str]] = {}
     kept = 0
     seen: set[str] = set()
     batch_size = workers * 4
@@ -309,9 +327,9 @@ def select_distractors(
                 elif _is_correction(rec.title):
                     rec.status = "dropped_correction"
                 else:
-                    md, failed = outcomes[rec.pmcid]
-                    if failed:
-                        rec.status = "dropped_fetch_error"
+                    md, error = outcomes[rec.pmcid]
+                    if error:
+                        rec.status, rec.error = "dropped_fetch_error", error
                     elif md is None:
                         rec.status = "dropped_no_fulltext"
                     else:

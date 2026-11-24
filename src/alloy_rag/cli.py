@@ -32,13 +32,24 @@ def _write_distractors_csv(records: list[DistractorRecord], path: Path) -> None:
             writer.writerow({n: getattr(r, n) for n in names})
 
 
+def _sync_kept_markdown(records: list[DistractorRecord], folder: Path) -> None:
+    """Make the folder hold exactly the kept papers: write them and delete any other .md file."""
+    kept = {r.pmcid: r.markdown for r in records if r.status == "kept"}
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("*.md"):
+        if old.stem not in kept:
+            old.unlink()
+    for pmcid, markdown in kept.items():
+        (folder / f"{pmcid}.md").write_text(markdown, encoding="utf-8")
+
+
 def build_data(n_distractors: int, out: Path, max_results: int | None = None, collision_min_mentions: int = 5) -> None:
     gold_dir = out / "papers" / "gold"
     distractor_dir = out / "papers" / "distractors"
     distractor_dir.mkdir(parents=True, exist_ok=True)
 
     paths = export_gold_papers(gold_dir)
-    gold_texts = {p.stem: p.read_text() for p in paths}
+    gold_texts = {p.stem: p.read_text(encoding="utf-8") for p in paths}
     rows = build_ground_truth()
     write_ground_truth_csv(rows, out / "ground_truth.csv")
     gold_keys = {r.composition_key for r in rows if r.composition_key}
@@ -52,9 +63,10 @@ def build_data(n_distractors: int, out: Path, max_results: int | None = None, co
 
     candidates = search_candidates(client, max_results or n_distractors * _CANDIDATE_FACTOR, cache_dir=raw_dir)
     records = select_distractors(candidates, fetch, gold_keys, n_distractors, collision_min_mentions)
+    _sync_kept_markdown(records, distractor_dir)
     for r in records:
-        if r.status == "kept":
-            (distractor_dir / f"{r.pmcid}.md").write_text(r.markdown)
+        if r.error:
+            print(f"fetch error {r.pmcid}: {r.error}", file=sys.stderr)
     _write_distractors_csv(records, out / "distractors.csv")
 
     print(f"gold papers: {len(paths)}")

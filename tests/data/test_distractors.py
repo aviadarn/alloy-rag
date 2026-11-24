@@ -316,3 +316,57 @@ def test_search_cache(tmp_path):
     assert first == second == [Candidate("PMC1", "10.1/1", "T1", 2021, "J", "cc by")]
     assert len(calls) == 1
     assert len(list(tmp_path.glob("search_*.json"))) == 1
+
+
+def test_atomic_write_replaces_and_leaves_no_temp_files(tmp_path):
+    target = tmp_path / "sub" / "a.xml"
+    distractors._atomic_write_text(target, "one")
+    distractors._atomic_write_text(target, "two")
+    assert target.read_text() == "two"
+    assert [p.name for p in target.parent.iterdir()] == ["a.xml"]
+
+
+def test_failed_write_keeps_old_file_and_no_temp(tmp_path, monkeypatch):
+    target = tmp_path / "a.xml"
+    distractors._atomic_write_text(target, "good")
+
+    def boom(src, dst):
+        raise OSError("disk")
+
+    monkeypatch.setattr(distractors.os, "replace", boom)
+    with pytest.raises(OSError):
+        distractors._atomic_write_text(target, "new")
+    assert target.read_text() == "good"
+    assert [p.name for p in tmp_path.iterdir()] == ["a.xml"]
+
+
+def test_deep_sections_are_not_headings():
+    xml = (
+        "<article><body><sec><title>One</title><sec><title>Two</title>"
+        "<sec><title>Three</title><p>Text.</p></sec></sec></sec></body></article>"
+    )
+    md = jats_to_markdown(xml)
+    assert "## One" in md and "## Two" in md
+    assert "## Three" not in md and "\nThree.\n" in md
+
+
+def test_fetch_error_records_reason():
+    def fetch(pmcid):
+        if pmcid == "PMC1":
+            raise RuntimeError("503 " + "x" * 300)
+        return "<article><unclosed></article>"
+
+    recs = {r.pmcid: r for r in select_distractors([cand(1), cand(2)], fetch, set(), target_n=5)}
+    assert recs["PMC1"].status == "dropped_fetch_error"
+    assert recs["PMC1"].error.startswith("RuntimeError: 503") and len(recs["PMC1"].error) <= 120
+    assert recs["PMC2"].status == "dropped_fetch_error" and recs["PMC2"].error.startswith("ParseError")
+
+
+def test_search_titles_are_unescaped():
+    def handler(request):
+        r = _result(1)
+        r["title"] = "Fe&lt;sub&gt;2&lt;/sub&gt; &amp; Co"
+        return httpx.Response(200, json={"resultList": {"result": [r]}, "nextCursorMark": "*"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert search_candidates(client, 5)[0].title == "Fe<sub>2</sub> & Co"
