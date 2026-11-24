@@ -29,3 +29,8 @@ dev = ["pytest", "ruff"]
 
 [tool.ruff]
 line-length = 120
+
+[tool.pytest.ini_options]
+# The slow tests load real Hugging Face models. Run them with: uv run pytest -m slow
+markers = ["slow: loads a real Hugging Face model, so it is skipped unless asked for with -m slow"]
+addopts = "-m 'not slow'"

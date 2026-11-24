@@ -1,11 +1,29 @@
-"""Retrievers find the chunks most likely to hold an answer. BM25 is the first one, and the baseline for later ones."""
+"""Retrievers find the chunks most likely to hold an answer.
 
+BM25 is the keyword baseline. DenseRetriever searches by meaning with an embedding model, HybridRetriever merges
+BM25 and dense with reciprocal rank fusion, and RerankRetriever re-scores the hybrid's best chunks with a
+cross-encoder. NullRetriever finds nothing, for the closed-book row. make_retriever builds any of them by name.
+"""
+
+import hashlib
 import math
+import os
+import tempfile
 from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Protocol, runtime_checkable
+
+import numpy as np
 
 from alloy_rag.chunking import Chunk
 from alloy_rag.tokenize import tokenize
+
+EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+RERANK_MODEL = "BAAI/bge-reranker-base"
+# BGE models were trained with this instruction in front of each query. Chunks get no prefix.
+QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+RETRIEVER_NAMES = ("bm25", "dense", "hybrid", "hybrid_rerank", "none")
 
 
 @runtime_checkable
@@ -61,3 +79,187 @@ class BM25Retriever:
                 length_norm = 1 - self.b + self.b * self._lengths[index] / self._avg_length
                 scores[index] += self._idf[token] * f * (self.k1 + 1) / (f + self.k1 * length_norm)
         return scores
+
+
+class DenseRetriever:
+    """Search by meaning: embed every chunk's index_text once, then rank chunks by cosine similarity to the query.
+
+    Each query gets the BGE query prefix, and each chunk gets none. The vectors are normalized to length 1, so the
+    dot product of two vectors is their cosine similarity.
+
+    The encoder is any object with encode(texts, **kwargs), a tokenizer and max_seq_length, like a
+    SentenceTransformer. Tests pass a fake one. With a cache_dir, the chunk vectors are saved in
+    cache_dir/<model>-<hash of all chunk texts>.npy, and a later build over the same texts loads them instead.
+
+    The model reads at most max_seq_length tokens (512 for bge-small) and silently cuts the rest. self.truncated is
+    how many chunks were cut that way. The default device is the CPU, which gives the same numbers on every run.
+    """
+
+    def __init__(
+        self,
+        chunks: list[Chunk],
+        model_name: str = EMBEDDING_MODEL,
+        encoder=None,
+        cache_dir: Path | None = None,
+        batch_size: int = 64,
+        device: str = "cpu",
+    ):
+        self.chunks = list(chunks)
+        self.model_name = model_name
+        self.encoder = encoder if encoder is not None else _load_encoder(model_name, device)
+        texts = [chunk.index_text for chunk in self.chunks]
+        self.truncated = self._count_truncated(texts)
+        self._vectors = self._chunk_vectors(texts, cache_dir, batch_size)
+
+    def search(self, query: str, k: int) -> list[tuple[Chunk, float]]:
+        """The k chunks closest to the query, best first. Equal scores are ordered by chunk_id."""
+        query_vector = _normalize(self.encoder.encode([QUERY_PREFIX + query], show_progress_bar=False))[0]
+        scores = self._vectors @ query_vector
+        ranked = sorted(range(len(self.chunks)), key=lambda index: (-scores[index], self.chunks[index].chunk_id))
+        return [(self.chunks[index], float(scores[index])) for index in ranked[:k]]
+
+    def _count_truncated(self, texts: list[str]) -> int:
+        """How many texts are longer than the model can read. The token count includes the model's special tokens."""
+        token_ids = self.encoder.tokenizer(texts, verbose=False)["input_ids"]
+        return sum(len(ids) > self.encoder.max_seq_length for ids in token_ids)
+
+    def _chunk_vectors(self, texts: list[str], cache_dir: Path | None, batch_size: int) -> np.ndarray:
+        """The normalized vector of every chunk, one row each, from the cache when it holds them."""
+        if cache_dir is None:
+            return self._embed(texts, batch_size)
+        path = Path(cache_dir) / f"{self.model_name.replace('/', '--')}-{_sha256_of(texts)[:16]}.npy"
+        if path.exists():
+            return np.load(path)
+        vectors = self._embed(texts, batch_size)
+        _save_atomically(vectors, path)
+        return vectors
+
+    def _embed(self, texts: list[str], batch_size: int) -> np.ndarray:
+        return _normalize(self.encoder.encode(texts, batch_size=batch_size, show_progress_bar=True))
+
+
+class HybridRetriever:
+    """Merge several ranked lists with reciprocal rank fusion (RRF). Only ranks are used, never the raw scores.
+
+    Each retriever returns its top `depth` chunks for the query. A chunk d then scores
+
+        RRF(d) = sum over the lists that contain d of  1 / (k_rrf + rank of d in that list)
+
+    where the rank starts at 1. A list that does not contain d adds nothing, so a chunk found by one retriever
+    still scores. k_rrf = 60 is the value from the original RRF paper (Cormack et al., 2009). It keeps one first
+    place from outweighing several good places. BM25 and dense scores are on different scales, and fusing ranks
+    avoids having to calibrate them against each other.
+    """
+
+    def __init__(self, retrievers: list[Retriever], depth: int = 100, k_rrf: int = 60):
+        self.retrievers = list(retrievers)
+        self.depth = depth
+        self.k_rrf = k_rrf
+
+    def search(self, query: str, k: int) -> list[tuple[Chunk, float]]:
+        """The k chunks with the highest fused score, best first. Equal scores are ordered by chunk_id."""
+        scores: dict[str, float] = defaultdict(float)
+        chunks: dict[str, Chunk] = {}
+        for retriever in self.retrievers:
+            for rank, (chunk, _score) in enumerate(retriever.search(query, self.depth), start=1):
+                scores[chunk.chunk_id] += 1 / (self.k_rrf + rank)
+                chunks[chunk.chunk_id] = chunk
+        ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
+        return [(chunks[chunk_id], scores[chunk_id]) for chunk_id in ranked[:k]]
+
+
+class RerankRetriever:
+    """Take the base retriever's top_n chunks and re-order them with a cross-encoder.
+
+    A cross-encoder reads the question and one chunk together, so it judges their match more finely than an
+    embedding can. It is too slow to run on every chunk, so it only re-scores the top_n that the base found.
+    The scorer is any callable that takes (query, text) pairs and returns one score per pair. Tests pass a stub.
+    A k larger than top_n still returns at most top_n chunks.
+    """
+
+    def __init__(
+        self,
+        base: Retriever,
+        model_name: str = RERANK_MODEL,
+        scorer: Callable[[list[tuple[str, str]]], Sequence[float]] | None = None,
+        top_n: int = 30,
+        device: str = "cpu",
+    ):
+        self.base = base
+        self.scorer = scorer if scorer is not None else _load_cross_encoder(model_name, device)
+        self.top_n = top_n
+
+    def search(self, query: str, k: int) -> list[tuple[Chunk, float]]:
+        """The k best of the base's top_n chunks by cross-encoder score, best first. Ties are ordered by chunk_id."""
+        candidates = [chunk for chunk, _score in self.base.search(query, self.top_n)]
+        if not candidates:
+            return []
+        scores = [float(score) for score in self.scorer([(query, chunk.index_text) for chunk in candidates])]
+        ranked = sorted(zip(candidates, scores), key=lambda pair: (-pair[1], pair[0].chunk_id))
+        return ranked[:k]
+
+
+class NullRetriever:
+    """Finds nothing. It is the closed-book row: the answer model sees the question with no excerpts."""
+
+    def search(self, query: str, k: int) -> list[tuple[Chunk, float]]:
+        return []
+
+
+def make_retriever(name: str, chunks: list[Chunk], *, cache_dir: Path | None, device: str = "cpu") -> Retriever:
+    """Build the retriever called `name`, one of RETRIEVER_NAMES, over the chunks.
+
+    hybrid fuses BM25 and dense (top 100 of each, k_rrf = 60). hybrid_rerank re-ranks the hybrid's top 30.
+    cache_dir holds the chunk embeddings of the dense models.
+    """
+    if name == "bm25":
+        return BM25Retriever(chunks)
+    if name == "dense":
+        return DenseRetriever(chunks, cache_dir=cache_dir, device=device)
+    if name == "hybrid":
+        return HybridRetriever([BM25Retriever(chunks), DenseRetriever(chunks, cache_dir=cache_dir, device=device)])
+    if name == "hybrid_rerank":
+        return RerankRetriever(make_retriever("hybrid", chunks, cache_dir=cache_dir, device=device), device=device)
+    if name == "none":
+        return NullRetriever()
+    raise ValueError(f"unknown retriever {name!r}; choose one of {', '.join(RETRIEVER_NAMES)}")
+
+
+def _load_encoder(model_name: str, device: str):
+    # Imported here, not at the top: torch takes seconds to load, and BM25 runs do not need it.
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(model_name, device=device)
+
+
+def _load_cross_encoder(model_name: str, device: str) -> Callable[[list[tuple[str, str]]], Sequence[float]]:
+    from sentence_transformers import CrossEncoder
+
+    model = CrossEncoder(model_name, device=device)
+    return lambda pairs: model.predict(pairs, show_progress_bar=False)
+
+
+def _normalize(vectors) -> np.ndarray:
+    """Scale each row to length 1. A row of zeros stays zero."""
+    vectors = np.asarray(vectors, dtype=np.float32)
+    lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
+    return vectors / np.maximum(lengths, 1e-12)
+
+
+def _sha256_of(texts: list[str]) -> str:
+    """One hash over all the texts in order. A NUL byte ends each text, so ["ab", "c"] and ["a", "bc"] differ."""
+    digest = hashlib.sha256()
+    for text in texts:
+        digest.update(text.encode("utf-8") + b"\0")
+    return digest.hexdigest()
+
+
+def _save_atomically(vectors: np.ndarray, path: Path) -> None:
+    """Write to a temporary file in the same folder, then rename it into place.
+
+    A crash mid-write leaves no half-written .npy that a later run would load as if it were complete.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as f:
+        np.save(f, vectors)
+    os.replace(f.name, path)
