@@ -224,6 +224,13 @@ def test_a_right_answer_is_never_a_wrong_state_even_when_a_sibling_has_the_same_
     assert (result["correct"], result["wrong_state"]) == (True, False)
 
 
+def test_a_sibling_value_is_compared_in_the_gold_unit_even_without_an_answer_unit():
+    # The answer has no unit, so it is read in the gold unit (MPa). The sibling is stored in GPa.
+    in_gpa = [{"value": 1.006, "unit": "gigapascal", "process_text": "", "conditions": "at 600 °C"}]
+    result = score(q=question(sibling_values=in_gpa), a=answer(value=1006.0, unit=None))
+    assert (result["correct"], result["wrong_state"], result["unit_assumed"]) == (False, True, True)
+
+
 def test_a_wrong_value_that_is_no_sibling_is_not_a_wrong_state():
     result = score(a=answer(value=777.0))
     assert (result["correct"], result["wrong_state"]) == (False, False)
@@ -279,6 +286,11 @@ def test_saying_not_found_to_an_answerable_question_is_a_false_abstain():
     result = score(a=answer(value=None, unit=None, cited_chunk_ids=[], not_found=True))
     assert (result["correct"], result["abstained"], result["false_abstain"]) == (False, True, True)
     assert result["wrong_state"] is False
+
+
+def test_a_right_value_with_not_found_set_is_an_abstention_and_not_correct():
+    result = score(a=answer(not_found=True))  # the value is 840 MPa, the gold value
+    assert (result["correct"], result["abstained"], result["false_abstain"]) == (False, True, True)
 
 
 def test_saying_not_found_to_an_unanswerable_question_is_correct():

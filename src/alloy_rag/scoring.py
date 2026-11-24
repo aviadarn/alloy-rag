@@ -191,7 +191,11 @@ def score_answer(question: dict, answer_row: dict, chunks_by_id: dict[str, Chunk
 
 
 def _answer_scores(question: dict, answer: dict, chunks_by_id: dict[str, Chunk]) -> dict:
-    """The answer checks. A refusal or a failed answer step has no value, so it is wrong and never abstains."""
+    """The answer checks. A refusal or a failed answer step has no value, so it is wrong and never abstains.
+
+    An answer that sets not_found is an abstention, even if it also gives a value, so it is never correct on an
+    answerable question.
+    """
     value = answer["value"]
     answerable = question["answerable"]
     abstained = answer["not_found"] is True
@@ -201,14 +205,18 @@ def _answer_scores(question: dict, answer: dict, chunks_by_id: dict[str, Chunk])
         converted, unit_flags = to_gold_unit(value, answer["unit"], question["gold_unit"])
 
     if answerable:
-        correct = converted is not None and is_match(converted, question["gold_value"], question["qualifier"])
+        correct = (
+            not abstained
+            and converted is not None
+            and is_match(converted, question["gold_value"], question["qualifier"])
+        )
     else:
         correct = abstained
     cited_ids = answer["cited_chunk_ids"]
     cited = [chunks_by_id[cid] for cid in cited_ids if cid in chunks_by_id]
     return {
         "correct": correct,
-        "wrong_state": answerable and not correct and _is_sibling_value(value, answer["unit"], question),
+        "wrong_state": answerable and not correct and _is_sibling_value(converted, question),
         "citation_ok": None if value is None else any(_holds_number(chunk.body, value) for chunk in cited),
         "other_paper": bool(cited_ids) and all(_paper_of(cid) != question["paper_id"] for cid in cited_ids),
         "abstained": abstained,
@@ -219,16 +227,17 @@ def _answer_scores(question: dict, answer: dict, chunks_by_id: dict[str, Chunk])
     }
 
 
-def _is_sibling_value(value: float | None, unit: str | None, question: dict) -> bool:
-    """Does the value equal a sibling's value: the same alloy and property in the same paper, in another state?
+def _is_sibling_value(converted: float | None, question: dict) -> bool:
+    """Does the answer equal a sibling's value: the same alloy and property in the same paper, in another state?
 
-    Siblings carry no qualifier of their own, so the question's tolerance is used.
+    converted is the answer already in the gold unit, exactly as the correct check reads it. Each sibling is
+    converted into the gold unit too. Siblings carry no qualifier of their own, so the question's tolerance is used.
     """
-    if value is None:
+    if converted is None:
         return False
     for sibling in question["sibling_values"]:
-        converted, _ = to_gold_unit(value, unit, sibling["unit"])
-        if converted is not None and is_match(converted, sibling["value"], question["qualifier"]):
+        sibling_value, _ = to_gold_unit(sibling["value"], sibling["unit"], question["gold_unit"])
+        if sibling_value is not None and is_match(converted, sibling_value, question["qualifier"]):
             return True
     return False
 
