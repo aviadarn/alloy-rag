@@ -19,14 +19,25 @@ USD_PER_MILLION_OUTPUT_TOKENS = 20.0
 # The statuses the Anthropic SDK itself retries: timeout, conflict, rate limit and server errors.
 RETRYABLE_STATUSES = {408, 409, 429}
 
-RULES = [
-    "Answer from these excerpts only.",
+# What the value must be. These rules are the same with excerpts and without.
+VALUE_RULES = [
     "- The value must be for exactly the alloy, processing history and test conditions in the question.",
     "  A value for another alloy, another processing state or another test temperature is not the answer.",
     "- Give the value as one number, with its unit as the paper writes it (for example MPa, GPa, HV or %).",
     "  For a value with an uncertainty, such as 840 ± 1, give the central value.",
+]
+RULES = [
+    "Answer from these excerpts only.",
+    *VALUE_RULES,
     "- In cited_chunk_ids, list the ids of the excerpts that hold the value.",
     "- If the excerpts do not give this value, set not_found to true, value and unit to null, and cite nothing.",
+]
+# The closed-book row asks the same question with no excerpts, to see how much the model knows by heart.
+CLOSED_BOOK_INTRO = "The question below asks for one value reported in a scientific paper about alloys."
+CLOSED_BOOK_RULES = [
+    "Answer from your own knowledge if you can; otherwise set not_found to true, and value and unit to null.",
+    *VALUE_RULES,
+    "- There is nothing to cite, so cited_chunk_ids must be empty.",
 ]
 
 
@@ -42,8 +53,11 @@ class Answer(BaseModel):
 def build_prompt(question: str, chunks: list[Chunk]) -> str:
     """The answer request: every chunk labelled with its chunk_id, then the question and the rules.
 
-    It is built from the question text and the chunks only, so a gold value has no way in.
+    It is built from the question text and the chunks only, so a gold value has no way in. With no chunks, it is the
+    closed-book prompt: the same question and value rules, with no excerpts and nothing to cite.
     """
+    if not chunks:
+        return "\n".join([CLOSED_BOOK_INTRO, "", f"Question: {question}", "", *CLOSED_BOOK_RULES])
     excerpts = "\n\n".join(f'<excerpt id="{chunk.chunk_id}">\n{chunk.index_text}\n</excerpt>' for chunk in chunks)
     return "\n".join(
         [

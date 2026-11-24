@@ -13,6 +13,8 @@ dependencies = [
     "anthropic>=2.13.0",
     "pydantic>=2.14.4",
     "pymatgen>=2026.10.24",
+    "rapidfuzz>=3.14.6",
+    "pint>=0.26.2",
 ]
 
 [project.scripts]
