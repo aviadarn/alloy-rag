@@ -10,6 +10,7 @@ from pymatgen.core import Composition
 from alloy_rag.data.compositions import composition_key
 from alloy_rag.data.ground_truth import build_ground_truth
 from alloy_rag.questions import (
+    HAND_ALIASES,
     assign_split,
     build_question_records,
     condition_text,
@@ -172,7 +173,7 @@ def test_paper_alloy_name_falls_back_to_the_formula():
 
 def test_records_name_alloys_as_their_papers_do(records):
     for r in records:
-        assert r["alloy_name_source"] in {"exact", "closest", "formula"}
+        assert r["alloy_name_source"] in {"exact", "closest", "hand_alias", "formula"}
         if r["alloy_name_source"] == "formula":
             assert r["composition"] == r["composition_formula"]
         else:
@@ -180,6 +181,51 @@ def test_records_name_alloys_as_their_papers_do(records):
     renamed = find_record(records, "doi_10_1038__s41467_019_10533_1#m0", "vickers_hardness")
     assert renamed["composition"] == "Co33W07Al33Nb24Cr03"
     assert renamed["question"].startswith("What is the Vickers hardness of Co33W07Al33Nb24Cr03 after")
+
+
+def _collapse_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_hand_aliases_appear_word_for_word_in_their_papers():
+    assert HAND_ALIASES
+    for (paper_id, _key), alias in HAND_ALIASES.items():
+        assert _collapse_whitespace(alias) in _collapse_whitespace(gold_paper_text(paper_id)), (paper_id, alias)
+
+
+def test_hand_aliases_name_real_alloys_and_keep_materials_apart(rows):
+    keys = {(r.paper_id, r.composition_key) for r in rows}
+    assert set(HAND_ALIASES) <= keys
+    for paper_id in {paper_id for paper_id, _ in HAND_ALIASES}:
+        aliases = [alias for (p, _), alias in HAND_ALIASES.items() if p == paper_id]
+        assert len(aliases) == len(set(aliases)), paper_id
+
+
+def test_paper_alloy_name_checks_the_hand_aliases_first(rows):
+    for (paper_id, key), alias in HAND_ALIASES.items():
+        formula = next(r.composition for r in rows if (r.paper_id, r.composition_key) == (paper_id, key))
+        assert paper_alloy_name(formula, gold_paper_text(paper_id), paper_id=paper_id) == (alias, "hand_alias")
+    # Without a paper id there is no alias to look up.
+    assert paper_alloy_name("Al0.5CoCrFeNi", "Only NbTaTiZr.")[1] == "formula"
+
+
+def test_no_answerable_question_of_the_alias_papers_falls_back_to_a_formula(records):
+    alias_papers = {paper_id for paper_id, _ in HAND_ALIASES}
+    assert alias_papers == {"doi_10_3390__coatings9010016", "doi_10_3390__met10111466", "doi_10_1155__2019__2157592"}
+    for r in records:
+        if r["paper_id"] in alias_papers and r["answerable"]:
+            assert r["alloy_name_source"] != "formula", r["qid"]
+
+
+def test_the_two_wc_coatings_get_different_names(records):
+    names = {
+        r["composition"]
+        for r in records
+        if r["paper_id"] == "doi_10_3390__coatings9010016"
+        and r["answerable"]
+        and r["alloy_name_source"] == "hand_alias"
+    }
+    assert {"CoCrFeNi + 10 wt.% WC", "CoCrFeNi + 30 wt.% WC"} <= names
 
 
 def test_coatings_questions_have_no_long_fractions_unless_they_fall_back(records):

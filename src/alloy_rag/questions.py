@@ -208,12 +208,29 @@ def gold_paper_text(paper_id: str) -> str:
     return normalize_markdown(load_transcribed_paper_text_only(paper_id))
 
 
+# Three papers name their alloys in words, so no formula in the text matches. One entry per alloy:
+# (paper_id, composition_key) -> the name below, copied word for word from the phrase named in the comment.
+HAND_ALIASES: dict[tuple[str, str], str] = {
+    # "a Q235 steel substrate": the bare steel the coatings are made on.
+    ("doi_10_3390__coatings9010016", "C0.007Fe0.984Mn0.005P0.000S0.000Si0.004"): "Q235 steel substrate",
+    # Figure 3 caption "CoCrFeNi + 10 wt.% WC" (the 10 wt.% coating is 860 μm thick, the smaller W and C share).
+    ("doi_10_3390__coatings9010016", "C0.027Co0.236Cr0.236Fe0.236Ni0.236W0.027"): "CoCrFeNi + 10 wt.% WC",
+    # Figure 3 caption "CoCrFeNi + 30 wt.% WC" (the 30 wt.% coating is 900 μm thick).
+    ("doi_10_3390__coatings9010016", "C0.074Co0.213Cr0.213Fe0.213Ni0.213W0.074"): "CoCrFeNi + 30 wt.% WC",
+    # "an Inconel 718 (IN718) Ni-based superalloy": the only alloy of this paper.
+    ("doi_10_3390__met10111466", "Al0.011Cr0.201Fe0.195Mo0.017Nb0.034Ni0.530Ti0.012"): "Inconel 718 (IN718)",
+    # "0.8, and 3wt.% Ti named as C1, C2, and C3" and later "the sample C3" (the 3 wt.% Ti alloy).
+    ("doi_10_1155__2019__2157592", "Al0.226Fe0.319Mn0.252Ni0.130Si0.040Ti0.033"): "sample C3",
+}
+
+
 def paper_alloy_name(
-    composition: Composition | str, paper_text: str, other_alloys: Collection[str] = ()
+    composition: Composition | str, paper_text: str, other_alloys: Collection[str] = (), paper_id: str = ""
 ) -> tuple[str, str]:
     """Name the alloy the way its paper writes it, because search cannot match a name the paper never uses.
 
     Returns (name, how):
+    - "hand_alias": the hand-written name in HAND_ALIASES, looked up first by (paper_id, composition key).
     - "exact": the paper's most frequent spelling of this very composition, for example "Co33W07Al33Nb24Cr03".
     - "closest": otherwise, the paper's formula nearest to this composition (L1 distance between atomic
       fractions), if that distance is at most 0.10. This covers a measured composition next to a nominal name.
@@ -221,8 +238,10 @@ def paper_alloy_name(
       because in this paper that name means a different alloy.
     - "formula": otherwise, the computed formula.
     """
-    found = _compositions_in(paper_text)
     key = composition_key(composition)
+    if (paper_id, key) in HAND_ALIASES:
+        return HAND_ALIASES[(paper_id, key)], "hand_alias"
+    found = _compositions_in(paper_text)
     exact = Counter(form for form, form_key in found if form_key == key)
     if exact:
         return exact.most_common(1)[0][0], "exact"
@@ -261,7 +280,9 @@ def _alloy_names(rows: list[GroundTruthRow]) -> dict[tuple[str, str], tuple[str,
     for paper_id, alloys in alloys_by_paper.items():
         text = gold_paper_text(paper_id)
         for key, formula in alloys.items():
-            names[(paper_id, key)] = paper_alloy_name(formula, text, other_alloys=alloys.keys() - {key})
+            names[(paper_id, key)] = paper_alloy_name(
+                formula, text, other_alloys=alloys.keys() - {key}, paper_id=paper_id
+            )
     return names
 
 
