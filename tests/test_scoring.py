@@ -1,0 +1,328 @@
+import pytest
+
+from alloy_rag.chunking import Chunk
+from alloy_rag.scoring import is_match, locate_gold_chunks, score_answer, summarize
+
+GOLD = "gold_p"
+OTHER = "other_p"
+
+
+def chunk(paper_id: str, n: int, section: str, body: str, kind: str = "text") -> Chunk:
+    return Chunk(f"{paper_id}::{n:04d}", paper_id, section, kind, f"[Paper: T | Section: {section}]", body)
+
+
+# A gold paper in document order, and a distractor that repeats some of its text.
+GOLD_CHUNKS = [
+    chunk(GOLD, 0, "3. Results", "Table 1. Composition.\n\n| Alloy | Al |\n| --- | --- |\n| A | 10 |", "table"),
+    chunk(GOLD, 1, "3. Results", "Figure 2 shows the stress-strain curves. Table 2 lists the strengths."),
+    chunk(GOLD, 2, "3.1. Microstructure", "The grains are equiaxed.\n\nFigure 3. SEM image of the annealed alloy."),
+    chunk(GOLD, 3, "3.2. Mechanical Properties", "Table 2. Strength.\n\n| Alloy | UTS |\n| A | 840 |", "table"),
+    chunk(GOLD, 4, "3.2. Mechanical Properties", "The alloy reaches the highest ultimate tensile strength at 25 °C."),
+    chunk(GOLD, 5, "3.2.1. Hardness", "Figure 4 | Hardness of the alloy after annealing."),
+    chunk(GOLD, 6, "3.3. Wear", "Fig. 5 Wear tracks of the coatings.\n\nFig. 6 (a) Wear rate."),
+]
+OTHER_CHUNKS = [
+    chunk(OTHER, 0, "3.2. Mechanical Properties", "The alloy reaches the highest ultimate tensile strength at 25 °C."),
+    chunk(OTHER, 1, "Results", "Table 2. Strength.\n\n| Alloy | UTS |\n| B | 500 |", "table"),
+]
+CHUNKS_BY_PAPER = {GOLD: GOLD_CHUNKS, OTHER: OTHER_CHUNKS}
+CHUNKS_BY_ID = {c.chunk_id: c for c in GOLD_CHUNKS + OTHER_CHUNKS}
+
+
+def locate(source_type: str, source: str) -> list[str]:
+    return locate_gold_chunks({"paper_id": GOLD, "source_type": source_type, "source": source}, CHUNKS_BY_PAPER)
+
+
+# --- locating the gold chunk ---
+
+
+def test_a_quote_is_found_by_fuzzy_match_and_only_in_the_gold_paper():
+    # The annotator's prefix, the case and the spacing differ from the paper.
+    source = "3.2: the alloy reaches  the highest Ultimate Tensile Strength at 25 °C"
+    assert locate("quote", source) == [f"{GOLD}::0004"]
+
+
+def test_a_quote_that_is_mostly_the_annotators_own_words_is_not_found():
+    assert locate("quote", "See the second figure: strength is roughly constant for all three alloys") == []
+
+
+def test_a_table_source_finds_the_table_chunk_that_starts_with_its_caption():
+    # Chunk 1 mentions "Table 2" in prose, and the distractor has its own Table 2: neither counts.
+    assert locate("table", "Table 2") == [f"{GOLD}::0003"]
+    assert locate("table", "Table 1. also: the lattice parameter") == [f"{GOLD}::0000"]
+
+
+def test_a_table_whose_caption_sits_below_it_is_the_table_chunk_before_the_caption():
+    paper = [
+        chunk(GOLD, 0, "Results", "| Alloy | UTS |\n| --- | --- |\n| A | 840 |", "table"),
+        chunk(GOLD, 1, "Results", "Table 3. Strength of the alloys.\n\nThe strength rises with Al."),
+    ]
+    question = {"paper_id": GOLD, "source_type": "table", "source": "Table 3"}
+    assert locate_gold_chunks(question, {GOLD: paper}) == [f"{GOLD}::0000"]
+
+
+def test_a_figure_source_finds_the_chunk_with_the_caption_line_not_a_mention():
+    assert locate("figure", "Figure 3b caption") == [f"{GOLD}::0002"]
+    # Chunk 1 starts with "Figure 2 shows", which is a mention, and no chunk holds the Figure 2 caption.
+    assert locate("figure", "Figure 2a caption") == []
+
+
+def test_nature_and_springer_figure_captions_are_found_too():
+    assert locate("figure", "Figure 4 caption: hardness rises") == [f"{GOLD}::0005"]
+    assert locate("figure", "Fig. 5 caption: wear tracks") == [f"{GOLD}::0006"]
+    assert locate("figure", "Fig. 6 caption") == [f"{GOLD}::0006"]
+
+
+def test_a_section_source_finds_every_chunk_of_that_section_and_its_subsections():
+    expected = [f"{GOLD}::0003", f"{GOLD}::0004", f"{GOLD}::0005"]
+    assert locate("section", "3.2. Mechanical Properties") == expected
+    # Some sources leave out the dot after the number.
+    assert locate("section", "3.2 Mechanical Properties") == expected
+
+
+def test_a_section_source_without_a_number_must_equal_the_section_title():
+    paper = [chunk(GOLD, 0, "Results", "Text."), chunk(GOLD, 1, "Discussion", "Text.")]
+    question = {"paper_id": GOLD, "source_type": "section", "source": "Discussion"}
+    assert locate_gold_chunks(question, {GOLD: paper}) == [f"{GOLD}::0001"]
+
+
+def test_no_source_finds_nothing():
+    assert locate("none", "") == []
+    assert locate("", "") == []  # an unanswerable question
+
+
+# --- the number tolerance (D10) ---
+
+
+def test_an_exact_gold_value_allows_half_a_percent():
+    assert is_match(410.0, 410.0, "EXACT")
+    assert is_match(412.0, 410.0, "EXACT")  # 0.49 %, inside the 0.5 % tolerance
+    assert not is_match(413.0, 410.0, "EXACT")  # 0.73 %
+    assert not is_match(407.0, 410.0, "EXACT")  # 0.73 % below
+
+
+def test_an_approximate_gold_value_allows_two_percent():
+    assert is_match(405.0, 400.0, "APPROXIMATE")  # 1.25 %
+    assert not is_match(405.0, 400.0, "EXACT")
+    assert not is_match(409.0, 400.0, "APPROXIMATE")  # 2.25 %
+
+
+def test_a_gold_value_of_zero_uses_an_absolute_tolerance():
+    assert is_match(0.0, 0.0, "EXACT")
+    assert is_match(1e-7, 0.0, "EXACT")
+    assert not is_match(0.001, 0.0, "APPROXIMATE")
+
+
+# --- scoring one answer ---
+
+
+def question(**overrides) -> dict:
+    record = {
+        "qid": "q1",
+        "split": "dev",
+        "paper_id": GOLD,
+        "answerable": True,
+        "gold_value": 840.0,
+        "gold_unit": "megapascal",
+        "qualifier": "EXACT",
+        "sibling_values": [{"value": 1006.0, "unit": "megapascal", "process_text": "", "conditions": "at 600 °C"}],
+        "source": "Table 2",
+        "source_type": "table",
+    }
+    return record | overrides
+
+
+def answer(**overrides) -> dict:
+    row = {
+        "qid": "q1",
+        "retrieved_chunk_ids": [f"{OTHER}::0000", f"{OTHER}::0001", f"{GOLD}::0003", f"{GOLD}::0004"],
+        "value": 840.0,
+        "unit": "MPa",
+        "cited_chunk_ids": [f"{GOLD}::0003"],
+        "not_found": False,
+        "stop_reason": "end_turn",
+        "error": None,
+    }
+    return row | overrides
+
+
+def score(q: dict | None = None, a: dict | None = None, gold_ids: list[str] | None = None) -> dict:
+    gold_ids = [f"{GOLD}::0003"] if gold_ids is None else gold_ids
+    return score_answer(q or question(), a or answer(), CHUNKS_BY_ID, gold_ids)
+
+
+def test_a_right_answer_with_a_good_citation():
+    result = score()
+    assert result["qid"] == "q1" and result["split"] == "dev" and result["answerable"] is True
+    assert result["correct"] is True
+    assert result["wrong_state"] is False
+    assert result["citation_ok"] is True
+    assert result["other_paper"] is False
+    assert (result["abstained"], result["false_abstain"], result["refusal"], result["error"]) == (False,) * 4
+    assert (result["unit_assumed"], result["unit_error"]) == (False, False)
+
+
+def test_hit_at_k_uses_the_rank_of_the_first_gold_chunk():
+    result = score()  # the gold chunk is third
+    assert result["gold_chunk_found"] is True
+    assert (result["hit1"], result["hit5"], result["hit10"]) == (False, True, True)
+
+
+def test_hit_at_k_is_null_when_the_gold_chunk_was_not_located():
+    result = score(gold_ids=[])
+    assert result["gold_chunk_found"] is False
+    assert (result["hit1"], result["hit5"], result["hit10"]) == (None, None, None)
+
+
+def test_an_answer_in_another_unit_is_converted_before_it_is_compared():
+    assert score(a=answer(value=0.84, unit="GPa"))["correct"] is True
+
+
+def test_an_answer_with_no_unit_is_read_in_the_gold_unit_and_flagged():
+    result = score(a=answer(unit=None))
+    assert result["correct"] is True
+    assert result["unit_assumed"] is True
+
+
+def test_an_answer_whose_unit_cannot_be_converted_is_wrong_and_flagged():
+    result = score(a=answer(unit="furlongs"))
+    assert result["correct"] is False
+    assert result["unit_error"] is True
+
+
+def test_the_value_of_a_sibling_state_is_a_wrong_state_error():
+    result = score(a=answer(value=1.006, unit="GPa"))
+    assert result["correct"] is False
+    assert result["wrong_state"] is True
+
+
+def test_a_right_answer_is_never_a_wrong_state_even_when_a_sibling_has_the_same_value():
+    same = [{"value": 840.0, "unit": "megapascal", "process_text": "", "conditions": "at 25 °C"}]
+    result = score(q=question(sibling_values=same))
+    assert (result["correct"], result["wrong_state"]) == (True, False)
+
+
+def test_a_wrong_value_that_is_no_sibling_is_not_a_wrong_state():
+    result = score(a=answer(value=777.0))
+    assert (result["correct"], result["wrong_state"]) == (False, False)
+
+
+def test_the_citation_check_finds_the_number_as_the_chunk_writes_it():
+    def cites(body: str, value: float) -> bool:
+        cited = Chunk("x::0000", "x", "S", "text", "[Paper: T | Section: S]", body)
+        return score_answer(question(), answer(value=value, cited_chunk_ids=["x::0000"]), {"x::0000": cited}, [])[
+            "citation_ok"
+        ]
+
+    assert cites("| A | 840 |", 840.0)
+    assert cites("| A | 0.40 |", 0.4)  # a trailing zero
+    assert cites("sUTS of 1,311 MPa at 77 K", 1311.0)  # a thousands comma
+    assert cites("a potential of −0.25 V", -0.25)  # a unicode minus sign
+    assert not cites("| A | 412 |", 41.0)  # 41 is not a number in "412"
+    assert not cites("| A | 0.412 |", 412.0)
+
+
+def test_the_citation_check_fails_without_a_matching_citation_and_is_null_without_a_value():
+    assert score(a=answer(cited_chunk_ids=[f"{GOLD}::0004"]))["citation_ok"] is False
+    assert score(a=answer(cited_chunk_ids=[]))["citation_ok"] is False
+    assert score(a=answer(value=None, unit=None, cited_chunk_ids=[], not_found=True))["citation_ok"] is None
+
+
+def test_an_answer_that_cites_only_another_paper_is_flagged_other_paper():
+    assert score(a=answer(cited_chunk_ids=[f"{OTHER}::0001"]))["other_paper"] is True
+    assert score(a=answer(cited_chunk_ids=[f"{OTHER}::0001", f"{GOLD}::0003"]))["other_paper"] is False
+    assert score(a=answer(cited_chunk_ids=[]))["other_paper"] is False
+
+
+def test_saying_not_found_to_an_answerable_question_is_a_false_abstain():
+    result = score(a=answer(value=None, unit=None, cited_chunk_ids=[], not_found=True))
+    assert (result["correct"], result["abstained"], result["false_abstain"]) == (False, True, True)
+    assert result["wrong_state"] is False
+
+
+def test_saying_not_found_to_an_unanswerable_question_is_correct():
+    unanswerable = question(answerable=False, gold_value=None, qualifier="", source="", source_type="")
+    result = score(q=unanswerable, a=answer(value=None, unit=None, cited_chunk_ids=[], not_found=True), gold_ids=[])
+    assert (result["correct"], result["abstained"], result["false_abstain"]) == (True, True, False)
+    # Giving a value instead is wrong.
+    assert score(q=unanswerable, gold_ids=[])["correct"] is False
+
+
+def test_a_refusal_is_counted_and_scored_as_wrong():
+    refused = answer(value=None, unit=None, cited_chunk_ids=[], not_found=None, stop_reason="refusal")
+    result = score(a=refused)
+    assert (result["refusal"], result["correct"], result["abstained"], result["error"]) == (True, False, False, False)
+
+
+def test_an_answer_step_error_is_counted_and_scored_as_wrong():
+    failed = answer(value=None, unit=None, cited_chunk_ids=[], not_found=None, stop_reason=None, error="Boom")
+    result = score(a=failed)
+    assert (result["error"], result["correct"], result["refusal"]) == (True, False, False)
+
+
+def test_a_retrieval_only_row_gets_only_the_retrieval_scores():
+    retrieval_only = {"qid": "q1", "retrieved_chunk_ids": [f"{GOLD}::0003"]}
+    result = score(a=retrieval_only)
+    assert result["hit1"] is True
+    assert "correct" not in result and "citation_ok" not in result
+
+
+# --- the summary ---
+
+
+def scored(qid: str, split: str = "dev", answerable: bool = True, found: bool = True, hit: bool = True, **answer):
+    hits = {"hit1": hit, "hit5": hit, "hit10": hit} if found else {"hit1": None, "hit5": None, "hit10": None}
+    row = {"qid": qid, "split": split, "source_type": "table", "answerable": answerable, "gold_chunk_found": found}
+    return row | hits | answer
+
+
+def test_the_summary_takes_hit_at_k_over_located_questions_only():
+    rows = [scored("a", hit=True), scored("b", hit=False), scored("c", found=False)]
+    summary = summarize(rows)["dev"]
+    assert summary["hit@1"] == 0.5 and summary["hit@10"] == 0.5
+    assert summary["gold_chunk_found_rate"] == pytest.approx(2 / 3)
+    assert summary["n"] == 3 and summary["n_answerable"] == 3 and summary["n_unanswerable"] == 0
+
+
+def test_the_summary_of_a_retrieval_only_run_has_no_answer_metrics():
+    summary = summarize([scored("a"), scored("b", hit=False)])["dev"]
+    assert summary["accuracy"] is None and summary["citation_ok_rate"] is None and summary["refusals"] is None
+
+
+def answered(qid: str, answerable: bool = True, split: str = "dev", **fields) -> dict:
+    defaults = {
+        "correct": False,
+        "wrong_state": False,
+        "citation_ok": None,
+        "other_paper": False,
+        "abstained": False,
+        "false_abstain": False,
+        "refusal": False,
+        "error": False,
+        "unit_assumed": False,
+        "unit_error": False,
+    }
+    return scored(qid, split=split, answerable=answerable, found=answerable) | defaults | fields
+
+
+def test_the_summary_splits_answer_metrics_by_answerable_and_by_split():
+    rows = [
+        answered("a", correct=True, citation_ok=True),
+        answered("b", wrong_state=True, citation_ok=False, other_paper=True),
+        answered("c", abstained=True, false_abstain=True),
+        answered("d", refusal=True),
+        answered("u1", answerable=False, correct=True, abstained=True),
+        answered("u2", answerable=False, error=True),
+        answered("t", split="test", correct=True),
+    ]
+    summary = summarize(rows)
+    dev = summary["dev"]
+    assert (dev["n"], dev["n_answerable"], dev["n_unanswerable"]) == (6, 4, 2)
+    assert dev["accuracy"] == 0.25
+    assert dev["wrong_state_rate"] == 0.25
+    assert dev["false_abstain_rate"] == 0.25
+    assert dev["abstention_accuracy"] == 0.5
+    assert dev["citation_ok_rate"] == 0.5  # over the two answers that gave a value
+    assert dev["other_paper_rate"] == pytest.approx(1 / 6)
+    assert (dev["refusals"], dev["errors"]) == (1, 1)
+    assert summary["test"]["accuracy"] == 1.0
