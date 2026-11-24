@@ -126,7 +126,7 @@ def test_scoring_a_run_writes_one_score_per_question_and_a_summary(bm25_run, dat
     assert list(scores) == ["q1", "q2", "q3"]
     assert scores["q1"]["gold_chunk_ids"] == [GOLD_TABLE] and scores["q1"]["hit1"] is True
     assert scores["q2"]["gold_chunk_ids"] == [GOLD_TEXT] and scores["q2"]["hit1"] is False
-    assert scores["q2"]["hit5"] is True
+    assert scores["q2"]["hit5"] is None  # the run retrieved only 3 chunks, so its top 5 is unknown
     assert (scores["q1"]["correct"], scores["q2"]["correct"], scores["q3"]["correct"]) == (True, False, True)
     assert scores["q3"]["hit1"] is None
 
@@ -149,7 +149,9 @@ def test_a_retrieval_only_run_gets_retrieval_scores_and_no_answer_scores(data_di
     score(run_dir, data_dir)
 
     dev = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))["by_split"]["dev"]
-    assert (dev["hit@1"], dev["hit@5"], dev["gold_chunk_found_rate"]) == (0.0, 0.5, 1.0)
+    assert (dev["hit@1"], dev["gold_chunk_found_rate"]) == (0.0, 1.0)
+    # The run retrieved only 2 chunks per question, so hit@5 and hit@10 cannot be measured.
+    assert (dev["hit@5"], dev["hit@10"]) == (None, None)
     assert dev["accuracy"] is None
     assert "accuracy" in capsys.readouterr().out
 
@@ -171,6 +173,8 @@ def test_a_closed_book_run_above_15_percent_on_dev_prints_the_memorization_warni
 
     summary = json.loads((closed_book_run / "summary.json").read_text(encoding="utf-8"))
     assert summary["closed_book"] is True
+    # A closed-book run retrieves nothing, so hit@k cannot be measured.
+    assert summary["by_split"]["dev"]["hit@10"] is None
     assert summary["by_split"]["dev"]["accuracy"] == 0.5
     warning = "closed-book accuracy 50.0% > 15%: check memorization before trusting retrieval rows"
     assert summary["warnings"] == [warning]

@@ -90,11 +90,13 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
     chunks = load_corpus(data_dir)
     chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
     chunks_by_paper = _by_paper(chunks)
+    # A closed-book run retrieves nothing, so none of its hit@k can be measured.
+    run_k = 0 if run_retriever(config) == "none" else config["args"]["k"]
     scored = []
     for line in answers:
         question = questions[line["qid"]]
         gold_chunk_ids = locate_gold_chunks(question, chunks_by_paper)
-        scored.append(score_answer(question, line, chunks_by_id, gold_chunk_ids))
+        scored.append(score_answer(question, line, chunks_by_id, gold_chunk_ids, run_k))
 
     summary = run_summary(run_dir, config, scored)
     if config.get("data_sha256") != _data_fingerprint(data_dir):
@@ -106,17 +108,13 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
 
 def run_summary(run_dir: Path, config: dict, scored: list[dict]) -> dict:
     """The summary.json of one run: what the run was, its metrics by split and by source type, and any warnings."""
-    args = config["args"]
-    k = args["k"]
-    # A run with k = 0 shows the model no chunks at all, so it has no retriever, whatever the flag said.
-    # Runs made before the --retriever flag existed all used BM25.
-    retriever = "none" if k == 0 else args.get("retriever", "bm25")
+    retriever = run_retriever(config)
     cost_path = run_dir / "cost.json"
     summary = {
         "run": run_dir.name,
         "retriever": retriever,
-        "k": k,
-        "split": args["split"],
+        "k": config["args"]["k"],
+        "split": config["args"]["split"],
         "closed_book": retriever == "none",
         "cost_usd": _read_json(cost_path)["est_usd"] if cost_path.exists() else None,
         "by_split": summarize(scored),
@@ -125,6 +123,16 @@ def run_summary(run_dir: Path, config: dict, scored: list[dict]) -> dict:
     warning = closed_book_warning(summary)
     summary["warnings"] = [warning] if warning else []
     return summary
+
+
+def run_retriever(config: dict) -> str:
+    """The run's retriever, or "none" for a closed-book run.
+
+    A run with k = 0 shows the model no chunks at all, so it has no retriever, whatever the flag said.
+    Runs made before the --retriever flag existed all used BM25.
+    """
+    args = config["args"]
+    return "none" if args["k"] == 0 else args.get("retriever", "bm25")
 
 
 def closed_book_warning(summary: dict) -> str | None:

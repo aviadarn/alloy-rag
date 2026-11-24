@@ -4,7 +4,8 @@ Every check here is a plain rule, with no LLM judge, so each score can be traced
 
 - Retrieval: the gold chunks are found from the annotator's source pointer (a quote, a table, a figure or a
   section). hit@k says whether one of them is among the first k retrieved chunks. When no gold chunk can be
-  located, hit@k is null for that question. It is left out of the means, never counted as a miss.
+  located, or when k is above the run's own k (0 for a closed-book run), hit@k is null for that question. It is
+  left out of the means, never counted as a miss.
 - Answer: the value is converted into the gold unit and compared with a tolerance (D10). A wrong value that equals
   the value of the same alloy in another state is a "wrong state" error, the failure LitXBench is built around.
 """
@@ -168,10 +169,18 @@ def is_match(value: float, gold: float, qualifier: str) -> bool:
 # --- Scoring one question ---
 
 
-def score_answer(question: dict, answer_row: dict, chunks_by_id: dict[str, Chunk], gold_chunk_ids: list[str]) -> dict:
+def score_answer(
+    question: dict,
+    answer_row: dict,
+    chunks_by_id: dict[str, Chunk],
+    gold_chunk_ids: list[str],
+    run_k: int | None = None,
+) -> dict:
     """Score one line of answers.jsonl against its question.
 
-    A retrieval-only run has no answer fields, so its rows get the retrieval scores only.
+    run_k is how many chunks the run retrieved for each question: its k, or 0 for a closed-book run. hit@k is null
+    for every k above run_k, because a run that retrieved 5 chunks says nothing about its top 10. None means no
+    limit. A retrieval-only run has no answer fields, so its rows get the retrieval scores only.
     """
     found = bool(gold_chunk_ids)
     retrieved = answer_row["retrieved_chunk_ids"]
@@ -184,7 +193,8 @@ def score_answer(question: dict, answer_row: dict, chunks_by_id: dict[str, Chunk
         "gold_chunk_found": found,
     }
     for k in HIT_KS:
-        scores[f"hit{k}"] = any(cid in gold_chunk_ids for cid in retrieved[:k]) if found else None
+        measurable = found and (run_k is None or k <= run_k)
+        scores[f"hit{k}"] = any(cid in gold_chunk_ids for cid in retrieved[:k]) if measurable else None
     if "not_found" not in answer_row:
         return scores
     return scores | _answer_scores(question, answer_row, chunks_by_id)

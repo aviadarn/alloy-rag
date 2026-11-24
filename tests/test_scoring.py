@@ -196,6 +196,17 @@ def test_hit_at_k_is_null_when_the_gold_chunk_was_not_located():
     assert (result["hit1"], result["hit5"], result["hit10"]) == (None, None, None)
 
 
+def test_hit_at_k_is_null_for_a_k_above_what_the_run_retrieved():
+    result = score_answer(question(), answer(), CHUNKS_BY_ID, [f"{GOLD}::0003"], run_k=5)
+    assert (result["hit1"], result["hit5"], result["hit10"]) == (False, True, None)
+
+
+def test_hit_at_k_is_null_for_a_closed_book_run():
+    result = score_answer(question(), answer(retrieved_chunk_ids=[]), CHUNKS_BY_ID, [f"{GOLD}::0003"], run_k=0)
+    assert (result["hit1"], result["hit5"], result["hit10"]) == (None, None, None)
+    assert result["gold_chunk_found"] is True
+
+
 def test_an_answer_in_another_unit_is_converted_before_it_is_compared():
     assert score(a=answer(value=0.84, unit="GPa"))["correct"] is True
 
