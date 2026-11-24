@@ -183,6 +183,17 @@ def test_the_embedding_cache_is_written_once_and_reused(tmp_path):
     assert rebuilt.search("corrosion rate", k=3) == built.search("corrosion rate", k=3)
 
 
+def test_a_failed_cache_write_leaves_no_temporary_file(tmp_path, monkeypatch):
+    def broken_save(file, array):
+        file.write(b"half a file")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(np, "save", broken_save)
+    with pytest.raises(OSError, match="disk full"):
+        alloy_rag.retrieval._save_atomically(np.zeros((2, 2), dtype=np.float32), tmp_path / "vectors.npy")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_changed_chunk_text_gets_a_new_cache_file(tmp_path):
     DenseRetriever(DOCS, encoder=FakeEncoder(), cache_dir=tmp_path)
     edited = [*DOCS[:2], chunk("c::0000", "grain size after hot rolling")]

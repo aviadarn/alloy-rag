@@ -257,9 +257,14 @@ def _sha256_of(texts: list[str]) -> str:
 def _save_atomically(vectors: np.ndarray, path: Path) -> None:
     """Write to a temporary file in the same folder, then rename it into place.
 
-    A crash mid-write leaves no half-written .npy that a later run would load as if it were complete.
+    A crash mid-write leaves no half-written .npy that a later run would load as if it were complete. When the
+    write raises, the temporary file is removed before the error goes on.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as f:
-        np.save(f, vectors)
+        try:
+            np.save(f, vectors)
+        except BaseException:
+            Path(f.name).unlink(missing_ok=True)
+            raise
     os.replace(f.name, path)
