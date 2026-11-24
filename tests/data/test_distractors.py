@@ -20,6 +20,7 @@ XML = (Path(__file__).parent.parent / "fixtures" / "jats_small.xml").read_text()
 @pytest.fixture(autouse=True)
 def no_sleep(monkeypatch):
     monkeypatch.setattr(distractors, "REQUEST_DELAY_S", 0)
+    monkeypatch.setattr(distractors, "RETRY_BACKOFF_S", (0, 0, 0))
 
 
 def test_jats_to_markdown_shared_format():
@@ -132,7 +133,7 @@ def test_search_candidates_pages_with_cursor():
     assert got[0] == Candidate("PMC1", "10.1/1", "T1", 2021, "J", "cc by")
     assert len(seen) == 2  # second page returns the same cursor, so the loop stops
     p = seen[0]
-    assert p["format"] == "json" and p["resultType"] == "core" and p["pageSize"] == "100"
+    assert p["format"] == "json" and p["resultType"] == "core" and p["pageSize"] == "25"
     assert "OPEN_ACCESS:y" in p["query"] and "HAS_FT:y" in p["query"]
 
 
@@ -256,3 +257,62 @@ def test_fetch_cache(tmp_path):
     assert fetch_fulltext_xml(client, "PMC404", cache_dir=tmp_path) is None
     assert len(calls) == 2
     assert (tmp_path / "PMC1.xml").exists() and (tmp_path / "PMC404.none").exists()
+
+
+def _counting_client(statuses):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        code = statuses[min(len(calls), len(statuses)) - 1]
+        return httpx.Response(code, text="<article/>")
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), calls
+
+
+def test_retry_502_then_success():
+    client, calls = _counting_client([502, 200])
+    assert fetch_fulltext_xml(client, "PMC1") == "<article/>"
+    assert len(calls) == 2
+
+
+def test_retry_gives_up_after_four_attempts():
+    client, calls = _counting_client([502])
+    with pytest.raises(httpx.HTTPStatusError):
+        fetch_fulltext_xml(client, "PMC1")
+    assert len(calls) == 4
+
+
+def test_retry_does_not_repeat_a_400():
+    client, calls = _counting_client([400])
+    with pytest.raises(httpx.HTTPStatusError):
+        fetch_fulltext_xml(client, "PMC1")
+    assert len(calls) == 1
+
+
+def test_retry_on_timeout_then_success():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(200, text="<article/>")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert fetch_fulltext_xml(client, "PMC1") == "<article/>"
+
+
+def test_search_cache(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(200, json={"resultList": {"result": [_result(1)]}, "nextCursorMark": "*"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    first = search_candidates(client, 5, cache_dir=tmp_path)
+    second = search_candidates(client, 5, cache_dir=tmp_path)
+    assert first == second == [Candidate("PMC1", "10.1/1", "T1", 2021, "J", "cc by")]
+    assert len(calls) == 1
+    assert len(list(tmp_path.glob("search_*.json"))) == 1

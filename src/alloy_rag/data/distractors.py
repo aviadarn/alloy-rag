@@ -1,12 +1,14 @@
 """Distractor papers from Europe PMC: search, fetch, JATS to markdown, selection."""
 
+import hashlib
+import json
 import re
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import httpx
@@ -23,6 +25,9 @@ QUERY = (
 USER_AGENT = "alloy-rag/0.1 (research script)"
 REQUEST_DELAY_S = 0.2
 MAX_RESULTS_CAP = 600
+SEARCH_PAGE_SIZE = 25  # 100-record core pages time out or return 502
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+RETRY_BACKOFF_S = (2.0, 4.0, 8.0)  # waits between the 4 attempts
 _CORRECTION_PREFIXES = (
     "correction",
     "erratum",
@@ -51,19 +56,54 @@ class DistractorRecord(Candidate):
     markdown: str = field(default="", repr=False)  # only filled for kept papers
 
 
-# A 100-record core search page can take longer than 30 s, so the timeout is generous.
+# Generous timeout: Europe PMC core search pages can be slow.
 def make_client() -> httpx.Client:
     return httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=120.0, follow_redirects=True)
 
 
-def search_candidates(client: httpx.Client, max_results: int) -> list[Candidate]:
-    """Page through the search results with cursorMark until max_results are collected."""
+def _get(client: httpx.Client, url: str, params: dict[str, str] | None = None) -> httpx.Response:
+    """GET with up to 4 attempts on transient failures (429/5xx, timeouts, transport errors).
+
+    Other responses, such as 404 or 400, are returned at once for the caller to handle.
+    """
+    for wait in (*RETRY_BACKOFF_S, None):
+        try:
+            resp = client.get(url, params=params)
+        except (httpx.TimeoutException, httpx.TransportError):
+            if wait is None:
+                raise
+        else:
+            if resp.status_code not in RETRY_STATUSES:
+                return resp
+            if wait is None:
+                resp.raise_for_status()
+        time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
+def search_candidates(client: httpx.Client, max_results: int, cache_dir: Path | None = None) -> list[Candidate]:
+    """Page through the search results with cursorMark until max_results are collected.
+
+    With cache_dir, the candidate list is saved as search_<sha1 of query and max_results>.json and reused.
+    """
     max_results = min(max_results, MAX_RESULTS_CAP)
+    cache_file = None
+    if cache_dir is not None:
+        digest = hashlib.sha1(f"{QUERY}|{max_results}".encode()).hexdigest()
+        cache_file = cache_dir / f"search_{digest}.json"
+        if cache_file.exists():
+            return [Candidate(**d) for d in json.loads(cache_file.read_text(encoding="utf-8"))]
     out: list[Candidate] = []
     cursor = "*"
     while len(out) < max_results:
-        params = {"query": QUERY, "format": "json", "resultType": "core", "pageSize": "100", "cursorMark": cursor}
-        resp = client.get(f"{BASE_URL}/search", params=params)
+        params = {
+            "query": QUERY,
+            "format": "json",
+            "resultType": "core",
+            "pageSize": str(SEARCH_PAGE_SIZE),
+            "cursorMark": cursor,
+        }
+        resp = _get(client, f"{BASE_URL}/search", params)
         resp.raise_for_status()
         data = resp.json()
         for r in data.get("resultList", {}).get("result", []):
@@ -85,7 +125,11 @@ def search_candidates(client: httpx.Client, max_results: int) -> list[Candidate]
             break
         cursor = next_cursor
         time.sleep(REQUEST_DELAY_S)
-    return out[:max_results]
+    out = out[:max_results]
+    if cache_file is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps([asdict(c) for c in out]), encoding="utf-8")
+    return out
 
 
 def fetch_fulltext_xml(client: httpx.Client, pmcid: str, cache_dir: Path | None = None) -> str | None:
@@ -100,7 +144,7 @@ def fetch_fulltext_xml(client: httpx.Client, pmcid: str, cache_dir: Path | None 
         if (cache_dir / f"{pmcid}.none").exists():
             return None
     time.sleep(REQUEST_DELAY_S)
-    resp = client.get(f"{BASE_URL}/{pmcid}/fullTextXML")
+    resp = _get(client, f"{BASE_URL}/{pmcid}/fullTextXML")
     if resp.status_code == 404:
         if cache_dir is not None:
             cache_dir.mkdir(parents=True, exist_ok=True)

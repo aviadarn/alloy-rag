@@ -50,7 +50,7 @@ def build_data(n_distractors: int, out: Path, max_results: int | None = None, co
         print(f"fetching {pmcid}", file=sys.stderr, flush=True)
         return fetch_fulltext_xml(client, pmcid, cache_dir=raw_dir)
 
-    candidates = search_candidates(client, max_results or n_distractors * _CANDIDATE_FACTOR)
+    candidates = search_candidates(client, max_results or n_distractors * _CANDIDATE_FACTOR, cache_dir=raw_dir)
     records = select_distractors(candidates, fetch, gold_keys, n_distractors, collision_min_mentions)
     for r in records:
         if r.status == "kept":
