@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 
+from alloy_rag.data.aliases import ALIAS_PATTERNS
 from alloy_rag.data.compositions import find_composition_keys
 from alloy_rag.data.gold import EXCLUDED_DOIS, GOLD_DOIS, normalize_doi
 from alloy_rag.data.text_format import normalize_markdown
@@ -323,10 +324,17 @@ def _is_gold(doi: str) -> bool:
 
 
 def max_gold_mentions(markdown: str, gold_keys: set[str]) -> int:
-    """How often the most frequent gold composition occurs. Formulas have no spaces, so count per token."""
+    """How often the most frequent gold alloy occurs, by formula or by name.
+
+    Formulas have no spaces, so they are counted per token. A gold alloy that its paper names in words,
+    such as "Q235 steel", is counted by its pattern in ALIAS_PATTERNS.
+    """
     counts: Counter[str] = Counter()
     for token in markdown.split():
         counts.update(find_composition_keys(token) & gold_keys)
+    for key, pattern in ALIAS_PATTERNS.items():
+        if key in gold_keys:
+            counts[key] += len(pattern.findall(markdown))
     return max(counts.values(), default=0)
 
 

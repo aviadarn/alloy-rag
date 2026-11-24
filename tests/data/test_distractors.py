@@ -443,3 +443,23 @@ def test_a_paper_under_the_minimum_length_is_dropped_as_too_short():
 )
 def test_clean_title_removes_markup_and_entities(raw, clean):
     assert distractors.clean_title(raw) == clean
+
+
+def test_word_named_gold_alloys_count_as_mentions():
+    q235 = "C0.007Fe0.984Mn0.005P0.000S0.000Si0.004"
+    in718 = "Al0.011Cr0.201Fe0.195Mo0.017Nb0.034Ni0.530Ti0.012"
+    text = "The Q235 steel was coated. " * 5 + "Inconel 718 (IN718) is a superalloy."
+    assert distractors.max_gold_mentions(text, {q235}) == 5
+    assert distractors.max_gold_mentions(text, {in718}) == 2
+    assert distractors.max_gold_mentions(text, set()) == 0  # a name counts only for an alloy in the ground truth
+
+
+def test_a_paper_about_a_word_named_gold_alloy_is_a_collision():
+    q235 = "C0.007Fe0.984Mn0.005P0.000S0.000Si0.004"
+    texts = {
+        "PMC1": "<article><body><p>" + "Hardness of Q235 steel. " * 5 + "</p></body></article>",
+        "PMC2": "<article><body><p>" + "Hardness of Q235 steel. " * 4 + "</p></body></article>",
+    }
+    recs = {r.pmcid: r for r in select_distractors([cand(1), cand(2)], texts.get, {q235}, target_n=5, min_words=0)}
+    assert recs["PMC1"].status == "dropped_collision" and recs["PMC1"].gold_mentions_max == 5
+    assert recs["PMC2"].status == "kept" and recs["PMC2"].gold_mentions_max == 4

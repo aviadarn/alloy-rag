@@ -17,6 +17,7 @@ from pathlib import Path
 from litxbench.core.utils import load_transcribed_paper_text_only
 from pymatgen.core import Composition
 
+from alloy_rag.data.aliases import HAND_ALIASES
 from alloy_rag.data.compositions import atomic_fractions, composition_key, display_formula, find_compositions
 from alloy_rag.data.ground_truth import GroundTruthRow
 from alloy_rag.data.text_format import normalize_markdown
@@ -227,22 +228,6 @@ def template_question(record: dict) -> str:
 def gold_paper_text(paper_id: str) -> str:
     """The gold paper as normalized markdown: the same text the search will see. Each paper is read once."""
     return normalize_markdown(load_transcribed_paper_text_only(paper_id))
-
-
-# Three papers name their alloys in words, so no formula in the text matches. One entry per alloy:
-# (paper_id, composition_key) -> the name below, copied word for word from the phrase named in the comment.
-HAND_ALIASES: dict[tuple[str, str], str] = {
-    # "a Q235 steel substrate": the bare steel the coatings are made on.
-    ("doi_10_3390__coatings9010016", "C0.007Fe0.984Mn0.005P0.000S0.000Si0.004"): "Q235 steel substrate",
-    # Figure 3 caption "CoCrFeNi + 10 wt.% WC" (the 10 wt.% coating is 860 μm thick, the smaller W and C share).
-    ("doi_10_3390__coatings9010016", "C0.027Co0.236Cr0.236Fe0.236Ni0.236W0.027"): "CoCrFeNi + 10 wt.% WC",
-    # Figure 3 caption "CoCrFeNi + 30 wt.% WC" (the 30 wt.% coating is 900 μm thick).
-    ("doi_10_3390__coatings9010016", "C0.074Co0.213Cr0.213Fe0.213Ni0.213W0.074"): "CoCrFeNi + 30 wt.% WC",
-    # "an Inconel 718 (IN718) Ni-based superalloy": the only alloy of this paper.
-    ("doi_10_3390__met10111466", "Al0.011Cr0.201Fe0.195Mo0.017Nb0.034Ni0.530Ti0.012"): "Inconel 718 (IN718)",
-    # "0.8, and 3wt.% Ti named as C1, C2, and C3" and later "the sample C3" (the 3 wt.% Ti alloy).
-    ("doi_10_1155__2019__2157592", "Al0.226Fe0.319Mn0.252Ni0.130Si0.040Ti0.033"): "sample C3",
-}
 
 
 def paper_alloy_name(
