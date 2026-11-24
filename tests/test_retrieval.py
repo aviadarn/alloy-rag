@@ -16,6 +16,7 @@ from alloy_rag.retrieval import (
     RerankRetriever,
     Retriever,
     make_retriever,
+    truncated_chunks,
 )
 from alloy_rag.tokenize import tokenize
 
@@ -175,7 +176,7 @@ def test_the_embedding_cache_is_written_once_and_reused(tmp_path):
     assert len(first.calls) == 1
     files = [path.name for path in tmp_path.iterdir()]
     assert len(files) == 1  # the atomic write leaves no temporary file behind
-    assert re.fullmatch(r"BAAI--bge-small-en-v1\.5-[0-9a-f]{16}\.npy", files[0])
+    assert re.fullmatch(r"BAAI--bge-small-en-v1\.5-cpu-[0-9a-f]{16}\.npy", files[0])
 
     second = FakeEncoder()
     rebuilt = DenseRetriever(DOCS, encoder=second, cache_dir=tmp_path)
@@ -203,11 +204,29 @@ def test_changed_chunk_text_gets_a_new_cache_file(tmp_path):
     assert len(list(tmp_path.iterdir())) == 2
 
 
+def test_the_cache_key_includes_the_device(tmp_path):
+    DenseRetriever(DOCS, encoder=FakeEncoder(), cache_dir=tmp_path, device="cpu")
+    other = FakeEncoder()
+    DenseRetriever(DOCS, encoder=other, cache_dir=tmp_path, device="cuda:0")
+    assert len(other.calls) == 1  # the cpu vectors were not reused
+    assert len(list(tmp_path.glob("*-cuda-0-*.npy"))) == 1  # ":" is not kept in a file name
+    assert len(list(tmp_path.glob("*-cpu-*.npy"))) == 1
+
+
 def test_dense_counts_the_chunks_longer_than_the_model_limit():
     # FakeEncoder allows 8 tokens and counts one token per word.
     lengths = [3, 8, 9, 20]
     chunks = [chunk(f"p{n}::0000", " ".join(["word"] * length)) for n, length in enumerate(lengths)]
     assert DenseRetriever(chunks, encoder=FakeEncoder()).truncated == 2  # the chunks of 9 and 20 words
+
+
+def test_truncated_chunks_finds_the_dense_count_inside_hybrid_and_rerank(fake_models, tmp_path):
+    chunks = [chunk(f"p{n}::0000", " ".join(["word"] * length)) for n, length in enumerate([3, 9, 20])]
+    assert truncated_chunks(make_retriever("dense", chunks, cache_dir=tmp_path)) == 2
+    assert truncated_chunks(make_retriever("hybrid", chunks, cache_dir=tmp_path)) == 2
+    assert truncated_chunks(make_retriever("hybrid_rerank", chunks, cache_dir=tmp_path)) == 2
+    assert truncated_chunks(make_retriever("bm25", chunks, cache_dir=tmp_path)) is None
+    assert truncated_chunks(make_retriever("none", chunks, cache_dir=tmp_path)) is None
 
 
 # --- hybrid (reciprocal rank fusion) ---

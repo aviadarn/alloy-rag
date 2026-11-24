@@ -29,6 +29,8 @@ Al0.5CoCrFeNi was cast and then cold rolled.
 | --- | --- |
 | rolled | 0.12 |
 """
+# How many of the 4 chunks of the test papers have an index_text of more than 20 words, so ShortEncoder cuts them.
+TRUNCATED_BY_SHORT_ENCODER = 3
 # A gold value that appears in no paper, so any trace of it in a prompt can only come from the question record.
 SECRET_GOLD = 987.654
 
@@ -263,6 +265,42 @@ class OnesEncoder:
 @pytest.fixture
 def fake_encoder(monkeypatch):
     monkeypatch.setattr(alloy_rag.retrieval, "_load_encoder", lambda model_name, device: OnesEncoder())
+
+
+class ShortEncoder(OnesEncoder):
+    """Like OnesEncoder, but it reads only 20 tokens, so the longer chunks of the test papers are cut short."""
+
+    max_seq_length = 20
+
+
+@pytest.mark.parametrize("retriever", ["dense", "hybrid", "hybrid_rerank"])
+def test_config_records_the_share_of_chunks_the_embedding_model_cut_short(data_dir, monkeypatch, retriever):
+    monkeypatch.setattr(alloy_rag.retrieval, "_load_encoder", lambda model_name, device: ShortEncoder())
+    monkeypatch.setattr(
+        alloy_rag.retrieval, "_load_cross_encoder", lambda model_name, device: lambda pairs: [0] * len(pairs)
+    )
+    run(parse_args(args_for(data_dir, "--run-id", "cut", "--retriever", retriever, "--device", "cpu")))
+
+    config = json.loads((data_dir.parent / "runs" / "cut" / "config.json").read_text(encoding="utf-8"))
+    assert config["embedding_truncated"] == {
+        "chunks": TRUNCATED_BY_SHORT_ENCODER,
+        "share": TRUNCATED_BY_SHORT_ENCODER / 4,
+    }
+    assert config["device"] == "cpu"
+
+
+def test_config_has_no_truncation_for_retrievers_without_an_embedding_model(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "plain", "--device", "cuda:0")))  # bm25
+    config = json.loads((data_dir.parent / "runs" / "plain" / "config.json").read_text(encoding="utf-8"))
+    assert config["embedding_truncated"] is None
+    assert config["device"] == "cuda:0"
+
+
+def test_a_rerun_on_another_device_is_refused(data_dir, fake_encoder):
+    base = args_for(data_dir, "--run-id", "device", "--retriever", "dense")
+    run(parse_args(base + ["--device", "cpu"]))
+    with pytest.raises(SystemExit, match="device"):
+        run(parse_args(base + ["--device", "mps"]))
 
 
 def test_a_closed_book_dry_run_retrieves_nothing(data_dir):

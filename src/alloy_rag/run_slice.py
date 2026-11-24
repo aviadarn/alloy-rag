@@ -25,11 +25,12 @@ import anthropic
 
 from alloy_rag.answer import MODEL, USD_PER_MILLION_INPUT_TOKENS, USD_PER_MILLION_OUTPUT_TOKENS, answer_question
 from alloy_rag.chunking import Chunk, load_corpus
-from alloy_rag.retrieval import RETRIEVER_NAMES, Retriever, make_retriever
+from alloy_rag.retrieval import RETRIEVER_NAMES, Retriever, make_retriever, truncated_chunks
 
 # A rerun that resumes a run must keep these, the same data files and the same code, or answers.jsonl would mix
 # two runs.
-SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort", "retriever")
+# The device is in the list because a GPU can embed slightly differently than the CPU, and so retrieve other chunks.
+SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort", "retriever", "device")
 # Only these modules decide what a question's answer line contains: the chunks, the retrievers, the tokenizer (and
 # data/compositions.py, which the tokenizer uses), the prompt and this file. The scorer, the unit code and the wording
 # code run after the answers are saved. Editing them must not block resuming a paid run, which would pay again.
@@ -82,20 +83,24 @@ def run(args: argparse.Namespace, client=None) -> dict:
     config = _config(args, chunks)
     config_path = run_dir / "config.json"
     _check_same_settings(config_path, config)
-    if not config_path.exists():  # a resume keeps the config of the run it continues
-        run_dir.mkdir(parents=True, exist_ok=True)
-        _write_json(config, config_path)
 
     started = time.perf_counter()
     cache_dir = args.cache_dir or args.data / "cache" / "embeddings"
     retriever = make_retriever(args.retriever, chunks, cache_dir=cache_dir, device=args.device)
     build_seconds = time.perf_counter() - started
+    if not config_path.exists():  # a resume keeps the config of the run it continues
+        # The config is written after the retriever is built, because the truncation count comes from it.
+        config["embedding_truncated"] = _truncation(retriever, len(chunks))
+        run_dir.mkdir(parents=True, exist_ok=True)
+        _write_json(config, config_path)
     answers_path = run_dir / "answers.jsonl"
     timing_path = run_dir / "timing.jsonl"
     finished = {line["qid"] for line in _read_lines(answers_path)}
     for record in questions:
         if record["qid"] not in finished:
-            line, retrieval_seconds = question_line(record, retriever, args.k, client if args.llm else None, args.effort)
+            line, retrieval_seconds = question_line(
+                record, retriever, args.k, client if args.llm else None, args.effort
+            )
             _append_line(line, answers_path)
             _append_line({"qid": record["qid"], "seconds": round(retrieval_seconds, 4)}, timing_path)
 
@@ -188,7 +193,18 @@ def _config(args: argparse.Namespace, chunks: list[Chunk]) -> dict:
             "oversize_chunks": sum(chunk.oversize for chunk in chunks),
         },
         "model": MODEL if args.llm else None,
+        "device": args.device,
     }
+
+
+def _truncation(retriever: Retriever, n_chunks: int) -> dict | None:
+    """How many chunks the embedding model cut short and their share of all chunks, or None for bm25 and none.
+
+    The model reads at most max_seq_length tokens and silently drops the rest of a longer chunk, so the share says
+    how much of the corpus the dense rows could not see in full.
+    """
+    cut = truncated_chunks(retriever)
+    return None if cut is None else {"chunks": cut, "share": round(cut / n_chunks, 4) if n_chunks else 0.0}
 
 
 def _check_same_settings(config_path: Path, config: dict) -> None:

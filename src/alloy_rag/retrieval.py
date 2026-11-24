@@ -89,7 +89,8 @@ class DenseRetriever:
 
     The encoder is any object with encode(texts, **kwargs), a tokenizer and max_seq_length, like a
     SentenceTransformer. Tests pass a fake one. With a cache_dir, the chunk vectors are saved in
-    cache_dir/<model>-<hash of all chunk texts>.npy, and a later build over the same texts loads them instead.
+    cache_dir/<model>-<device>-<hash of all chunk texts>.npy, and a later build over the same texts loads them
+    instead. The device is in the name because a GPU can give slightly different vectors than the CPU.
 
     The model reads at most max_seq_length tokens (512 for bge-small) and silently cuts the rest. self.truncated is
     how many chunks were cut that way. The default device is the CPU, which gives the same numbers on every run.
@@ -106,6 +107,7 @@ class DenseRetriever:
     ):
         self.chunks = list(chunks)
         self.model_name = model_name
+        self.device = device
         self.encoder = encoder if encoder is not None else _load_encoder(model_name, device)
         texts = [chunk.index_text for chunk in self.chunks]
         self.truncated = self._count_truncated(texts)
@@ -127,7 +129,9 @@ class DenseRetriever:
         """The normalized vector of every chunk, one row each, from the cache when it holds them."""
         if cache_dir is None:
             return self._embed(texts, batch_size)
-        path = Path(cache_dir) / f"{self.model_name.replace('/', '--')}-{_sha256_of(texts)[:16]}.npy"
+        model = self.model_name.replace("/", "--")
+        device = self.device.replace(":", "-")  # "cuda:0" would not be a good file name everywhere
+        path = Path(cache_dir) / f"{model}-{device}-{_sha256_of(texts)[:16]}.npy"
         if path.exists():
             return np.load(path)
         vectors = self._embed(texts, batch_size)
@@ -223,6 +227,21 @@ def make_retriever(name: str, chunks: list[Chunk], *, cache_dir: Path | None, de
     if name == "none":
         return NullRetriever()
     raise ValueError(f"unknown retriever {name!r}; choose one of {', '.join(RETRIEVER_NAMES)}")
+
+
+def truncated_chunks(retriever: Retriever) -> int | None:
+    """How many chunks the embedding model cut short, or None when the retriever has no embedding model.
+
+    For hybrid and hybrid_rerank this looks inside for the dense retriever.
+    """
+    if isinstance(retriever, DenseRetriever):
+        return retriever.truncated
+    if isinstance(retriever, RerankRetriever):
+        return truncated_chunks(retriever.base)
+    if isinstance(retriever, HybridRetriever):
+        counts = [count for count in map(truncated_chunks, retriever.retrievers) if count is not None]
+        return counts[0] if counts else None
+    return None
 
 
 def _load_encoder(model_name: str, device: str):
