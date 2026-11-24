@@ -32,9 +32,51 @@ def test_jats_to_markdown_shared_format():
     assert "<" not in md
     assert "ref-list" not in md  # references dropped
     assert "Some paper" not in md
-    assert "[1]" not in md  # bibliography xref dropped
     assert "See Figure 2." in md  # other xrefs keep their text
     assert "ε0" in md and "\\" not in md  # MathML flattened
+
+
+def test_citation_numbers_are_kept_like_in_gold_papers():
+    md = jats_to_markdown(XML)
+    # Brackets outside the xref (most Europe PMC papers) and inside it both give "[n]".
+    assert "annealed [1,2] at 700" in md
+    assert "Earlier work [3] agrees." in md
+    assert "[]" not in md and "[,]" not in md
+
+
+def test_main_abstract_comes_after_the_title():
+    md = jats_to_markdown(XML)
+    assert md.index("Tensile behavior") < md.index("The main abstract says the alloy is strong.")
+    assert md.index("The main abstract") < md.index("## 1. Introduction")
+    assert "graphical abstract" not in md  # only the main abstract, not the graphical or teaser ones
+
+
+def test_table_inside_a_paragraph_becomes_its_own_block_after_the_paragraph():
+    md = jats_to_markdown(XML)
+    assert "\nYield strengths are listed in Table 3. The values are high.\n" in md
+    after = md[md.index("The values are high.") :]
+    assert "\nTable 3. Yield strength of the samples.\n" in after
+    assert "\n| A1 | 500 |\n" in after
+
+
+def test_floats_group_tables_and_figures_are_kept_after_the_body():
+    md = jats_to_markdown(XML)
+    after_body = md[md.index("The values are high.") :]
+    assert "\nTable 4. Phases of the samples.\n" in after_body
+    assert "| Sample | Phase |" in after_body and "| A1 | FCC |" in after_body
+    assert "\nFigure 5. Fracture surface.\n" in after_body
+
+
+@pytest.mark.parametrize("title", ["Footnotes", "FOOTNOTES", " footnotes "])
+def test_footnotes_sections_are_dropped(title):
+    xml = (
+        f"<article><body><sec><title>Results</title><p>Kept text.</p></sec>"
+        f"<sec><title>{title}</title><p>Disclaimer of the publisher.</p></sec></body></article>"
+    )
+    md = jats_to_markdown(xml)
+    assert "Kept text." in md
+    assert "footnotes" not in md.lower() and "Disclaimer" not in md
+    assert "Disclaimer" not in jats_to_markdown(XML)
 
 
 def cand(i, doi=None, title="HEA paper"):
@@ -68,7 +110,7 @@ def test_select_filters_and_stops():
             raise RuntimeError("503")
         return texts.get(pmcid)
 
-    recs = {r.pmcid: r for r in select_distractors(make_cands(), fetch, {gold_key}, target_n=2)}
+    recs = {r.pmcid: r for r in select_distractors(make_cands(), fetch, {gold_key}, target_n=2, min_words=0)}
     status = {k: r.status for k, r in recs.items()}
     assert status["PMC0"] == "dropped_gold_doi"
     assert status["PMC1"] == "dropped_collision"
@@ -90,7 +132,7 @@ def test_fetch_error_is_recorded_and_loop_continues():
         return texts.get(pmcid)
 
     cands = [cand(0), cand(1), cand(2), cand(3)]
-    recs = {r.pmcid: r.status for r in select_distractors(cands, fetch, set(), target_n=1)}
+    recs = {r.pmcid: r.status for r in select_distractors(cands, fetch, set(), target_n=1, min_words=0)}
     assert recs == {
         "PMC0": "dropped_fetch_error",
         "PMC1": "dropped_fetch_error",
@@ -189,7 +231,9 @@ def test_duplicates_are_dropped_without_fetching():
         cand(3, doi=""),
         cand(4, doi=""),  # empty DOIs never collide
     ]
-    recs = {(i, r.pmcid): r.status for i, r in enumerate(select_distractors(cands, fetch, set(), target_n=10))}
+    recs = {
+        (i, r.pmcid): r.status for i, r in enumerate(select_distractors(cands, fetch, set(), target_n=10, min_words=0))
+    }
     assert [s for s in recs.values()] == ["kept", "dropped_duplicate", "dropped_duplicate", "kept", "kept"]
     assert sorted(fetched) == ["PMC1", "PMC3", "PMC4"]
 
@@ -217,12 +261,16 @@ def test_search_stops_on_empty_page():
 def test_collision_needs_enough_mentions():
     gold_key = composition_key("CoCrFeNiMo0.2")
     texts = {"PMC1": _article_mentioning(1), "PMC2": _article_mentioning(4), "PMC3": _article_mentioning(5)}
-    recs = {r.pmcid: r for r in select_distractors([cand(1), cand(2), cand(3)], texts.get, {gold_key}, target_n=9)}
+    recs = {
+        r.pmcid: r
+        for r in select_distractors([cand(1), cand(2), cand(3)], texts.get, {gold_key}, target_n=9, min_words=0)
+    }
     assert recs["PMC1"].status == "kept" and recs["PMC1"].gold_mentions_max == 1
     assert recs["PMC2"].status == "kept" and recs["PMC2"].gold_mentions_max == 4
     assert recs["PMC3"].status == "dropped_collision" and recs["PMC3"].gold_mentions_max == 5
     recs = {
-        r.pmcid: r.status for r in select_distractors([cand(1)], texts.get, {gold_key}, 9, collision_min_mentions=1)
+        r.pmcid: r.status
+        for r in select_distractors([cand(1)], texts.get, {gold_key}, 9, collision_min_mentions=1, min_words=0)
     }
     assert recs["PMC1"] == "dropped_collision"
 
@@ -235,7 +283,7 @@ def test_parallel_prefetch_keeps_candidate_order_and_target():
         return XML
 
     cands = [cand(i) for i in range(1, 31)]
-    recs = select_distractors(cands, fetch, set(), target_n=3)
+    recs = select_distractors(cands, fetch, set(), target_n=3, min_words=0)
     assert [r.status for r in recs[:3]] == ["kept"] * 3
     assert all(r.status == "not_needed" for r in recs[3:])
     assert len(fetched) < 30  # stops fetching after the batch that reaches the target
@@ -369,4 +417,29 @@ def test_search_titles_are_unescaped():
         return httpx.Response(200, json={"resultList": {"result": [r]}, "nextCursorMark": "*"})
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    assert search_candidates(client, 5)[0].title == "Fe<sub>2</sub> & Co"
+    assert search_candidates(client, 5)[0].title == "Fe2 & Co"
+
+
+def _long_article(n_words):
+    return "<article><body><p>" + "word " * n_words + "</p></body></article>"
+
+
+def test_a_paper_under_the_minimum_length_is_dropped_as_too_short():
+    texts = {"PMC1": _long_article(197), "PMC2": _long_article(1600)}
+    recs = {r.pmcid: r for r in select_distractors([cand(1), cand(2)], texts.get, set(), target_n=5)}
+    assert recs["PMC1"].status == "dropped_too_short" and recs["PMC1"].n_words == 197
+    assert recs["PMC1"].markdown == ""
+    assert recs["PMC2"].status == "kept"
+    assert distractors.MIN_WORDS == 1500
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        ("AlCoCrFeNi<sub>2.1</sub> Eutectic Alloy", "AlCoCrFeNi2.1 Eutectic Alloy"),
+        ("Fe&lt;sub&gt;2&lt;/sub&gt; &amp; Co", "Fe2 & Co"),
+        ("<i>In situ</i> study of grains &lt;10 μm", "In situ study of grains <10 μm"),
+    ],
+)
+def test_clean_title_removes_markup_and_entities(raw, clean):
+    assert distractors.clean_title(raw) == clean
