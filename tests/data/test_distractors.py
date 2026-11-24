@@ -41,6 +41,11 @@ def cand(i, doi=None, title="HEA paper"):
     return Candidate(pmcid=f"PMC{i}", doi=doi, title=title, year=2020, journal="J", license="cc by")
 
 
+def _article_mentioning(n):
+    body = " ".join(f"<p>We study CoCrFeNiMo<sub>0.2</sub> here {i}.</p>" for i in range(n))
+    return f"<article><body>{body}</body></article>"
+
+
 def make_cands():
     return [
         cand(0, doi="https://doi.org/10.3390/E21050448"),  # gold DOI, other form
@@ -55,7 +60,7 @@ def make_cands():
 
 def test_select_filters_and_stops():
     gold_key = composition_key("CoCrFeNiMo0.2")
-    texts = {"PMC1": "<article>…CoCrFeNiMo<sub>0.2</sub>…</article>", "PMC3": XML, "PMC5": XML}
+    texts = {"PMC1": _article_mentioning(5), "PMC3": XML, "PMC5": XML}
 
     def fetch(pmcid):
         if pmcid == "PMC6":
@@ -185,7 +190,7 @@ def test_duplicates_are_dropped_without_fetching():
     ]
     recs = {(i, r.pmcid): r.status for i, r in enumerate(select_distractors(cands, fetch, set(), target_n=10))}
     assert [s for s in recs.values()] == ["kept", "dropped_duplicate", "dropped_duplicate", "kept", "kept"]
-    assert fetched == ["PMC1", "PMC3", "PMC4"]
+    assert sorted(fetched) == ["PMC1", "PMC3", "PMC4"]
 
 
 @pytest.mark.parametrize("title", ["Publisher Correction: x", "AUTHOR CORRECTION: x", "Retraction: x"])
@@ -206,3 +211,48 @@ def test_search_stops_on_empty_page():
     client = httpx.Client(transport=httpx.MockTransport(handler))
     assert [c.pmcid for c in search_candidates(client, 50)] == ["PMC1"]
     assert calls == ["*", "c2"]
+
+
+def test_collision_needs_enough_mentions():
+    gold_key = composition_key("CoCrFeNiMo0.2")
+    texts = {"PMC1": _article_mentioning(1), "PMC2": _article_mentioning(4), "PMC3": _article_mentioning(5)}
+    recs = {r.pmcid: r for r in select_distractors([cand(1), cand(2), cand(3)], texts.get, {gold_key}, target_n=9)}
+    assert recs["PMC1"].status == "kept" and recs["PMC1"].gold_mentions_max == 1
+    assert recs["PMC2"].status == "kept" and recs["PMC2"].gold_mentions_max == 4
+    assert recs["PMC3"].status == "dropped_collision" and recs["PMC3"].gold_mentions_max == 5
+    recs = {
+        r.pmcid: r.status for r in select_distractors([cand(1)], texts.get, {gold_key}, 9, collision_min_mentions=1)
+    }
+    assert recs["PMC1"] == "dropped_collision"
+
+
+def test_parallel_prefetch_keeps_candidate_order_and_target():
+    fetched = []
+
+    def fetch(pmcid):
+        fetched.append(pmcid)
+        return XML
+
+    cands = [cand(i) for i in range(1, 31)]
+    recs = select_distractors(cands, fetch, set(), target_n=3)
+    assert [r.status for r in recs[:3]] == ["kept"] * 3
+    assert all(r.status == "not_needed" for r in recs[3:])
+    assert len(fetched) < 30  # stops fetching after the batch that reaches the target
+
+
+def test_fetch_cache(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if "PMC404" in request.url.path:
+            return httpx.Response(404)
+        return httpx.Response(200, text="<article/>")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert fetch_fulltext_xml(client, "PMC1", cache_dir=tmp_path) == "<article/>"
+    assert fetch_fulltext_xml(client, "PMC1", cache_dir=tmp_path) == "<article/>"
+    assert fetch_fulltext_xml(client, "PMC404", cache_dir=tmp_path) is None
+    assert fetch_fulltext_xml(client, "PMC404", cache_dir=tmp_path) is None
+    assert len(calls) == 2
+    assert (tmp_path / "PMC1.xml").exists() and (tmp_path / "PMC404.none").exists()

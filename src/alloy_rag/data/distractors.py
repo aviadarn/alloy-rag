@@ -3,8 +3,11 @@
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 
@@ -44,6 +47,7 @@ class Candidate:
 class DistractorRecord(Candidate):
     status: str = "not_needed"
     n_words: int = 0
+    gold_mentions_max: int = 0  # most mentions of any single gold composition in the paper
     markdown: str = field(default="", repr=False)  # only filled for kept papers
 
 
@@ -84,13 +88,28 @@ def search_candidates(client: httpx.Client, max_results: int) -> list[Candidate]
     return out[:max_results]
 
 
-def fetch_fulltext_xml(client: httpx.Client, pmcid: str) -> str | None:
-    """Return the JATS XML, None on 404, and raise on any other error."""
+def fetch_fulltext_xml(client: httpx.Client, pmcid: str, cache_dir: Path | None = None) -> str | None:
+    """Return the JATS XML, None on 404, and raise on any other error.
+
+    With cache_dir, the XML is stored as <pmcid>.xml and a 404 as an empty <pmcid>.none marker,
+    so a rerun never fetches the same paper twice.
+    """
+    if cache_dir is not None:
+        if (cache_dir / f"{pmcid}.xml").exists():
+            return (cache_dir / f"{pmcid}.xml").read_text(encoding="utf-8")
+        if (cache_dir / f"{pmcid}.none").exists():
+            return None
     time.sleep(REQUEST_DELAY_S)
     resp = client.get(f"{BASE_URL}/{pmcid}/fullTextXML")
     if resp.status_code == 404:
+        if cache_dir is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / f"{pmcid}.none").write_text("")
         return None
     resp.raise_for_status()
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / f"{pmcid}.xml").write_text(resp.text, encoding="utf-8")
     return resp.text
 
 
@@ -172,9 +191,34 @@ def jats_to_markdown(xml: str) -> str:
     return normalize_markdown("\n\n".join(b for b in out if b.strip(". ")))
 
 
+def _identity_keys(rec: Candidate) -> set[str]:
+    return {rec.pmcid} | ({normalize_doi(rec.doi)} if rec.doi.strip() else set())
+
+
+def _is_correction(title: str) -> bool:
+    return title.strip().lower().startswith(_CORRECTION_PREFIXES)
+
+
 def _is_gold(doi: str) -> bool:
     gold = {normalize_doi(d) for d in GOLD_DOIS.values()} | {normalize_doi(d) for d in EXCLUDED_DOIS}
     return normalize_doi(doi) in gold
+
+
+def max_gold_mentions(markdown: str, gold_keys: set[str]) -> int:
+    """How often the most frequent gold composition occurs. Formulas have no spaces, so count per token."""
+    counts: Counter[str] = Counter()
+    for token in markdown.split():
+        counts.update(find_composition_keys(token) & gold_keys)
+    return max(counts.values(), default=0)
+
+
+def _fetch_outcome(fetch: Callable[[str], str | None], pmcid: str) -> tuple[str | None, bool]:
+    """Fetch and convert one paper. Returns (markdown or None, failed)."""
+    try:
+        xml = fetch(pmcid)
+        return (jats_to_markdown(xml) if xml is not None else None), False
+    except Exception:  # noqa: BLE001 - any fetch or parse failure is recorded, never fatal
+        return None, True
 
 
 def select_distractors(
@@ -182,39 +226,56 @@ def select_distractors(
     fetch: Callable[[str], str | None],
     gold_keys: set[str],
     target_n: int = 150,
+    collision_min_mentions: int = 5,
+    workers: int = 4,
 ) -> list[DistractorRecord]:
-    """Walk candidates in order, fetching only until target_n are kept. One failure never stops the loop."""
-    records: list[DistractorRecord] = []
+    """Walk candidates in order and keep target_n of them.
+
+    A paper is dropped as a collision only when one gold composition occurs at least
+    collision_min_mentions times, so it studies that alloy and does not just cite it.
+    Papers are fetched by a thread pool in batches, then decided one by one in candidate
+    order, so the result does not depend on thread timing. One failure never stops the loop.
+    """
+    records = [DistractorRecord(**vars(c)) for c in candidates]
+    outcomes: dict[str, tuple[str | None, bool]] = {}
     kept = 0
     seen: set[str] = set()
-    for c in candidates:
-        rec = DistractorRecord(**vars(c))
-        records.append(rec)
-        keys = {c.pmcid} | ({normalize_doi(c.doi)} if c.doi.strip() else set())
-        duplicate = bool(keys & seen)
-        seen |= keys
-        if duplicate:
-            rec.status = "dropped_duplicate"
-        elif kept >= target_n:
-            rec.status = "not_needed"
-        elif _is_gold(c.doi):
-            rec.status = "dropped_gold_doi"
-        elif c.title.strip().lower().startswith(_CORRECTION_PREFIXES):
-            rec.status = "dropped_correction"
-        else:
-            try:
-                xml = fetch(c.pmcid)
-                md = jats_to_markdown(xml) if xml is not None else None
-            except Exception:  # noqa: BLE001 - any fetch or parse failure is recorded, never fatal
-                rec.status = "dropped_fetch_error"
-                continue
-            if md is None:
-                rec.status = "dropped_no_fulltext"
-                continue
-            rec.n_words = len(md.split())
-            if find_composition_keys(md) & gold_keys:
-                rec.status = "dropped_collision"
-            else:
-                rec.status, rec.markdown = "kept", md
-                kept += 1
+    batch_size = workers * 4
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(records), batch_size):
+            batch = records[start : start + batch_size]
+            if kept < target_n:
+                wanted, preview_seen = [], set(seen)
+                for r in batch:
+                    keys = _identity_keys(r)
+                    if not (keys & preview_seen) and not _is_gold(r.doi) and not _is_correction(r.title):
+                        wanted.append(r.pmcid)
+                    preview_seen |= keys
+                outcomes.update(zip(wanted, pool.map(lambda p: _fetch_outcome(fetch, p), wanted), strict=True))
+            for rec in batch:
+                keys = _identity_keys(rec)
+                duplicate = bool(keys & seen)
+                seen |= keys
+                if duplicate:
+                    rec.status = "dropped_duplicate"
+                elif kept >= target_n:
+                    rec.status = "not_needed"
+                elif _is_gold(rec.doi):
+                    rec.status = "dropped_gold_doi"
+                elif _is_correction(rec.title):
+                    rec.status = "dropped_correction"
+                else:
+                    md, failed = outcomes[rec.pmcid]
+                    if failed:
+                        rec.status = "dropped_fetch_error"
+                    elif md is None:
+                        rec.status = "dropped_no_fulltext"
+                    else:
+                        rec.n_words = len(md.split())
+                        rec.gold_mentions_max = max_gold_mentions(md, gold_keys)
+                        if rec.gold_mentions_max >= collision_min_mentions:
+                            rec.status = "dropped_collision"
+                        else:
+                            rec.status, rec.markdown = "kept", md
+                            kept += 1
     return records
