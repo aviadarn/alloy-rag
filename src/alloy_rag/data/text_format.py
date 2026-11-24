@@ -1,5 +1,6 @@
 """One plain-markdown format for both gold (OCR with LaTeX) and distractor (XML) papers."""
 
+import html
 import re
 
 _DISPLAY_MATH = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
@@ -109,10 +110,10 @@ _MATH_SYMBOLS.update(
         )
     }
 )
-_MATH_SYMBOLS.update({r"\AA": "Å", r"\cdot": "·"})
+_MATH_SYMBOLS.update({r"\AA": "Å", r"\cdot": "·", r"\lbrack": "[", r"\rbrack": "]"})
 # Longest command first, so that \varepsilon is not read as another command's prefix.
 _SYMBOL = re.compile("|".join(re.escape(c) for c in sorted(_MATH_SYMBOLS, key=len, reverse=True)))
-_UNITS = ("min", "h", "s", "°C", "K", "μm", "nm", "mm", "MPa", "GPa", "HV")
+_UNITS = ("min", "h", "s", "°C", "K", "μm", "nm", "mm", "MPa", "GPa", "HV", "Å")
 # Only a fixed unit list is spaced off a number, so "Al0.5CoCrFeNi" stays intact.
 _NUMBER_UNIT = re.compile(r"(?<=\d)(" + "|".join(_UNITS) + r")(?![A-Za-z])")
 _SPACE_BEFORE_PUNCT = re.compile(r" +([.,;:)])")
@@ -120,6 +121,25 @@ _HEADING = re.compile(r"^#{1,6}[ \t]*(.*?)[ \t]*$")
 # A single-character subscript such as "Cr_8" or "Al_0.5CoCrFeNi" that the OCR left outside math.
 _UNDERSCORE_SUBSCRIPT = re.compile(r"([A-Za-z\)])_(\d+(?:\.\d+)?)")
 _REFERENCES = re.compile(r"^(\d+\.?\s*)?references?$", re.IGNORECASE)
+# A spacing command: "\," "\;" "\:" "\!" or a backslash before a space. Inside math it is dropped like any space.
+_SPACING_COMMAND = re.compile(r"\\[,;:! ]")
+# Escaped braces such as \{111\} (a family of crystal planes) are real braces. They are swapped for these
+# private-use characters while LaTeX groups are unwrapped, and swapped back at the end.
+_LEFT_BRACE, _RIGHT_BRACE = "\ue000", "\ue001"
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# Front-matter lines of publisher PDFs, which only the gold papers have: dates, keywords, editor, licence and
+# contact lines. For example "Received: 7 October 2018; Accepted: ..." or "* Correspondence: ...".
+# A date line needs a digit after its label, so a sentence such as "Received powders were ..." stays.
+_FRONT_MATTER = re.compile(
+    r"^\*?\s*(?:"
+    r"(?:received|accepted|published|revised)(?:\s+online)?:?\s*\d"
+    r"|keywords?\s*:"
+    r"|(?:academic editor|citation|copyright|correspondence)\s*[:©]"
+    r"|correspondence should be addressed"
+    r"|author to whom correspondence"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _unwrap(text: str) -> str:
@@ -154,6 +174,10 @@ def _replace_math(match: re.Match[str]) -> str:
 
 
 def _clean(text: str) -> str:
+    text = html.unescape(text)  # "&lt;110&gt;" -> "<110>"
+    text = _EMAIL.sub("", text)
+    text = text.replace("\\{", _LEFT_BRACE).replace("\\}", _RIGHT_BRACE)
+    text = _SPACING_COMMAND.sub(" ", text)
     text = _DISPLAY_MATH.sub(lambda m: f"\n\n{_math_to_plain(m.group(1))}\n\n", text)
     text = _MATH_SPAN.sub(_replace_math, text)
     text = _unwrap(text)
@@ -162,7 +186,10 @@ def _clean(text: str) -> str:
     text = _SYMBOL.sub(lambda m: _MATH_SYMBOLS[m.group()], text)
     # Fallback: drop the backslash of any remaining \command (also OCR garbage outside math).
     text = _LEFTOVER_COMMAND.sub(r"\1", text)
+    # Last fallback: any backslash still left, such as one before a symbol ("\Å") or a line break ("\\"), goes.
+    text = text.replace("\\", "")
     text = _UNDERSCORE_SUBSCRIPT.sub(r"\1\2", text)
+    text = text.replace(_LEFT_BRACE, "{").replace(_RIGHT_BRACE, "}")
     return _SPACE_BEFORE_PUNCT.sub(r"\1", text)
 
 
@@ -174,6 +201,8 @@ def normalize_inline(text: str) -> str:
 def _normalize_line(line: str) -> str | None:
     """Return the cleaned line, or None when the line must be dropped."""
     line = line.strip()
+    if _FRONT_MATTER.match(line):
+        return None
     if line.startswith("|"):
         cells = [cell.strip() for cell in line.strip("|").split("|")]
         return "| " + " | ".join(cells) + " |"
