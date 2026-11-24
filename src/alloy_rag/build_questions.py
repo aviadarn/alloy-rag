@@ -1,8 +1,9 @@
 """Build the test questions and write them to disk.
 
-Run: uv run python -m alloy_rag.build_questions [--llm] [--seed 0] [--out data]
+Run: uv run python -m alloy_rag.build_questions [--llm [--limit N]] [--seed 0] [--out data]
 
 Without --llm the questions keep their template wording and nothing is sent over the network.
+With --limit N only the first N questions are worded: a cheap smoke test before the full paid run.
 """
 
 import argparse
@@ -39,7 +40,8 @@ def main(argv: list[str] | None = None) -> None:
     cost = None
     if args.llm:
         # Progress is saved after every question, so a crash keeps what was paid for; rerun to continue.
-        cost = word_questions(anthropic.Anthropic(), records, out / PROGRESS_FILE)
+        to_word = records[: args.limit] if args.limit is not None else records
+        cost = word_questions(anthropic.Anthropic(), to_word, out / PROGRESS_FILE)
         _write_json(cost, out / "questions_cost.json")
 
     write_questions_jsonl(records, out / "questions.jsonl")
@@ -61,7 +63,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--llm", action="store_true", help="word the questions with the LLM (costs money)")
     parser.add_argument("--seed", type=int, default=0, help="seed for the unanswerable questions, split and review")
     parser.add_argument("--out", default="data", help="output folder")
-    return parser.parse_args(argv)
+    parser.add_argument("--limit", type=int, default=None, help="with --llm, word only the first N questions")
+    args = parser.parse_args(argv)
+    if args.limit is not None and not args.llm:
+        parser.error("--limit only applies with --llm")
+    return args
 
 
 def _write_json(data: dict, path: Path) -> None:

@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from alloy_rag import build_questions
 
 OUTPUT_FILES = ["questions.jsonl", "questions_dropped.csv", "questions_review.csv", "questions_meta.json"]
@@ -80,3 +82,21 @@ def test_llm_run_that_crashes_resumes_from_its_progress_file(tmp_path, monkeypat
     records = read_jsonl(tmp_path / "questions.jsonl")
     assert client.calls == len(records) - 4
     assert {r["wording_note"] for r in records} == {"the model refused"}
+
+
+def test_limit_words_only_the_first_questions(tmp_path, monkeypatch):
+    client = RefusingClient()
+    monkeypatch.setattr(build_questions.anthropic, "Anthropic", lambda: client)
+    build_questions.main(["--llm", "--limit", "3", "--seed", "0", "--out", str(tmp_path)])
+
+    records = read_jsonl(tmp_path / "questions.jsonl")
+    assert client.calls == 3
+    assert [r["wording"] for r in records[:3]] == ["template_fallback"] * 3
+    assert {r["wording"] for r in records[3:]} == {"template"}
+    cost = json.loads((tmp_path / "questions_cost.json").read_text(encoding="utf-8"))
+    assert cost["calls"] == 3
+
+
+def test_limit_needs_llm(tmp_path):
+    with pytest.raises(SystemExit):
+        build_questions.main(["--limit", "3", "--out", str(tmp_path)])

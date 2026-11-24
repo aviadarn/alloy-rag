@@ -6,6 +6,7 @@ and it must never give away its own answer. Anything that fails twice keeps the 
 
 import json
 import re
+import warnings
 from collections import Counter
 from pathlib import Path
 
@@ -26,6 +27,9 @@ USD_PER_MILLION_OUTPUT_TOKENS = 20.0
 NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 # Below this size a gold value is not also checked as a whole number: 1.5 must not flag a "2".
 MIN_VALUE_FOR_WHOLE_NUMBER_FORM = 10
+# Errors that a retry cannot fix: a missing or wrong API key, no access, or a rejected request such as a spending
+# cap or a credit balance that is too low. They stop the run, instead of turning every question into a fallback.
+FATAL_ERRORS = (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.BadRequestError)
 
 
 class Wording(BaseModel):
@@ -142,15 +146,18 @@ def word_question(client, record: dict) -> tuple[str, str, dict, str]:
     """Ask the model to word one question, check it, and retry once with the reasons it failed.
 
     Returns (question, wording, usage, note). The wording is "llm" when a model question passed the checks, and
-    "template_fallback" when the model refused or failed twice. The usage sums the tokens of every call.
-    The note says why the last failed attempt failed, and is "" when every attempt passed.
+    "template_fallback" when the model refused or failed twice. The usage counts the calls, the calls that raised
+    (failed_calls) and the tokens of every call. The note says why the last failed attempt failed, and is ""
+    when every attempt passed.
 
     A call that raises counts as a failed attempt, not as a crash. The SDK validates the reply before it returns,
     so a refusal or a cut-off reply with broken JSON raises ValidationError, and a network or server problem
     raises APIError. Both go through the same retry and template fallback as a question that fails the checks.
+    The exceptions are the FATAL_ERRORS, such as a wrong API key: they are raised, because every later call
+    would fail the same way.
     """
     messages = [{"role": "user", "content": build_prompt(record)}]
-    usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+    usage = {"calls": 0, "failed_calls": 0, "input_tokens": 0, "output_tokens": 0}
     note = ""
     for _ in range(MAX_ATTEMPTS):
         usage["calls"] += 1
@@ -162,7 +169,10 @@ def word_question(client, record: dict) -> tuple[str, str, dict, str]:
                 output_format=Wording,
                 messages=messages,
             )
+        except FATAL_ERRORS:
+            raise
         except (ValidationError, anthropic.APIError) as error:
+            usage["failed_calls"] += 1
             note = f"{type(error).__name__}: {' '.join(str(error).split())}"[:MAX_NOTE_CHARS]
             continue
         usage["input_tokens"] += response.usage.input_tokens
@@ -191,6 +201,9 @@ def word_questions(client, records: list[dict], progress_path: Path | None = Non
     already in it. So a crash after N paid calls loses nothing: run again and only the rest is paid for.
     The file is only trusted for a record whose template question is the same, so a changed seed or builder
     never reuses a stale wording. Delete the file to word everything again.
+
+    A question whose every call raised (for example during a network outage) keeps the template for this run,
+    but it is not saved, so the next run asks the model again.
     """
     done = _read_progress(progress_path)
     usages = []
@@ -208,7 +221,8 @@ def word_questions(client, records: list[dict], progress_path: Path | None = Non
                 "wording_note": note,
                 "usage": usage,
             }
-            _append_progress(progress_path, result)
+            if usage["failed_calls"] < usage["calls"]:
+                _append_progress(progress_path, result)
         record["question"] = result["question"]
         record["wording"] = result["wording"]
         record["wording_note"] = result["wording_note"]
@@ -217,10 +231,24 @@ def word_questions(client, records: list[dict], progress_path: Path | None = Non
 
 
 def _read_progress(path: Path | None) -> dict[str, dict]:
+    """Read the saved questions. A cut-off last line, left by a crash while writing, is dropped from the file."""
     if path is None or not path.exists():
         return {}
-    lines = path.read_text(encoding="utf-8").splitlines()
-    return {item["qid"]: item for item in map(json.loads, lines) if item}
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if lines and not _is_json(lines[-1]):
+        warnings.warn(f"dropping the cut-off last line of {path}; that question is asked again", stacklevel=2)
+        lines = lines[:-1]
+        # Rewrite the file, so the next append starts on a clean line.
+        path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    return {item["qid"]: item for item in map(json.loads, lines)}
+
+
+def _is_json(line: str) -> bool:
+    try:
+        json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    return True
 
 
 def _append_progress(path: Path | None, result: dict) -> None:
