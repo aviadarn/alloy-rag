@@ -118,7 +118,7 @@ def build_data(
     for status, n in sorted(Counter(r.status for r in records).items()):
         print(f"  {status}: {n}")
     fetched = [r for r in records if r.n_words > 0]
-    print(f"collision rule: a gold composition mentioned at least {collision_min_mentions} times")
+    print(f"collision rule: a gold alloy (by formula or name) mentioned at least {collision_min_mentions} times")
     print(f"fetched papers with text: {len(fetched)}; would be dropped as collisions at threshold:")
     for threshold in (1, 3, 5):
         print(f"  {threshold}: {sum(r.gold_mentions_max >= threshold for r in fetched)}")

@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 from litxbench.core.utils import doi_to_name
 from litxbench.litxalloy import papers
@@ -48,3 +49,16 @@ def test_export_gold_papers_clean(tmp_path):
     e = (tmp_path / "doi_10_3390__e21050448.md").read_text()
     assert "average grain size of approximately 20 μm" in e
     assert "CoCrFeNiMo0.2" in e
+
+
+def test_export_writes_utf8_whatever_the_locale(tmp_path, monkeypatch):
+    encodings = []
+    write_text = Path.write_text
+
+    def spy(self, data, encoding=None, **kwargs):
+        encodings.append(encoding)
+        return write_text(self, data, encoding=encoding, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", spy)
+    export_gold_papers(tmp_path)
+    assert set(encodings) == {"utf-8"}
