@@ -1,0 +1,306 @@
+import csv
+import json
+import re
+from collections import Counter
+from dataclasses import replace
+
+import pytest
+
+from alloy_rag.data.ground_truth import build_ground_truth
+from alloy_rag.questions import (
+    assign_split,
+    build_question_records,
+    condition_text,
+    process_text,
+    select_rows,
+    split_papers,
+    write_review_csv,
+)
+
+E21050448 = "doi_10_3390__e21050448"
+NCOMMS = "doi_10_1038__ncomms10602"
+
+RECORD_FIELDS = {
+    "qid",
+    "paper_id",
+    "material_id",
+    "question",
+    "property",
+    "gold_value",
+    "gold_unit",
+    "qualifier",
+    "sibling_values",
+    "source",
+    "source_type",
+    "figure_only",
+    "answerable",
+    "split",
+    "composition",
+    "process_text",
+    "conditions",
+    "wording",
+    "unanswerable_kind",
+}
+
+
+@pytest.fixture(scope="module")
+def rows():
+    return build_ground_truth()
+
+
+@pytest.fixture(scope="module")
+def built(rows):
+    return build_question_records(rows, seed=0)
+
+
+@pytest.fixture(scope="module")
+def records(built):
+    return built[0]
+
+
+@pytest.fixture(scope="module")
+def dropped(built):
+    return built[1]
+
+
+def find_record(records, material_id, prop):
+    return next(r for r in records if r["material_id"] == material_id and r["property"] == prop and r["answerable"])
+
+
+def composition_key_of(rows, material_id):
+    return next(r.composition_key for r in rows if r.material_id == material_id)
+
+
+def known_temperatures(rows, paper_id, comp_key):
+    """Every process and test temperature that any material of this alloy has in this paper."""
+    temps = set()
+    for r in rows:
+        if r.paper_id == paper_id and r.composition_key == comp_key:
+            temps |= {float(e["temperature"]) for e in json.loads(r.process_events_json) if e["temperature"]}
+            if r.test_temperature:
+                temps.add(float(r.test_temperature))
+    return temps
+
+
+# --- select_rows ---
+
+
+def test_select_rows_keeps_material_level_exact_and_approximate(rows):
+    base = next(r for r in rows if r.level == "material" and r.qualifier == "EXACT")
+    keep = [base, replace(base, qualifier="APPROXIMATE")]
+    skip = [
+        replace(base, level="configuration"),
+        replace(base, qualifier="ABOVE"),
+        replace(base, qualifier="ABOVE_OR_EQUAL"),
+        replace(base, value_num=None),
+    ]
+    assert select_rows(keep + skip) == keep
+
+
+def test_select_rows_on_real_data(rows):
+    selected = select_rows(rows)
+    assert len(selected) == 311
+    assert {r.level for r in selected} == {"material"}
+    assert {r.qualifier for r in selected} == {"EXACT", "APPROXIMATE"}
+
+
+# --- process_text and condition_text ---
+
+
+def test_process_text_is_the_full_history_in_order(rows):
+    row = next(r for r in rows if r.paper_id == E21050448 and "Temp=700" in r.process)
+    text = process_text(row)
+    assert text == (
+        "vacuum furnace melting, then gas atomization, then hot extrusion, "
+        "then annealing at 700 °C for 72 h, then water quenching"
+    )
+    assert text.index("hot extrusion") < text.index("annealing at 700 °C for 72 h")
+
+
+def test_condition_text(rows):
+    at_77_k = next(
+        r for r in rows if r.paper_id == NCOMMS and r.property == "youngs_modulus" and r.test_temperature == "77"
+    )
+    assert condition_text(at_77_k) == "tested at 77 K"
+    mean = next(r for r in rows if r.material_id == f"{E21050448}#m0" and r.property == "grain_size")
+    assert condition_text(mean) == "mean value"
+    plain = next(r for r in rows if r.material_id == f"{E21050448}#m0" and r.property == "yield_strength_tension")
+    assert condition_text(plain) == ""
+    percentile = next(r for r in rows if r.measurement_group == "ASTM E-112 optical comparison;p60")
+    assert condition_text(percentile) == "measured by ASTM E-112 optical comparison, 60th percentile"
+
+
+# --- records ---
+
+
+def test_records_have_the_contract_fields(records):
+    assert all(set(r) == RECORD_FIELDS for r in records)
+    qids = [r["qid"] for r in records]
+    assert all(re.fullmatch(r"q\d{4}", q) for q in qids)
+    assert len(set(qids)) == len(qids)
+
+
+def test_template_question(records):
+    q = find_record(records, f"{E21050448}#m2", "fracture_strain_tension")
+    assert q["question"] == (
+        "What is the tensile fracture strain of CoCrFeNiMo0.2 after vacuum furnace melting, "
+        "then gas atomization, then hot extrusion, then annealing at 800 °C for 72 h, then water quenching?"
+    )
+    assert q["gold_value"] == 30.0
+    assert q["wording"] == "template"
+    assert q["unanswerable_kind"] == ""
+
+
+def test_figure_only_follows_source_type(records):
+    assert all(r["figure_only"] == (r["source_type"] == "figure") for r in records)
+    assert any(r["figure_only"] for r in records)
+
+
+def test_ncomms_youngs_modulus_conditions_are_distinct(rows, records, dropped):
+    questions = [
+        r for r in records if r["paper_id"] == NCOMMS and r["property"] == "youngs_modulus" and r["answerable"]
+    ]
+    assert len(questions) >= 3
+    assert len({q["conditions"] for q in questions}) == len(questions)
+    dropped_rows = [rows[d["row_id"]] for d in dropped]
+    assert not any(r.paper_id == NCOMMS and r.property == "youngs_modulus" for r in dropped_rows)
+
+
+def test_ambiguous_groups_are_dropped(rows, dropped):
+    assert {d["reason"] for d in dropped} <= {"ambiguous", "no_process"}
+    ambiguous = {
+        (rows[d["row_id"]].material_id, rows[d["row_id"]].property) for d in dropped if d["reason"] == "ambiguous"
+    }
+    # One material, same conditions, two values.
+    assert ("doi_10_3390__e21020122#m3", "crystallite_size") in ambiguous
+    assert ("doi_10_1155__2019__2157592#m0", "vickers_hardness") in ambiguous
+    # Two materials whose full process reads the same: the SPS pressure is only in a step description.
+    assert ("doi_10_3390__met9030351#m0", "transverse_strength") in ambiguous
+    assert ("doi_10_3390__met9030351#m2", "transverse_strength") in ambiguous
+
+
+def test_no_two_questions_in_a_paper_read_the_same(records):
+    counts = Counter((r["paper_id"], r["question"]) for r in records)
+    assert max(counts.values()) == 1
+
+
+def test_siblings_hold_the_other_annealing_states_not_itself(records):
+    q = find_record(records, f"{E21050448}#m2", "fracture_strain_tension")
+    siblings = q["sibling_values"]
+    assert sorted(s["value"] for s in siblings) == [55.6, 65.0]
+    assert any(s["process_text"].endswith("then hot extrusion") for s in siblings)
+    assert any("annealing at 1000 °C for 72 h" in s["process_text"] for s in siblings)
+    assert all("annealing at 800 °C" not in s["process_text"] for s in siblings)
+
+
+def test_siblings_include_the_same_material_under_other_conditions(records):
+    q = next(
+        r
+        for r in records
+        if r["paper_id"] == NCOMMS and r["property"] == "youngs_modulus" and r["conditions"] == "tested at 77 K"
+    )
+    assert sorted(s["conditions"] for s in q["sibling_values"]) == ["tested at 198 K", "tested at 293 K"]
+
+
+def test_same_seed_gives_the_same_records(rows, records):
+    again, _ = build_question_records(rows, seed=0)
+    assert again == records
+
+
+# --- unanswerable questions ---
+
+
+def test_unanswerable_count_and_kinds(records):
+    n_answerable = sum(r["answerable"] for r in records)
+    unanswerable = [r for r in records if not r["answerable"]]
+    assert abs(len(unanswerable) - round(0.1 * n_answerable)) <= 1
+    kinds = Counter(r["unanswerable_kind"] for r in unanswerable)
+    assert set(kinds) == {"temperature_shift", "property_swap"}
+    assert abs(kinds["temperature_shift"] - kinds["property_swap"]) <= 1
+    assert all(r["gold_value"] is None for r in unanswerable)
+    assert all(r["unanswerable_kind"] == "" and r["gold_value"] is not None for r in records if r["answerable"])
+
+
+def test_temperature_shift_names_a_temperature_no_material_has(rows, records):
+    shifted = [r for r in records if r["unanswerable_kind"] == "temperature_shift"]
+    assert shifted
+    for q in shifted:
+        comp_key = composition_key_of(rows, q["material_id"])
+        in_question = {float(t) for t in re.findall(r"(\d+(?:\.\d+)?) °C", q["process_text"])}
+        assert in_question - known_temperatures(rows, q["paper_id"], comp_key)
+        assert q["gold_value"] is None
+        assert q["answerable"] is False
+
+
+def test_temperature_shift_moves_steps_that_share_the_temperature_together(records):
+    # A heat-up step and its hold share one temperature, so a made-up question must not split them.
+    for q in records:
+        if q["unanswerable_kind"] == "temperature_shift" and "isothermal holding" in q["process_text"]:
+            heat_up = re.search(r"non-isothermal annealing at (\d+) °C", q["process_text"]).group(1)
+            hold = re.search(r"isothermal holding at (\d+) °C", q["process_text"]).group(1)
+            assert heat_up == hold
+
+
+def test_property_swap_asks_for_a_property_never_measured(rows, records):
+    swapped = [r for r in records if r["unanswerable_kind"] == "property_swap"]
+    assert swapped
+    for q in swapped:
+        comp_key = composition_key_of(rows, q["material_id"])
+        measured = {r.property for r in rows if r.paper_id == q["paper_id"] and r.composition_key == comp_key}
+        assert q["property"] not in measured
+        assert q["sibling_values"] == []
+        assert q["answerable"] is False
+
+
+# --- split ---
+
+
+def test_split_papers(rows, records):
+    paper_ids = {r.paper_id for r in rows}
+    dev, seed_used = split_papers(paper_ids, records, seed=0)
+    assert len(dev) == 6 and dev <= paper_ids
+    assert split_papers(paper_ids, records, seed=0) == (dev, seed_used)
+    test = paper_ids - dev
+    assert len(test) == 13 and not dev & test
+    assert sum(r["answerable"] and r["paper_id"] in dev for r in records) >= 80
+
+
+def test_split_papers_tries_the_next_seed_until_dev_is_big_enough():
+    paper_ids = {f"p{i:02d}" for i in range(19)}
+    records = [{"paper_id": "p00", "answerable": True} for _ in range(80)]
+    dev, seed_used = split_papers(paper_ids, records, seed=0)
+    assert "p00" in dev
+    assert split_papers(paper_ids, records, seed=seed_used) == (dev, seed_used)
+
+
+def test_assign_split():
+    records = [{"paper_id": "a", "split": ""}, {"paper_id": "b", "split": ""}]
+    assign_split(records, {"a"})
+    assert [r["split"] for r in records] == ["dev", "test"]
+
+
+# --- outputs ---
+
+
+def test_review_csv_has_50_answerable_questions_with_empty_check_columns(records, tmp_path):
+    path = tmp_path / "review.csv"
+    write_review_csv(records, path, seed=0)
+    with path.open(encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        lines = list(reader)
+    assert reader.fieldnames == [
+        "qid",
+        "question",
+        "composition",
+        "process_text",
+        "conditions",
+        "property",
+        "gold_value",
+        "gold_unit",
+        "ok",
+        "note",
+    ]
+    assert len(lines) == 50
+    answerable_qids = {r["qid"] for r in records if r["answerable"]}
+    assert {line["qid"] for line in lines} <= answerable_qids
+    assert all(line["ok"] == "" and line["note"] == "" for line in lines)
