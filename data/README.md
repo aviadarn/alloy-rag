@@ -83,9 +83,18 @@ no LaTeX, XML or HTML entities, no reference list. The aim is that nothing in th
 paper is gold.
 
 - **Distractors** keep the title, the main abstract (not graphical abstracts, highlights or teasers), the body, and
-  the `<floats-group>`. Many Europe PMC papers keep their tables and figures in that group, after the body, so
-  their tables come at the end of the text. A table or figure inside a paragraph becomes its own block after the
-  paragraph. `Footnotes` sections (publisher notes) are dropped, because gold papers never have one.
+  the `<floats-group>`. The abstract is one paragraph that starts with `Abstract: `, with no heading, like the gold
+  papers that write it inline. Many Europe PMC papers keep their tables and figures in the floats-group, after the
+  body. Each of those floats is written right after the first body paragraph that cites it with an `<xref>`, so the
+  tables sit inside their sections, as in the gold papers. Without this, 205 of the 435 distractor tables (47%)
+  came after the last `Conclusions` heading, where gold has none, and a chunk header such as
+  `[Section: Conclusions]` would have given the distractors away. A float that no paragraph cites goes at the end.
+  A table or figure inside a paragraph becomes its own block after the paragraph. `Footnotes` sections (publisher
+  notes) are dropped, because gold papers never have one.
+- **Back matter**: body sections whose title starts with Conflicts of Interest, Author Contributions, Data
+  Availability, Funding, Informed Consent, Institutional Review Board, Contributor Information, Acknowledg...,
+  Declaration of Competing Interest or Supplementary Material are dropped from the distractors, and the matching
+  inline lines (`Funding: ...`) are dropped from the gold papers, so neither side has them.
 - **Gold papers** lose the publisher front matter that distractors never have: `Received`/`Accepted`/`Published`
   date lines, `Keywords`, `Academic Editor`, `Citation`, `Copyright` and `Correspondence` lines, and every email
   address. Escaped LaTeX braces stay braces (`{111}`), and no backslash is left.
@@ -131,21 +140,25 @@ Format-leak check, gold against kept distractors:
 
 | Statistic | Gold | Distractors |
 | --- | --- | --- |
-| words per paper | 4731.8 | 6585.1 |
-| table line fraction | 0.1909 | 0.2420 |
+| words per paper | 4694.3 | 6520.7 |
+| table line fraction | 0.1928 | 0.2564 |
 | tables per paper | 2.84 | 2.90 |
-| heading line fraction | 0.0817 | 0.1580 |
+| heading line fraction | 0.0826 | 0.1363 |
 | LaTeX residue per 10k words | 0.0000 | 0.0000 |
 | caption lines per paper | 13.05 | 16.20 |
-| numeric citations per 10k words | 51.61 | 59.41 |
+| numeric citations per 10k words | 52.02 | 59.93 |
 | empty brackets per 10k words | 0.00 | 0.00 |
 
 LaTeX residue and empty brackets are zero in both corpora. Tables per paper and citation density are close. The
 previous converter skipped the floats-group (1.34 tables per paper instead of 2.90) and left 56 empty `[]` brackets
-per 10k words where it dropped the citation numbers. The heading share is 1.9 times higher in the
-distractors, just under the 2 times target. The cause is that JATS marks up every section, so distractors have 15.7
-headings per paper against 9.4 for gold, spread over fewer lines (99 non-empty lines per paper against 115).
-Nothing was tuned to hide this.
+per 10k words where it dropped the citation numbers. The heading share is 1.65 times higher in the
+distractors (it was 1.9). The cause is that JATS marks up every section, so distractors have 12.7 headings per
+paper against 9.4 for gold, spread over fewer lines (93 non-empty lines per paper against 114). Dropping the
+`Abstract` heading and the back-matter sections lowered it. Nothing else was tuned to hide this.
+
+Table position: 3 of the 435 distractor tables (0.7%) come after the last heading, and none of them after a
+`Conclusion` heading (before: 205, 47%). In gold 1 of 54 tables does. `## Abstract` is in 0 of 150 distractors
+(before: 73).
 
 ## Questions
 
