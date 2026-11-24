@@ -351,21 +351,6 @@ def test_retry_on_timeout_then_success():
     assert fetch_fulltext_xml(client, "PMC1") == "<article/>"
 
 
-def test_search_cache(tmp_path):
-    calls = []
-
-    def handler(request):
-        calls.append(1)
-        return httpx.Response(200, json={"resultList": {"result": [_result(1)]}, "nextCursorMark": "*"})
-
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    first = search_candidates(client, 5, cache_dir=tmp_path)
-    second = search_candidates(client, 5, cache_dir=tmp_path)
-    assert first == second == [Candidate("PMC1", "10.1/1", "T1", 2021, "J", "cc by")]
-    assert len(calls) == 1
-    assert len(list(tmp_path.glob("search_*.json"))) == 1
-
-
 def test_atomic_write_replaces_and_leaves_no_temp_files(tmp_path):
     target = tmp_path / "sub" / "a.xml"
     distractors._atomic_write_text(target, "one")

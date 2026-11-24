@@ -1,8 +1,6 @@
 """Distractor papers from Europe PMC: search, fetch, JATS to markdown, selection."""
 
-import hashlib
 import html
-import json
 import os
 import re
 import tempfile
@@ -11,7 +9,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
@@ -110,18 +108,12 @@ def clean_title(title: str) -> str:
     return " ".join(_MARKUP_TAG.sub("", html.unescape(title)).split())
 
 
-def search_candidates(client: httpx.Client, max_results: int, cache_dir: Path | None = None) -> list[Candidate]:
+def search_candidates(client: httpx.Client, max_results: int) -> list[Candidate]:
     """Page through the search results with cursorMark until max_results are collected.
 
-    With cache_dir, the candidate list is saved as search_<sha1 of query and max_results>.json and reused.
+    The result is not cached: build-data saves the candidate list in distractors.csv and rebuilds from it.
     """
     max_results = min(max_results, MAX_RESULTS_CAP)
-    cache_file = None
-    if cache_dir is not None:
-        digest = hashlib.sha1(f"{QUERY}|{max_results}".encode()).hexdigest()
-        cache_file = cache_dir / f"search_{digest}.json"
-        if cache_file.exists():
-            return [Candidate(**d) for d in json.loads(cache_file.read_text(encoding="utf-8"))]
     out: list[Candidate] = []
     cursor = "*"
     while len(out) < max_results:
@@ -154,10 +146,7 @@ def search_candidates(client: httpx.Client, max_results: int, cache_dir: Path | 
             break
         cursor = next_cursor
         time.sleep(REQUEST_DELAY_S)
-    out = out[:max_results]
-    if cache_file is not None:
-        _atomic_write_text(cache_file, json.dumps([asdict(c) for c in out]))
-    return out
+    return out[:max_results]
 
 
 def fetch_fulltext_xml(client: httpx.Client, pmcid: str, cache_dir: Path | None = None) -> str | None:
