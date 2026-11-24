@@ -28,4 +28,14 @@ def test_find_hyphenated_in_text():
 
 
 def test_find_skips_unparseable():
-    assert isinstance(find_composition_keys("(CoCrFeNi)94Ti2Al4 and ???"), set)
+    assert find_composition_keys("??? (( )) $$") == set()
+    assert isinstance(find_composition_keys("(CoCrFeNi)94Ti2Al4"), set)
+
+
+def test_find_unicode_subscripts():
+    keys = find_composition_keys("the CoCrFeNiMo\u2080.\u2082 alloy")
+    assert keys == {composition_key("CoCrFeNiMo0.2")}
+
+
+def test_mo_content_changes_key():
+    assert composition_key("CoCrFeNi") != composition_key("CoCrFeNiMo0.2")

@@ -9,6 +9,7 @@ from pymatgen.core import Composition, Element
 _UNIT = r"[A-Z][a-z]?(?:\d+(?:\.\d+)?)?"
 # Three or more units, optionally joined by hyphens, not glued to other letters or digits.
 _CANDIDATE = re.compile(rf"(?<![A-Za-z0-9.])(?:{_UNIT}-?){{3,}}(?![A-Za-z])")
+_SUBSCRIPTS = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 _SYMBOL = re.compile(r"[A-Z][a-z]?")
 
 
@@ -35,9 +36,15 @@ def display_formula(comp: Composition) -> str:
 def find_composition_keys(text: str) -> set[str]:
     """Find alloy formulas in text and return their keys.
 
+    Expects text already normalized by alloy_rag.data.text_format, so LaTeX
+    subscripts such as "$_{0.2}$" are not handled here. Space-separated element
+    lists such as "Co Cr Fe Ni" are deliberately unsupported, because they
+    would match ordinary English words.
+
     A candidate needs at least 3 different real elements. Text that cannot be
     parsed is skipped, so this function never raises on odd input.
     """
+    text = text.translate(_SUBSCRIPTS)
     keys: set[str] = set()
     for match in _CANDIDATE.finditer(text):
         token = match.group(0).strip("-")
