@@ -21,6 +21,7 @@ def _imported_packages() -> set[str]:
 
 def test_every_imported_package_is_a_declared_dependency():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    declared = {re.split(r"[<>=!~ ]", dep)[0].lower() for dep in project["dependencies"]}
+    # A package is installed as "sentence-transformers" but imported as "sentence_transformers".
+    declared = {re.split(r"[<>=!~ ]", dep)[0].lower().replace("-", "_") for dep in project["dependencies"]}
     assert _imported_packages() <= declared
     assert project["description"] != "Add your description here"
