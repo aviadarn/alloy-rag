@@ -53,8 +53,8 @@ class FakeClient:
 REQUEST = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
 
 
-def status_error(error_class, status: int):
-    return error_class("error", response=httpx.Response(status, request=REQUEST), body=None)
+def status_error(error_class, status: int, message: str = "error"):
+    return error_class(message, response=httpx.Response(status, request=REQUEST), body=None)
 
 
 def write_corpus(data_dir, papers: dict[str, str]):
@@ -133,12 +133,6 @@ def test_a_refusal_gives_an_empty_context_and_records_the_reason():
     assert "refusal" in result["error"]
 
 
-def test_an_empty_answer_gives_an_empty_context_and_records_the_reason():
-    result = context_for_chunk(FakeClient([reply("   ", stop_reason="max_tokens")]), PAPER, CHUNK, MODEL)
-    assert result["context"] == ""
-    assert "max_tokens" in result["error"]
-
-
 def test_a_retryable_error_is_retried_once():
     client = FakeClient([status_error(anthropic.RateLimitError, 429), reply("Fine.")])
     result = context_for_chunk(client, PAPER, CHUNK, MODEL)
@@ -170,21 +164,50 @@ def test_an_error_that_would_fail_every_chunk_is_raised(error):
     assert len(client.messages.calls) == 1
 
 
+THINKING_REJECTED = "thinking: disabled is not allowed for this model"
+
+
+def thinking_rejected():
+    return status_error(anthropic.BadRequestError, 400, THINKING_REJECTED)
+
+
 def test_a_rejected_thinking_setting_falls_back_to_default_thinking_with_low_effort():
-    client = FakeClient([status_error(anthropic.BadRequestError, 400), reply("Fine.")])
+    client = FakeClient([thinking_rejected(), reply("Fine.")])
     result = context_for_chunk(client, PAPER, CHUNK, MODEL)
     first, second = client.messages.calls
     assert "thinking" in first
     assert "thinking" not in second
     assert second["output_config"] == {"effort": "low"}
+    assert first["max_tokens"] == 300
+    assert second["max_tokens"] == 1024
     assert result["context"] == "Fine."
     assert result["thinking"] == "default"
 
 
 def test_a_bad_request_that_the_fallback_does_not_fix_is_raised():
-    error = status_error(anthropic.BadRequestError, 400)
+    error = status_error(anthropic.BadRequestError, 400, "Thinking is not allowed")
     with pytest.raises(anthropic.BadRequestError):
         context_for_chunk(FakeClient([error, error]), PAPER, CHUNK, MODEL)
+
+
+def test_a_bad_request_that_is_not_about_thinking_is_raised_at_once():
+    client = FakeClient([status_error(anthropic.BadRequestError, 400, "prompt is too long")])
+    with pytest.raises(anthropic.BadRequestError):
+        context_for_chunk(client, PAPER, CHUNK, MODEL)
+    assert len(client.messages.calls) == 1
+
+
+def test_an_empty_max_tokens_reply_is_a_failed_attempt():
+    result = context_for_chunk(FakeClient([reply("", stop_reason="max_tokens")]), PAPER, CHUNK, MODEL)
+    assert result["context"] == ""
+    assert result["stop_reason"] is None
+    assert "max_tokens" in result["error"]
+
+
+def test_an_empty_end_turn_reply_keeps_its_stop_reason():
+    result = context_for_chunk(FakeClient([reply("", stop_reason="end_turn")]), PAPER, CHUNK, MODEL)
+    assert result["stop_reason"] == "end_turn"
+    assert result["error"]
 
 
 # --- the run ---
@@ -250,9 +273,32 @@ def test_the_limit_handles_only_the_first_chunks(tmp_path):
 
 def test_once_the_thinking_setting_is_rejected_later_chunks_do_not_send_it(tmp_path):
     two_paper_corpus(tmp_path)
-    client = FakeClient([status_error(anthropic.BadRequestError, 400)])
+    client = FakeClient([thinking_rejected()])
     generate_contexts(client, tmp_path, tmp_path / "out.jsonl", MODEL)
     assert ["thinking" in call for call in client.messages.calls] == [True, False, False, False]
+
+
+def test_a_failed_attempt_is_asked_again_but_a_refusal_or_empty_end_turn_is_not(tmp_path):
+    two_paper_corpus(tmp_path)
+    out = tmp_path / "out.jsonl"
+    # doi_a::0000 hit max_tokens with no text, doi_a::0001 was refused, doi_b::0000 was an empty end_turn.
+    client = FakeClient([reply("", stop_reason="max_tokens"), reply("No.", stop_reason="refusal"), reply("")])
+    totals = generate_contexts(client, tmp_path, out, MODEL)
+    assert totals["empty_contexts"] == 3
+
+    client = FakeClient([reply("Now fine.")])
+    totals = generate_contexts(client, tmp_path, out, MODEL)
+
+    assert [call["messages"][0]["content"][1]["text"].count("First text.") for call in client.messages.calls] == [1]
+    assert totals["calls"] == 1
+
+
+def test_the_totals_count_empty_contexts_and_modes(tmp_path):
+    two_paper_corpus(tmp_path)
+    client = FakeClient([thinking_rejected(), reply("A."), reply(""), reply("C.")])
+    totals = generate_contexts(client, tmp_path, tmp_path / "out.jsonl", MODEL)
+    assert totals["empty_contexts"] == 1
+    assert totals["mode_counts"] == {"default": 3}
 
 
 def test_load_contexts_maps_chunk_id_to_context(tmp_path):

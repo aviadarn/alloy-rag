@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import warnings
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,6 +24,8 @@ from alloy_rag.chunking import Chunk, load_corpus
 
 MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 300
+# With thinking on, the model may spend tokens thinking before it writes, so it gets more room.
+MAX_TOKENS_WITH_THINKING = 1024
 MAX_ERROR_CHARS = 300
 PROGRESS_EVERY = 200
 RETRYABLE_STATUSES = {408, 409, 429}
@@ -67,11 +70,14 @@ def build_messages(paper_markdown: str, chunk: Chunk) -> list[dict]:
 def context_for_chunk(client, paper_markdown: str, chunk: Chunk, model: str, thinking_disabled: bool = True) -> dict:
     """Ask the model for the context of one chunk. Returns one record, the same shape as a line of the output file.
 
-    A refusal or an empty answer gives the context "" and the reason in "error". A retryable API error is tried once
-    more, and if it fails again it is recorded in "error" and the context is "".
-    The FATAL_ERRORS are raised. A BadRequestError may mean that the API rejects thinking={"type": "disabled"} for
-    this model. The first one is therefore answered by one more call without the thinking setting (the model then
-    thinks, with effort "low"). "thinking" in the record says which mode answered. A second BadRequestError is raised.
+    A refusal or an empty end_turn answer gives the context "" and the reason in "error"; the stop_reason is kept, so
+    the chunk is not asked again. An empty answer that stopped at max_tokens is a FAILED attempt: the stop_reason is
+    null, so a rerun asks again. A retryable API error is tried once more, and if it fails again it is recorded in
+    "error" (stop_reason null) and the context is "".
+    The FATAL_ERRORS are raised. A BadRequestError whose message mentions "thinking" may mean that the API rejects
+    thinking={"type": "disabled"} for this model. The first one is therefore answered by one more call without the
+    thinking setting (the model then thinks, with effort "low" and a larger max_tokens). "thinking" in the record
+    says which mode answered. Any other BadRequestError, and a second one, is raised.
     """
     record = {
         "chunk_id": chunk.chunk_id,
@@ -89,7 +95,7 @@ def context_for_chunk(client, paper_markdown: str, chunk: Chunk, model: str, thi
     while True:
         kwargs = {
             "model": model,
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": MAX_TOKENS if record["thinking"] == "disabled" else MAX_TOKENS_WITH_THINKING,
             "output_config": {"effort": "low"},
             "messages": build_messages(paper_markdown, chunk),
         }
@@ -97,8 +103,8 @@ def context_for_chunk(client, paper_markdown: str, chunk: Chunk, model: str, thi
             kwargs["thinking"] = {"type": "disabled"}
         try:
             response = client.messages.create(**kwargs)
-        except anthropic.BadRequestError:
-            if record["thinking"] == "default":
+        except anthropic.BadRequestError as error:
+            if record["thinking"] == "default" or "thinking" not in str(error).lower():
                 raise
             record["thinking"] = "default"
             continue
@@ -123,6 +129,9 @@ def context_for_chunk(client, paper_markdown: str, chunk: Chunk, model: str, thi
         record["error"] = "the model refused (stop_reason refusal)"
     elif not text:
         record["error"] = f"the reply held no text (stop_reason {response.stop_reason})"
+        if response.stop_reason == "max_tokens":
+            # The model used up max_tokens (for example on thinking) before it wrote. Ask again on a rerun.
+            record["stop_reason"] = None
     else:
         record["context"] = text
     return record
@@ -163,8 +172,11 @@ def generate_contexts(client, data_dir: Path, out_path: Path, model: str = MODEL
             handled += 1
             if handled % PROGRESS_EVERY == 0:
                 print(f"{handled} chunks done, {len(chunks) - len(done) - handled} to go", flush=True)
+    rows = _read_rows(out_path)
     return {
         **totals,
+        "empty_contexts": sum(1 for row in rows if row["context"] == ""),
+        "mode_counts": dict(Counter(row.get("thinking", "unknown") for row in rows)),
         "est_usd": round(
             cost_usd(
                 totals["input_tokens"],
@@ -266,6 +278,7 @@ def main() -> None:
     client = anthropic.Anthropic()
     totals = generate_contexts(client, args.data, out_path, args.model, args.limit)
     print(json.dumps(totals, indent=2))
+    print(f"chunks with an empty context: {totals['empty_contexts']}; thinking modes: {totals['mode_counts']}")
     print(f"estimated cost of this run: ${totals['est_usd']}")
 
 
