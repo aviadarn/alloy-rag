@@ -1,6 +1,10 @@
-from dataclasses import replace
+import json
+from dataclasses import asdict, replace
+from pathlib import Path
 
 from alloy_rag.chunking import Chunk, chunk_paper, estimate_tokens, load_corpus
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 TITLE = "Tensile Properties of CoCrFeNiMo0.2"
 CAPTION = "Table 2. Ultimate tensile strength (UTS) at different temperatures."
@@ -189,3 +193,13 @@ def test_load_corpus_reads_gold_and_distractors_with_sorted_ids(tmp_path):
     assert ids == ["PMC1::0000", "doi_a::0000", "doi_b::0000", "doi_b::0001"]
     assert load_corpus(tmp_path) == chunks
     assert all(isinstance(c, Chunk) for c in chunks)
+
+
+def test_section_chunking_of_the_fixture_paper_matches_the_saved_snapshot():
+    # The snapshot was written by chunk_paper at commit eb806a0, before fixed windows existed. Section chunking must
+    # not change: the paid runs, their scores and the embedding cache all depend on its chunk ids and bodies.
+    # The fixture paper has front matter, a caption above, below and glued to a table, packing and an oversize
+    # paragraph.
+    markdown = (FIXTURES / "chunking_paper.md").read_text(encoding="utf-8")
+    snapshot = json.loads((FIXTURES / "chunking_paper_sections.json").read_text(encoding="utf-8"))
+    assert [asdict(chunk) for chunk in chunk_paper("fixture_paper", markdown)] == snapshot
