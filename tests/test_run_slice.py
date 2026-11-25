@@ -190,6 +190,18 @@ def test_a_rerun_with_other_settings_is_refused(data_dir):
         run(parse_args(args_for(data_dir, "--run-id", "fixed") + ["--k", "3"]))
 
 
+def test_the_settings_guard_stops_a_rerun_before_the_retriever_is_built(data_dir, monkeypatch):
+    # Building a dense retriever can embed the whole corpus for minutes, so a refused rerun must stop before that.
+    run(parse_args(args_for(data_dir, "--run-id", "early")))
+
+    def must_not_be_called(*args, **options):
+        raise AssertionError("make_retriever was called before the settings guard")
+
+    monkeypatch.setattr(alloy_rag.run_slice, "make_retriever", must_not_be_called)
+    with pytest.raises(SystemExit, match="k"):
+        run(parse_args(args_for(data_dir, "--run-id", "early") + ["--k", "3"]))
+
+
 def test_a_rerun_over_changed_data_is_refused(data_dir):
     run(parse_args(args_for(data_dir, "--run-id", "same-args")))
     config = json.loads((data_dir.parent / "runs" / "same-args" / "config.json").read_text(encoding="utf-8"))
