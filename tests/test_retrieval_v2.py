@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import alloy_rag.retrieval
+import alloy_rag.retrieval_v2
 from alloy_rag.chunking import Chunk
 from alloy_rag.contextualize import with_contexts
 from alloy_rag.gold_chunks import chunks_by_paper
@@ -332,6 +333,21 @@ def test_only_the_top_5_results_get_neighbours_so_at_most_k_plus_10_chunks_come_
     # Five results that are far apart add the most: 2 each, so k + 10 in all.
     spread = add_neighbours(ranked("a::0001", "a::0004", "a::0007", "b::0001", "b::0004", "a::0009"), BY_PAPER)
     assert len(spread) == 6 + 10
+
+
+def test_the_retriever_builds_the_position_map_once_for_every_search(monkeypatch):
+    calls = []
+    real = alloy_rag.retrieval_v2.document_positions
+
+    def counting(by_paper):
+        calls.append(1)
+        return real(by_paper)
+
+    monkeypatch.setattr(alloy_rag.retrieval_v2, "document_positions", counting)
+    retriever = v2(CORPUS, "context_in=none,neighbours=1")
+    for query in ["annealed alloy hardness", "corrosion rate", "copper wire"]:
+        retriever.search(query, 2)
+    assert len(calls) == 1
 
 
 def test_the_neighbours_switch_adds_neighbours_after_the_final_top_k():

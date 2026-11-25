@@ -147,6 +147,7 @@ class V2Retriever:
         self.chunks = list(chunks)
         self.chunks_by_id = {chunk.chunk_id: chunk for chunk in self.chunks}
         self.by_paper = chunks_by_paper(self.chunks)
+        self.position = document_positions(self.by_paper)  # for neighbours: built once, used by every search
         _check_contexts(self.chunks, settings)
 
         rows = table_row_chunks(self.chunks) if settings.table_rows else []
@@ -209,7 +210,7 @@ class V2Retriever:
         """
         results = [(self.chunks_by_id[chunk.chunk_id], score) for chunk, score in self.fused.search(query, k)]
         if self.settings.neighbours:
-            results = add_neighbours(results, self.by_paper)
+            results = add_neighbours(results, self.by_paper, self.position)
         return results
 
 
@@ -236,7 +237,14 @@ def _check_contexts(chunks: list[Chunk], settings: V2Settings) -> None:
 # --- S3: neighbours ---
 
 
-def add_neighbours(results: list[tuple[Chunk, float]], by_paper: dict[str, list[Chunk]]) -> list[tuple[Chunk, float]]:
+def document_positions(by_paper: dict[str, list[Chunk]]) -> dict[str, int]:
+    """The place of each chunk in its own paper, counted from 0: {"p::0000": 0, "p::0001": 1, ...}."""
+    return {chunk.chunk_id: index for chunks in by_paper.values() for index, chunk in enumerate(chunks)}
+
+
+def add_neighbours(
+    results: list[tuple[Chunk, float]], by_paper: dict[str, list[Chunk]], position: dict[str, int] | None = None
+) -> list[tuple[Chunk, float]]:
     """The results, then the chunk just before and just after each of the top 5 results in its own paper.
 
     by_paper lists each paper's chunks in document order (gold_chunks.chunks_by_paper). The original results keep
@@ -246,8 +254,9 @@ def add_neighbours(results: list[tuple[Chunk, float]], by_paper: dict[str, list[
 
     Example: results [p::0004, q::0001] give [p::0004, q::0001, p::0003, p::0005, q::0000, q::0002].
     A table is placed after the paragraph that first cites it, so the chunk before a table is usually that paragraph.
+    position is document_positions(by_paper). V2Retriever builds it once and passes it in; without it, it is built here.
     """
-    position = {chunk.chunk_id: index for chunks in by_paper.values() for index, chunk in enumerate(chunks)}
+    position = document_positions(by_paper) if position is None else position
     taken = {chunk.chunk_id for chunk, _ in results}
     added: list[tuple[Chunk, float]] = []
     for chunk, _score in results[:NEIGHBOUR_SOURCES]:
