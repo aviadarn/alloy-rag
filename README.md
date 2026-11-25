@@ -180,7 +180,6 @@ page are in [results/](results/).
 | `analysis/` | Pre-registrations, the v2 exploratory plan, and the full results notes |
 | `results/` | Score tables, paired comparisons, A/A, error counts and sweep tables (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
-| `docs/` | The original design document and implementation plan |
 
 ## Credits
 

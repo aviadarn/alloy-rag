@@ -231,7 +231,7 @@ its dev numbers are optimistic.
 ### One pre-registered test run
 The settings, the comparison and the expectation ("a clear difference is unlikely with 13 papers") were committed
 before any paid v2 run (analysis/PREREGISTRATION-v2-test.md), and run_slice refuses a v2 test run that does not
-match that file. The run used commit b457751, with no limit, and covered all 191 questions.
+match that file. The run used commit b457751, with no limit, and covered all 191 questions. (Before publishing, the history was rewritten to replace the author email and to drop a folder of planning notes, docs/. That commit is bad2d61 in this repository. Every other file is byte-identical to the commit that ran: for example, its src/ tree is 0b1f03a in both.)
 
 | Test | Accuracy | hit@10 | value@10 | Abstention | Failures | Cost |
 | --- | --- | --- | --- | --- | --- | --- |
