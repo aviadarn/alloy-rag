@@ -277,8 +277,11 @@ It ran read-only, with one fresh session per question; the 50 checks used 1.57 m
 - **q0022** (figure-only, so outside the headline): the question does not say "crack initiation", and the paper
   also reports a higher toughness after crack growth.
 - **q0267:** the question does not say which grain-size mean. The paper gives an EBSD mean (39.5 μm, the gold
-  value) and ASTM means of 127 and 90 μm. Fittingly, hybrid search answered a sibling value here, and the
-  contexts row answered it correctly.
+  value) and ASTM means of 127 and 90 μm. Five test rows answered 127 μm and were scored wrong: hybrid, its A/A
+  repeat, dense weight 3, fixed windows and the agent. The contexts, v2-best, oracle and whole-paper rows answered
+  39.5 μm. The scoring stays as pre-registered. If 127 also counted, the contexts gain over hybrid would be about
+  0.6 points smaller (one of 175 answerable questions) and the agent's lead over contexts 0.6 points larger. No
+  pre-registered verdict would change.
 - **q0078:** the denominator of a boundary fraction (CSL boundaries or all grain boundaries) is not stated.
 
 **What this means.** The gold values hold up. Nearly all issues come from the structured ground truth (the process
@@ -310,6 +313,8 @@ The retrieval-only sweep and every test of the code cost nothing.
 - **One answer model.** Claude Opus 5.5 at effort low; other models may abstain less and guess more.
 - **Interval coverage.** With 13 clusters, the bootstrap covers about 91 % for a nominal 95 %.
 - **The question check is an LLM's.** It is independent of the wording model, but it is not an expert review.
+- **One test question has two valid readings.** q0267 accepts only one of two grain sizes the paper reports for
+  the same treatment, which costs some rows about 0.6 points (section 10).
 
 ## 13. What I would try next
 
