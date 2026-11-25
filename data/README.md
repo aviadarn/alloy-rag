@@ -318,10 +318,13 @@ chunked the way the run chunked it (`--chunking` in its `config.json`).
   If the run has no dev headline rows, it prints "closed-book gate: no dev headline rows" instead.
 - **value@k (a second retrieval metric).** Among the first k retrieved chunks that come from the gold paper, does
   at least one write the gold value as a number? The numbers are read the way the citation check reads them, and
-  compared with the D10 tolerance. It is over the answerable questions that are not figure-only, for every row,
-  and null for the closed-book row. It needs no located gold chunk, so it works the same for section chunks and
-  fixed windows. It is a proxy, with three known errors:
-  - it counts a hit when the gold paper writes the same number for something else;
+  compared with the D10 tolerance. Numbers that are labels are skipped: citations (`[17]`, `[3,4]`), figure and
+  table numbers (`Figure 6`, `Fig. 7b`, `Table 2`) and list or section numbers at the start of a line (`6. `,
+  `3.2. `). It is over the answerable questions that are not figure-only, for every row, and null for the
+  closed-book row. It needs no located gold chunk, so it works the same for section chunks and fixed windows. It is
+  a proxy, with three known errors:
+  - it counts a hit when the gold paper writes the same number for something else, such as a temperature or a
+    composition that happens to equal the gold value;
   - it misses a value that the paper writes in another unit than the gold unit (1.2 GPa for a gold 1200 MPa);
   - a larger chunk holds more numbers, so it has more chances to hold the value by accident.
 - **The reference rows have no hit@k and no value@k.** hit@k and value@k measure a ranking, and the oracle and

@@ -247,6 +247,62 @@ def test_value_at_k_uses_the_d10_tolerance_and_ignores_the_sign(gold_value, qual
     assert score(q=question(gold_value=gold_value, qualifier=qualifier))["value10"] is held
 
 
+def value_held(body: str, gold: float) -> bool:
+    """value@1 when the only retrieved chunk is a chunk of the gold paper with this body."""
+    one = chunk(GOLD, 9, "Results", body)
+    row = answer(retrieved_chunk_ids=[one.chunk_id])
+    return score_answer(question(gold_value=gold), row, {one.chunk_id: one}, [])["value1"]
+
+
+@pytest.mark.parametrize(
+    "body, label",
+    [
+        ("The strength rises with Al [17].", 17.0),
+        ("As shown before [3,4].", 3.0),
+        ("As shown before [3,4].", 4.0),
+        ("As shown before [3, 4].", 4.0),
+        ("And in later work [5–7].", 5.0),
+    ],
+)
+def test_value_at_k_does_not_count_a_citation_number(body, label):
+    assert value_held(body, label) is False
+
+
+@pytest.mark.parametrize(
+    "body, label",
+    [
+        ("Figure 6 shows the grains.", 6.0),
+        ("The grains (Fig. 7b) are equiaxed.", 7.0),
+        ("Figs. 8 and 9 show the curves.", 8.0),
+        ("Table 2. Strength of the alloys.", 2.0),
+        ("TABLE 3: Hardness.", 3.0),
+    ],
+)
+def test_value_at_k_does_not_count_the_number_of_a_figure_or_a_table(body, label):
+    assert value_held(body, label) is False
+
+
+def test_value_at_k_does_not_count_a_list_or_section_number_at_the_start_of_a_line():
+    assert value_held("Results.\n6. The alloy was annealed.", 6.0) is False
+    assert value_held("3.2. Mechanical properties.", 3.2) is False
+    # A number at the start of a line that is not followed by ". " is a value.
+    assert value_held("0.5 mm thick sheets were rolled.", 0.5) is True
+
+
+def test_a_value_next_to_a_label_still_counts():
+    body = "The yield strength reached 512 MPa [12] (Fig. 3), see Table 4.\n2. 840 MPa after annealing."
+    assert value_held(body, 512.0) is True
+    assert value_held(body, 840.0) is True
+    assert [value_held(body, label) for label in (12.0, 3.0, 4.0, 2.0)] == [False] * 4
+
+
+def test_the_citation_check_still_reads_every_number():
+    # Only value@k skips labels. The citation check asks whether the answer's own number is written in the chunk.
+    cited = chunk(GOLD, 9, "Results", "See Table 2.")
+    row = answer(value=2.0, unit="MPa", cited_chunk_ids=[cited.chunk_id], retrieved_chunk_ids=[cited.chunk_id])
+    assert score_answer(question(), row, {cited.chunk_id: cited}, [])["citation_ok"] is True
+
+
 def test_value_at_k_is_null_for_unanswerable_and_figure_only_questions():
     unanswerable = question(answerable=False, gold_value=None, source="", source_type="")
     assert score(q=unanswerable, gold_ids=[])["value10"] is None

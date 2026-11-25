@@ -43,6 +43,17 @@ WRITTEN_NUMBER = re.compile(
     """,
     re.VERBOSE,
 )
+# Numbers that label something instead of measuring it. value@k skips them, so a citation "[17]" never counts as a
+# gold value of 17. They are: a citation in brackets ([17], [3,4], [5–7]); the number of a figure or a table
+# (Figure 6, Fig. 7b, Figs. 8, Table 2); and a list or section number at the start of a line ("6. ", "3.2. ").
+LABEL = re.compile(
+    r"""
+      \[ [\d\s,–-]+ \]                         # [17], [3,4], [3, 4], [5–7]
+    | \b (?:figures?|figs?\.|tables?) \s* \d+  # Figure 6, Fig. 7b, Figs. 8, Table 2, TABLE 3
+    | ^ \s* \d+ (?:\.\d+)* \. (?=\s)           # 6. or 3.2. at the start of a line
+    """,
+    re.VERBOSE | re.IGNORECASE | re.MULTILINE,
+)
 
 
 # --- Is the value right? ---
@@ -142,9 +153,10 @@ def _answer_scores(question: dict, answer: dict, chunks_by_id: dict[str, Chunk])
 def _value_in_chunks(question: dict, chunk_ids: list[str], chunks_by_id: dict[str, Chunk]) -> bool:
     """value@k for one question: does one of these chunks come from the gold paper and write the gold value?
 
-    The chunk body is read with the same number reader as the citation check (_numbers_in), and each number is
-    compared with the D10 tolerance of the question. The sign is ignored, as in the citation check. The check is a
-    proxy, with three known errors. It counts a hit when the gold paper writes the same number for something else.
+    The chunk body is read with the same number reader as the citation check (_numbers_in), after the LABEL numbers
+    (citations, figure and table numbers, list numbers) are taken out. Each number is compared with the D10
+    tolerance of the question. The sign is ignored, as in the citation check. The check is a proxy, with three known
+    errors. It counts a hit when the gold paper writes the same number for something else.
     It misses a value that the paper writes in another unit than the gold unit. And a larger chunk holds more
     numbers, so it has more chances to hold the value by accident.
     """
@@ -153,7 +165,8 @@ def _value_in_chunks(question: dict, chunk_ids: list[str], chunks_by_id: dict[st
         chunk = chunks_by_id.get(chunk_id)
         if chunk is None or chunk.paper_id != question["paper_id"]:
             continue
-        if any(is_match(number, gold, question["qualifier"]) for number in _numbers_in(chunk.body)):
+        numbers = _numbers_in(LABEL.sub(" ", chunk.body))
+        if any(is_match(number, gold, question["qualifier"]) for number in numbers):
             return True
     return False
 
