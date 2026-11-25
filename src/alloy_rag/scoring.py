@@ -6,6 +6,8 @@ Every check here is a plain rule, with no LLM judge, so each score can be traced
   section). hit@k says whether one of them is among the first k retrieved chunks. When no gold chunk can be
   located, or when k is above the run's own k (0 for a closed-book run), hit@k is null for that question. It is
   left out of the means, never counted as a miss.
+- value@k is a second retrieval metric that needs no located gold chunk, so it works the same for every chunking:
+  does one of the first k retrieved chunks that come from the gold paper write the gold value as a number?
 - Answer: the value is converted into the gold unit and compared with a tolerance (D10). A wrong value that equals
   the value of the same alloy in another state is a "wrong state" error, the failure LitXBench is built around.
 """
@@ -69,9 +71,10 @@ def score_answer(
 ) -> dict:
     """Score one line of answers.jsonl against its question.
 
-    run_k is how many chunks the run retrieved for each question: its k, or 0 for a closed-book run. hit@k is null
-    for every k above run_k, because a run that retrieved 5 chunks says nothing about its top 10. None means no
-    limit. A retrieval-only run has no answer fields, so its rows get the retrieval scores only.
+    run_k is how many chunks the run retrieved for each question: its k, or 0 for a closed-book run. hit@k and
+    value@k are null for every k above run_k, because a run that retrieved 5 chunks says nothing about its top 10.
+    None means no limit. value@k is also null for an unanswerable or figure-only question. A retrieval-only run has
+    no answer fields, so its rows get the retrieval scores only.
     """
     found = bool(gold_chunk_ids)
     retrieved = answer_row["retrieved_chunk_ids"]
@@ -84,9 +87,13 @@ def score_answer(
         "gold_chunk_ids": gold_chunk_ids,
         "gold_chunk_found": found,
     }
+    # value@k needs a gold value that the text can show: an answerable question that is not figure-only.
+    text_value = question["answerable"] and not question["figure_only"]
     for k in HIT_KS:
-        measurable = found and (run_k is None or k <= run_k)
-        scores[f"hit{k}"] = any(cid in gold_chunk_ids for cid in retrieved[:k]) if measurable else None
+        top_k = retrieved[:k]
+        measurable = run_k is None or k <= run_k
+        scores[f"hit{k}"] = any(cid in gold_chunk_ids for cid in top_k) if found and measurable else None
+        scores[f"value{k}"] = _value_in_chunks(question, top_k, chunks_by_id) if text_value and measurable else None
     if "not_found" not in answer_row:
         return scores
     return scores | _answer_scores(question, answer_row, chunks_by_id)
@@ -130,6 +137,25 @@ def _answer_scores(question: dict, answer: dict, chunks_by_id: dict[str, Chunk])
         "error": answer.get("error") is not None,
         **unit_flags,
     }
+
+
+def _value_in_chunks(question: dict, chunk_ids: list[str], chunks_by_id: dict[str, Chunk]) -> bool:
+    """value@k for one question: does one of these chunks come from the gold paper and write the gold value?
+
+    The chunk body is read with the same number reader as the citation check (_numbers_in), and each number is
+    compared with the D10 tolerance of the question. The sign is ignored, as in the citation check. The check is a
+    proxy, with three known errors. It counts a hit when the gold paper writes the same number for something else.
+    It misses a value that the paper writes in another unit than the gold unit. And a larger chunk holds more
+    numbers, so it has more chances to hold the value by accident.
+    """
+    gold = abs(question["gold_value"])
+    for chunk_id in chunk_ids:
+        chunk = chunks_by_id.get(chunk_id)
+        if chunk is None or chunk.paper_id != question["paper_id"]:
+            continue
+        if any(is_match(number, gold, question["qualifier"]) for number in _numbers_in(chunk.body)):
+            return True
+    return False
 
 
 def _is_sibling_value(converted: float | None, question: dict) -> bool:
@@ -208,6 +234,7 @@ def summary_metrics(rows: list[dict]) -> dict:
 
     Retrieval: gold_chunk_found_rate is over answerable questions (an unanswerable one has no gold chunk), and
     hit@k is over the questions where it could be measured: the gold chunk was located, and k is within the run's k.
+    value@k is over the answerable questions that are not figure-only, with k within the run's k.
     Answers: accuracy, wrong_state_rate and false_abstain_rate are over answerable questions.
     abstention_accuracy is the share of unanswerable questions answered "not found". citation_ok_rate is over the
     answers that gave a value. other_paper_rate and wrong_other_paper_rate are over the answerable questions whose
@@ -221,6 +248,7 @@ def summary_metrics(rows: list[dict]) -> dict:
         "n_unanswerable": len(unanswerable),
         "gold_chunk_found_rate": _rate(answerable, "gold_chunk_found"),
         **{f"hit@{k}": _rate(rows, f"hit{k}") for k in HIT_KS},
+        **{f"value@{k}": _rate(rows, f"value{k}") for k in HIT_KS},
         "accuracy": _rate(answerable, "correct"),
         "wrong_state_rate": _rate(answerable, "wrong_state"),
         "citation_ok_rate": _rate(rows, "citation_ok"),

@@ -214,6 +214,67 @@ def test_hit_at_k_is_null_for_a_closed_book_run():
     assert result["gold_chunk_found"] is True
 
 
+# --- value@k: does a top-k chunk from the gold paper write the gold value? ---
+
+
+def test_value_at_k_counts_a_chunk_of_the_gold_paper_that_writes_the_gold_value():
+    result = score()  # other_p, other_p, then gold_p::0003, which writes 840
+    assert (result["value1"], result["value5"], result["value10"]) == (False, True, True)
+
+
+def test_value_at_k_ignores_a_chunk_from_another_paper_even_when_it_writes_the_value():
+    # other_p::0001 is second and writes 500, but it is not the gold paper.
+    result = score(q=question(gold_value=500.0))
+    assert (result["value1"], result["value5"], result["value10"]) == (False, False, False)
+
+
+def test_value_at_k_does_not_need_a_located_gold_chunk():
+    # It reads the numbers in the chunks, so it works the same for section chunks and fixed windows.
+    result = score(gold_ids=[])
+    assert result["hit10"] is None and result["value10"] is True
+
+
+@pytest.mark.parametrize(
+    "gold_value, qualifier, held",
+    [
+        (838.0, "EXACT", True),  # 840 is 0.24 % away, within the 0.5 % tolerance
+        (830.0, "EXACT", False),  # 1.2 % away
+        (830.0, "APPROXIMATE", True),  # within 2 %
+        (-840.0, "EXACT", True),  # the sign is ignored, as papers write minus signs in several ways
+    ],
+)
+def test_value_at_k_uses_the_d10_tolerance_and_ignores_the_sign(gold_value, qualifier, held):
+    assert score(q=question(gold_value=gold_value, qualifier=qualifier))["value10"] is held
+
+
+def test_value_at_k_is_null_for_unanswerable_and_figure_only_questions():
+    unanswerable = question(answerable=False, gold_value=None, source="", source_type="")
+    assert score(q=unanswerable, gold_ids=[])["value10"] is None
+    figure = question(source="Figure 3b caption", source_type="figure", figure_only=True)
+    assert score(q=figure, gold_ids=[f"{GOLD}::0002"])["value10"] is None
+
+
+def test_value_at_k_is_null_above_the_run_k_and_for_a_closed_book_run():
+    result = score_answer(question(), answer(), CHUNKS_BY_ID, [f"{GOLD}::0003"], run_k=5)
+    assert (result["value1"], result["value5"], result["value10"]) == (False, True, None)
+    closed = score_answer(question(), answer(retrieved_chunk_ids=[]), CHUNKS_BY_ID, [f"{GOLD}::0003"], run_k=0)
+    assert (closed["value1"], closed["value5"], closed["value10"]) == (None, None, None)
+
+
+def test_a_retrieval_only_row_gets_value_at_k():
+    assert score(a={"qid": "q1", "retrieved_chunk_ids": [f"{GOLD}::0003"]})["value1"] is True
+
+
+def test_the_summary_takes_value_at_k_over_the_rows_where_it_is_set():
+    rows = [
+        scored("a") | {"value1": False, "value5": True, "value10": True},
+        scored("b") | {"value1": False, "value5": False, "value10": False},
+        scored("u", answerable=False, found=False) | {"value1": None, "value5": None, "value10": None},
+    ]
+    summary = summarize(rows)["dev"]
+    assert (summary["value@1"], summary["value@5"], summary["value@10"]) == (0.0, 0.5, 0.5)
+
+
 def test_an_answer_in_another_unit_is_converted_before_it_is_compared():
     assert score(a=answer(value=0.84, unit="GPa"))["correct"] is True
 

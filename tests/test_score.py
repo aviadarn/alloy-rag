@@ -226,6 +226,91 @@ def test_a_fixed_chunking_run_is_scored_against_its_own_windows(data_dir):
     assert scores["q1"]["gold_chunk_ids"] == [] and scores["q1"]["hit1"] is None
 
 
+def test_a_fixed_chunking_run_warns_that_its_hit_at_k_covers_few_questions(data_dir, capsys):
+    lines = [answer("q1", ["gold_a::0000"]), answer("q2", ["gold_a::0000"]), answer("q3", ["gold_a::0000"])]
+    run_dir = make_run(data_dir, "fixed", 10, lines, chunking="fixed")
+    score(run_dir, data_dir)
+    # Only q2 (a quote) is located among the windows; q1 is a table question.
+    warning = (
+        "hit@k uses section-style gold location and covers only 1 of 2 answerable questions; "
+        "compare chunkings with value@10"
+    )
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["warnings"] == [warning]
+    assert warning in capsys.readouterr().out
+    # value@10 needs no located chunk: the single window writes both 350 and 512.
+    assert summary["by_split"]["dev"]["value@10"] == 1.0
+
+
+def test_value_at_k_is_scored_for_every_row_and_shown_by_compare(data_dir, capsys):
+    lines = [answer("q1", [DISTRACTOR_TEXT, GOLD_TABLE]), answer("q2", [GOLD_TABLE]), answer("q3", [GOLD_TEXT])]
+    run_dir = make_run(data_dir, "values", 10, lines, retriever="hybrid")
+    score(run_dir, data_dir)
+    scores = {line["qid"]: line for line in read_lines(run_dir / "scores.jsonl")}
+    # q1: the table, second, writes 350. q2: the table does not write 512 (the text does). q3 is unanswerable.
+    assert (scores["q1"]["value1"], scores["q1"]["value10"]) == (False, True)
+    assert scores["q2"]["value10"] is False
+    assert scores["q3"]["value10"] is None
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["by_split"]["dev"]["value@10"] == 0.5
+    capsys.readouterr()
+
+    main(["--compare", str(run_dir)])
+    header, row = capsys.readouterr().out.splitlines()[:2]
+    assert header.split().index("value@10") == header.split().index("hit@10") + 1
+    assert row.split()[header.split().index("value@10")] == "50.0%"
+
+
+def test_a_closed_book_run_has_no_value_at_k(closed_book_run, data_dir):
+    score(closed_book_run, data_dir)
+    summary = json.loads((closed_book_run / "summary.json").read_text(encoding="utf-8"))
+    assert summary["by_split"]["dev"]["value@10"] is None
+
+
+@pytest.mark.parametrize("retriever", ["oracle", "whole_paper"])
+def test_the_reference_rows_have_no_hit_at_k_and_no_value_at_k(data_dir, retriever):
+    # They do not rank: the oracle's hit@k is 100 % by construction, and the whole paper holds every value.
+    lines = [
+        answer("q1", [GOLD_TEXT, GOLD_TABLE], 350.0, "HV", [GOLD_TABLE]),
+        answer("q2", [GOLD_TEXT, GOLD_TABLE], 512.0, "MPa", [GOLD_TEXT]),
+    ]
+    run_dir = make_run(data_dir, retriever, 10, lines, retriever=retriever)
+    score(run_dir, data_dir)
+    dev = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))["by_split"]["dev"]
+    assert [dev[name] for name in ("hit@1", "hit@5", "hit@10", "value@1", "value@5", "value@10")] == [None] * 6
+    assert dev["accuracy"] == 1.0 and dev["gold_chunk_found_rate"] == 1.0
+
+
+def test_an_oracle_run_warns_that_its_accuracy_covers_only_the_located_questions(data_dir, capsys):
+    lines = [answer("q1", [GOLD_TABLE], 350.0, "HV", [GOLD_TABLE]), answer("q2", [GOLD_TEXT], 512.0, "MPa")]
+    run_dir = make_run(data_dir, "oracle", 10, lines, retriever="oracle")
+    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    (run_dir / "config.json").write_text(json.dumps(config | {"oracle_skipped": 1}), encoding="utf-8")
+    score(run_dir, data_dir)
+
+    warning = (
+        "oracle accuracy covers 2 located questions, not all answerable (skipped: 1, listed in skipped.jsonl); "
+        "compare with --paired"
+    )
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["warnings"] == [warning]
+    assert warning in capsys.readouterr().out
+
+
+def test_scoring_warns_when_the_corpus_differs_from_the_one_the_run_used(bm25_run, data_dir, capsys):
+    config = json.loads((bm25_run / "config.json").read_text(encoding="utf-8"))
+    config["corpus"] = {"papers": 2, "chunks": 99, "oversize_chunks": 0}
+    (bm25_run / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    score(bm25_run, data_dir)
+    warning = "run bm25 retrieved from 99 chunks, but the corpus loaded now has 3: chunk ids may name other text"
+    assert json.loads((bm25_run / "summary.json").read_text(encoding="utf-8"))["warnings"] == [warning]
+
+    config["corpus"]["chunks"] = 3
+    (bm25_run / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    score(bm25_run, data_dir)
+    assert json.loads((bm25_run / "summary.json").read_text(encoding="utf-8"))["warnings"] == []
+
+
 def test_a_closed_book_run_above_15_percent_on_dev_prints_the_memorization_warning(closed_book_run, data_dir, capsys):
     score(closed_book_run, data_dir)
 
@@ -324,7 +409,7 @@ B_SWAPPED = SWAPPED | {
     "paper_id": "gold_b",
     "question": "What is the elongation of AlCoCrFeNi after casting?",
 }
-CI_METRICS = ["accuracy", "hit@10", "wrong_state_rate", "abstention_accuracy", "citation_ok_rate"]
+CI_METRICS = ["accuracy", "hit@10", "value@10", "wrong_state_rate", "abstention_accuracy", "citation_ok_rate"]
 
 
 @pytest.fixture

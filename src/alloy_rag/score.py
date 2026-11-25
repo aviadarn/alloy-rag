@@ -53,6 +53,9 @@ RUN_METRICS = [
     "hit@1",
     "hit@5",
     "hit@10",
+    "value@1",
+    "value@5",
+    "value@10",
     "accuracy",
     "wrong_state_rate",
     "citation_ok_rate",
@@ -65,11 +68,21 @@ RUN_METRICS = [
     "unit_assumed",
     "unit_errors",
 ]
-SOURCE_TYPE_METRICS = ["n", "gold_chunk_found_rate", "hit@1", "hit@5", "hit@10", "accuracy", "wrong_state_rate"]
+SOURCE_TYPE_METRICS = [
+    "n",
+    "gold_chunk_found_rate",
+    "hit@1",
+    "hit@5",
+    "hit@10",
+    "value@10",
+    "accuracy",
+    "wrong_state_rate",
+]
 # The --compare columns between "run, retriever, k" and "cost $": (header, metric in the split's summary).
 COMPARE_COLUMNS = [
     ("n", "n"),
     ("hit@10", "hit@10"),
+    ("value@10", "value@10"),
     ("accuracy", "accuracy"),
     ("wrong_state", "wrong_state_rate"),
     ("wrong_other_paper", "wrong_other_paper_rate"),
@@ -77,7 +90,7 @@ COMPARE_COLUMNS = [
     ("abstention_accuracy", "abstention_accuracy"),
 ]
 # D19: the headline metrics that get 95 % intervals and paired comparisons, in print order.
-CI_METRICS = ["accuracy", "hit@10", "wrong_state_rate", "abstention_accuracy", "citation_ok_rate"]
+CI_METRICS = ["accuracy", "hit@10", "value@10", "wrong_state_rate", "abstention_accuracy", "citation_ok_rate"]
 # D19: 2000 resamples from a fixed seed, so scoring the same run again gives the same intervals.
 BOOTSTRAP_B = 2000
 BOOTSTRAP_SEED = 0
@@ -98,6 +111,10 @@ AA_FREE_ARGS = {"run_id", "runs_dir", "data", "cache_dir"}
 AA_MIN_SHARED = 0.9
 # The primary metric. --paired describes leave-one-paper-out for it alone.
 PRIMARY_METRIC = "accuracy"
+# The rows that do not rank chunks, so hit@k and value@k measure nothing for them. A closed-book run retrieves
+# nothing. The oracle gives exactly the gold chunks, so its hit@k is 100 % by construction. The whole paper gives
+# every chunk of the gold paper, so it holds every value the paper writes.
+UNRANKED_RETRIEVERS = ("none", "oracle", "whole_paper")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -150,8 +167,8 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
     chunks = load_corpus(data_dir, config["args"].get("chunking", "section"))
     chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
     by_paper = chunks_by_paper(chunks)
-    # A closed-book run retrieves nothing, so none of its hit@k can be measured.
-    run_k = 0 if run_retriever(config) == "none" else config["args"]["k"]
+    # A run_k of 0 makes hit@k and value@k null for every k.
+    run_k = 0 if run_retriever(config) in UNRANKED_RETRIEVERS else config["args"]["k"]
     scored = []
     for line in answers:
         question = questions[line["qid"]]
@@ -161,6 +178,12 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
     summary = run_summary(run_dir, config, scored, {qid: question["paper_id"] for qid, question in questions.items()})
     if config.get("data_sha256") != data_fingerprint(data_dir):
         summary["warnings"].append(f"the data files changed since run {summary['run']}: scores may not match it")
+    run_chunks = config.get("corpus", {}).get("chunks")
+    if run_chunks is not None and run_chunks != len(chunks):
+        summary["warnings"].append(
+            f"run {summary['run']} retrieved from {run_chunks} chunks, but the corpus loaded now has {len(chunks)}: "
+            "chunk ids may name other text"
+        )
     _write_lines(scored, run_dir / "scores.jsonl")
     _write_json(summary, run_dir / "summary.json")
     return summary
@@ -194,7 +217,7 @@ def run_summary(run_dir: Path, config: dict, scored: list[dict], paper_of: dict[
         "by_source_type": summarize_by_source_type(scored),
     }
     warning = closed_book_warning(summary)
-    summary["warnings"] = [warning] if warning else []
+    summary["warnings"] = ([warning] if warning else []) + comparison_row_warnings(config, retriever, headline)
     return summary
 
 
@@ -221,6 +244,31 @@ def closed_book_warning(summary: dict) -> str | None:
     if accuracy <= CLOSED_BOOK_GATE:
         return None
     return f"closed-book accuracy {accuracy:.1%} > {CLOSED_BOOK_GATE:.0%}: check memorization before trusting retrieval rows"
+
+
+def comparison_row_warnings(config: dict, retriever: str, headline: list[dict]) -> list[str]:
+    """Warnings for two comparison rows whose numbers do not cover the same questions as the other rows.
+
+    The oracle answers only the questions with a located gold chunk, so its accuracy has a smaller denominator. In a
+    fixed-window run, the table rule almost never locates a gold chunk, so hit@k covers few questions; value@10
+    reads numbers instead, and works the same for both chunkings.
+    """
+    answerable = [row for row in headline if row["answerable"]]
+    warnings = []
+    if retriever == "oracle":
+        skipped = config.get("oracle_skipped")
+        note = "" if skipped is None else f" (skipped: {skipped}, listed in skipped.jsonl)"
+        warnings.append(
+            f"oracle accuracy covers {len(answerable)} located questions, not all answerable{note}; "
+            "compare with --paired"
+        )
+    if config["args"].get("chunking") == "fixed":
+        located = sum(row["gold_chunk_found"] for row in answerable)
+        warnings.append(
+            f"hit@k uses section-style gold location and covers only {located} of {len(answerable)} answerable "
+            "questions; compare chunkings with value@10"
+        )
+    return warnings
 
 
 # --- Intervals, paired comparisons and the A/A noise floor (D19, D20) ---

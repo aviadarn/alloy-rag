@@ -313,13 +313,27 @@ chunked the way the run chunked it (`--chunking` in its `config.json`).
 - **Closed-book gate (D12).** If the closed-book row is right on more than 15 % of the answerable dev questions, the
   scorer prints a loud warning: the model may have memorized the papers, and then the retrieval rows prove little.
   If the run has no dev headline rows, it prints "closed-book gate: no dev headline rows" instead.
-- **hit@k of the reference rows.** hit@k measures a ranking, and the oracle and whole-paper rows do not rank. The
-  oracle's hit@k is 100 % by construction. The whole-paper row lists the paper in document order, so its hit@10
-  only says whether the gold chunk is among the first 10 chunks of the paper. Read their accuracy instead.
+- **value@k (a second retrieval metric).** Among the first k retrieved chunks that come from the gold paper, does
+  at least one write the gold value as a number? The numbers are read the way the citation check reads them, and
+  compared with the D10 tolerance. It is over the answerable questions that are not figure-only, for every row,
+  and null for the closed-book row. It needs no located gold chunk, so it works the same for section chunks and
+  fixed windows. It is a proxy, with three known errors:
+  - it counts a hit when the gold paper writes the same number for something else;
+  - it misses a value that the paper writes in another unit than the gold unit (1.2 GPa for a gold 1200 MPa);
+  - a larger chunk holds more numbers, so it has more chances to hold the value by accident.
+- **The reference rows have no hit@k and no value@k.** hit@k and value@k measure a ranking, and the oracle and
+  whole-paper rows do not rank. The oracle's hit@k would be 100 % by construction, and the whole paper holds every
+  value the paper writes. So both are null for these rows, as for the closed-book row. Read their accuracy instead.
+- **The oracle's denominator.** The oracle answers only the questions with a located gold chunk, so its accuracy
+  covers fewer questions than the other rows. The scorer prints a warning that says how many, and the number of
+  skipped questions from `config.json`. Compare the oracle with another row by `--paired`.
 - **Gold chunks among fixed windows.** The gold chunks are located with the same rules for both chunkings. The
   table rule needs a chunk that starts with its caption (`Table 2.`), and a fixed window almost never does. So in a
   fixed-window run almost no table question has a located gold chunk, and its hit@k is over the quote and section
-  questions only. Compare the fixed row with the section rows by accuracy, not by hit@k.
+  questions only. The scorer prints a warning with the count. Compare the fixed row with the section rows by
+  value@10 and by accuracy, not by hit@k.
+- **Corpus check.** The scorer warns when the corpus it loads has another number of chunks than the run recorded in
+  `config.json`: the chunk ids of the run may then name other text.
 
 ### Error bars and comparisons: `--ci`, `--paired`, `--aa`
 
@@ -330,7 +344,7 @@ uv run python -m alloy_rag.score --aa runs/test-hybrid runs/test-hybrid-2 --data
 uv run python -m alloy_rag.score --paired runs/test-bm25 runs/test-hybrid --aa runs/test-hybrid runs/test-hybrid-2 --data data
 ```
 
-- **Intervals (D19).** `--run` also writes 95 % intervals for accuracy, hit@10, wrong_state_rate,
+- **Intervals (D19).** `--run` also writes 95 % intervals for accuracy, hit@10, value@10, wrong_state_rate,
   abstention_accuracy and citation_ok_rate into `summary.json`. `ci_paper` resamples whole papers (2000 resamples,
   seed 0) and is the headline. `ci_question` resamples single questions and is only there for comparison: questions
   from one paper are correlated, so it is too narrow. `--compare --ci` prints each metric as `50.0% [31.2, 68.8]`.
