@@ -3,9 +3,13 @@
     uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--retriever bm25] [--llm]
         [--effort low] [--chunking section] [--dense-weight 1] [--contexts PATH] [--run-id NAME]
 
-The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank and none. none retrieves nothing, which is
-the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless --cache-dir says
-otherwise. --dense-weight is the weight of dense in the hybrid's fusion (BM25 has weight 1).
+The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank, none and agent. none retrieves nothing,
+which is the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless
+--cache-dir says otherwise. --dense-weight is the weight of dense in the hybrid's fusion (BM25 has weight 1).
+
+agent is the exploratory agent row (agent.py): the answer model searches the hybrid index up to 5 times, then
+answers. It needs --llm, section chunks and no --contexts. Its retrieved_chunk_ids are the union of its searches, and
+its timing.jsonl seconds cover the whole question, model turns included.
 
 Two reference rows are not real systems. oracle gives each question exactly its gold chunks and skips a question
 with none. whole_paper gives each question every chunk of its gold paper, and caches the paper in the prompt. Both
@@ -31,6 +35,7 @@ from pathlib import Path
 
 import anthropic
 
+from alloy_rag.agent import agent_settings, run_agent
 from alloy_rag.answer import MODEL, USD_PER_MILLION_TOKENS, answer_question
 from alloy_rag.chunking import CHUNKING_STRATEGIES, Chunk, corpus_hash, load_corpus
 from alloy_rag.contextualize import load_contexts, matching_contexts, with_contexts
@@ -52,9 +57,9 @@ SETTINGS_THAT_CHANGE_ANSWERS = (
 )
 # Only these modules decide what a question's answer line contains: the chunks, the retrievers, the gold chunk
 # locator (the oracle row's retriever), the tokenizer (and data/compositions.py, which the tokenizer uses), the
-# prompt, the code that reads and applies the contexts, and this file. The scorer, the unit code and the wording code
-# run after the answers are saved. Editing them must not block resuming a paid run, which would pay again. Paths are
-# relative to src/alloy_rag.
+# prompt, the code that reads and applies the contexts, the agent loop, and this file. The scorer, the unit code and
+# the wording code run after the answers are saved. Editing them must not block resuming a paid run, which would pay
+# again. Paths are relative to src/alloy_rag.
 CODE_FILES_THAT_CHANGE_ANSWERS = (
     "answer.py",
     "retrieval.py",
@@ -62,6 +67,7 @@ CODE_FILES_THAT_CHANGE_ANSWERS = (
     "gold_chunks.py",
     "contextualize.py",
     "tokenize.py",
+    "agent.py",
     "run_slice.py",
     "data/compositions.py",
 )
@@ -82,7 +88,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--split", choices=["dev", "test"], default="dev")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions of the split")
     parser.add_argument("--k", type=int, default=10, help="chunks retrieved per question")
-    parser.add_argument("--retriever", choices=RETRIEVER_NAMES, default="bm25", help="none means closed book")
+    parser.add_argument(
+        "--retriever", choices=[*RETRIEVER_NAMES, "agent"], default="bm25", help="none means closed book"
+    )
     parser.add_argument("--chunking", choices=CHUNKING_STRATEGIES, default="section", help="fixed: 300-token windows")
     parser.add_argument("--dense-weight", type=float, default=1.0, help="weight of dense in the hybrid's fusion")
     parser.add_argument("--contexts", type=Path, default=None, help="a contexts file from contextualize.py")
@@ -109,6 +117,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             "--retriever whole_paper needs --chunking section: the windows hold the same text, with their overlaps "
             "repeated"
         )
+    if args.retriever == "agent":
+        # The agent row asks whether searching again beats one hybrid search, so it searches exactly the hybrid row's
+        # index: section chunks, no contexts and the plain weight (--dense-weight is refused just below).
+        if not args.llm:
+            parser.error(
+                "--retriever agent needs --llm: the agent is the answer model searching, so nothing runs without it"
+            )
+        if args.chunking != "section":
+            parser.error("--retriever agent needs --chunking section: it searches the same chunks as the hybrid row")
+        if args.contexts:
+            parser.error("--retriever agent does not take --contexts: it searches the same chunks as the hybrid row")
     if args.dense_weight != 1.0 and args.retriever not in ("hybrid", "hybrid_rerank"):
         # Only the hybrid fuses two lists (hybrid_rerank fuses them before it re-ranks), so the weight would do nothing.
         parser.error("--dense-weight goes with --retriever hybrid or hybrid_rerank: no other retriever fuses lists")
@@ -144,9 +163,9 @@ def run(args: argparse.Namespace, client=None) -> dict:
 
     started = time.perf_counter()
     cache_dir = args.cache_dir or args.data / "cache" / "embeddings"
-    retriever = make_retriever(
-        args.retriever, chunks, cache_dir=cache_dir, device=args.device, dense_weight=args.dense_weight
-    )
+    # The agent searches with the plain hybrid retriever, the same one as the hybrid row (D25).
+    index = "hybrid" if args.retriever == "agent" else args.retriever
+    retriever = make_retriever(index, chunks, cache_dir=cache_dir, device=args.device, dense_weight=args.dense_weight)
     build_seconds = time.perf_counter() - started
     if not config_path.exists():  # a resume keeps the config of the run it continues
         # The config is written after the retriever is built, because the truncation count comes from it.
@@ -160,23 +179,29 @@ def run(args: argparse.Namespace, client=None) -> dict:
     cache_excerpts = args.retriever == "whole_paper"  # D17: the whole-paper row caches the paper in the prompt
     skipped_path = run_dir / "skipped.jsonl"
     skipped = {line["qid"] for line in _read_lines(skipped_path)}
+    chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
     for record in questions:
         if record["qid"] in finished:
             continue
         started = time.perf_counter()
-        results = retrieve(record, retriever, args.k)
-        retrieval_seconds = time.perf_counter() - started
-        if args.retriever == "oracle" and not results:
-            # No gold chunk was located, so there is no ceiling to measure: no API call and no answer line. The qid is
-            # listed, so a reader sees that the oracle's accuracy covers fewer questions than the other rows. A resume
-            # tries the question again and skips it again, so the list keeps each qid once.
-            if record["qid"] not in skipped:
-                _append_line({"qid": record["qid"], "reason": "no located gold chunk"}, skipped_path)
-                skipped.add(record["qid"])
-            continue
-        line = question_line(record, results, answer_client, args.effort, cache_excerpts)
+        if args.retriever == "agent":
+            # The agent searches while it answers, so its seconds cover the whole question, model turns included.
+            line = agent_line(record, retriever, client, args.effort, args.k, chunks_by_id)
+            seconds = time.perf_counter() - started
+        else:
+            results = retrieve(record, retriever, args.k)
+            seconds = time.perf_counter() - started
+            if args.retriever == "oracle" and not results:
+                # No gold chunk was located, so there is no ceiling to measure: no API call and no answer line. The
+                # qid is listed, so a reader sees that the oracle's accuracy covers fewer questions than the other
+                # rows. A resume tries the question again and skips it again, so the list keeps each qid once.
+                if record["qid"] not in skipped:
+                    _append_line({"qid": record["qid"], "reason": "no located gold chunk"}, skipped_path)
+                    skipped.add(record["qid"])
+                continue
+            line = question_line(record, results, answer_client, args.effort, cache_excerpts)
         _append_line(line, answers_path)
-        _append_line({"qid": record["qid"], "seconds": round(retrieval_seconds, 4)}, timing_path)
+        _append_line({"qid": record["qid"], "seconds": round(seconds, 4)}, timing_path)
 
     if args.retriever == "oracle":
         # The count goes into the config too, so the scorer can print it next to the oracle's accuracy.
@@ -249,6 +274,26 @@ def question_line(
     return line
 
 
+def agent_line(record: dict, retriever: Retriever, client, effort: str, k: int, chunks_by_id: dict[str, Chunk]) -> dict:
+    """The answers.jsonl line of one question for the agent row: what its searches returned, and its answer.
+
+    Only the question text goes to the agent. The gold value in the record never does. retrieved_chunk_ids is the
+    union of the agent's searches, each id once, in the order they first came back. The scorer reads its first k
+    for hit@k and value@k, as for any row, and gold_paper_chunks counts the same first k. But the union is not one
+    ranking: a chunk from the first search comes before a better one from the third. There are no retrieved_scores,
+    because the scores of different searches cannot be compared.
+    """
+    result = run_agent(client, record["question"], retriever, effort)
+    top_k = result["retrieved_chunk_ids"][:k]
+    line = {
+        "qid": record["qid"],
+        "paper_id": record["paper_id"],
+        "retrieved_chunk_ids": result["retrieved_chunk_ids"],
+        "gold_paper_chunks": sum(chunks_by_id[chunk_id].paper_id == record["paper_id"] for chunk_id in top_k),
+    }
+    return line | result
+
+
 def cost_summary(lines: list[dict]) -> dict:
     """Sum each kind of token over every answered question, and price them with USD_PER_MILLION_TOKENS.
 
@@ -264,9 +309,11 @@ def summarize(lines: list[dict], cost: dict, seconds: dict[str, float]) -> dict:
     """How often retrieval reached the gold paper, how fast it was, how many answers failed, and what it cost.
 
     `seconds` is the retrieval time of each qid from timing.jsonl. A question with no entry is left out of the mean.
+    mean_searches is the agent row's mean number of searches per question, and None for the other rows.
     """
     n = len(lines)
     timed = [seconds[line["qid"]] for line in lines if line["qid"] in seconds]
+    searches = [line["n_searches"] for line in lines if "n_searches" in line]
     return {
         "questions": n,
         "mean_gold_chunks": sum(line["gold_paper_chunks"] for line in lines) / n if n else 0.0,
@@ -274,6 +321,7 @@ def summarize(lines: list[dict], cost: dict, seconds: dict[str, float]) -> dict:
         "refusals": sum(line.get("stop_reason") == "refusal" for line in lines),
         "errors": sum(line.get("error") is not None for line in lines),
         "seconds_per_query": sum(timed) / len(timed) if timed else 0.0,
+        "mean_searches": sum(searches) / len(searches) if searches else None,
         "cost": cost,
     }
 
@@ -291,6 +339,8 @@ def format_summary(summary: dict, args: argparse.Namespace) -> str:
         lines.append(f"questions skipped, with no located gold chunk: {summary['skipped']}")
     if args.llm:
         lines.append(f"refusals: {summary['refusals']}, errors: {summary['errors']}")
+    if summary["mean_searches"] is not None:
+        lines.append(f"searches per question: {summary['mean_searches']:.2f} on average")
     tokens = (
         f"{cost['input_tokens']} input, {cost['output_tokens']} output, "
         f"{cost['cache_creation_input_tokens']} cache write, {cost['cache_read_input_tokens']} cache read tokens"
@@ -316,6 +366,7 @@ def _config(args: argparse.Namespace, chunks: list[Chunk], contexts: dict | None
         "model": MODEL if args.llm else None,
         "device": args.device,
         "contexts": contexts,
+        "agent": agent_settings() if args.retriever == "agent" else None,
     }
 
 
@@ -343,6 +394,9 @@ def _check_same_settings(config_path: Path, config: dict) -> None:
     # The contexts are compared by the hash of their file, not by its path. A run without contexts has none.
     if (old.get("contexts") or {}).get("sha256") != (config["contexts"] or {}).get("sha256"):
         changed.append("contexts")
+    # The agent's limits. A run made before the agent row has none, like every row that is not the agent.
+    if old.get("agent") != config["agent"]:
+        changed.append("agent settings")
     if changed:
         raise SystemExit(f"run {config['args']['run_id']} exists with other {', '.join(changed)}; use a new --run-id")
 
