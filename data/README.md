@@ -410,6 +410,42 @@ that moved between types. It writes nothing.
 - **Closed book.** Nothing is retrieved, so the rules that need the gold value in a retrieved chunk cannot apply. A
   wrong value that no earlier rule explains is `search_missed_unlocated`.
 
+### Looking inside a run: `inspect`
+
+```
+uv run python -m alloy_rag.inspect --run runs/dev-hybrid --data data --qid q0009 --deep
+uv run python -m alloy_rag.inspect --run runs/dev-hybrid --data data --failures --deep
+uv run python -m alloy_rag.inspect --run runs/dev-hybrid --data data --html [PATH] [--all] [--deep]
+```
+
+A tool for tuning search on dev. It shows what search returned for each question, where the gold chunk really
+ranked, and why fusion lost it. It only reads the run folder and rebuilds retrieval on this machine, so it changes
+no result and makes no API call.
+
+- **The question view (`--qid`).** The question, the gold value and the gold chunks, the answer and the scorer's
+  verdict. Then each retrieved chunk with its rank, score, section and first words, marked `GOLD`, `has_value` (its
+  text writes the gold value, read the way value@k reads it), `cited` and `same paper`. Then each gold chunk, with
+  the chunks just before and after it and whether they were retrieved. For a run whose search uses BM25 (bm25,
+  hybrid, hybrid_rerank), it lists the question's tokens that the gold chunk shares and those it lacks.
+- **The deep rank (`--deep`).** It rebuilds the run's retriever from its `config.json` (retriever, chunking, dense
+  weight, contexts) and searches the question again, 200 deep. A hybrid run shows each list and their fusion, such
+  as `BM25 >200, dense #3, fused #26`, and how the fused score was made:
+  `fused score 0.01587 = 1/(60+3); the fused #10 scored 0.02438`. It also says when the rebuilt top k differs from
+  the run's stored top k, because then the ranks may not be the run's. Dense reads the cached embeddings
+  (`--cache-dir`, default `data/cache/embeddings`), or computes them on the CPU and caches them. When the run used
+  a contexts file that is not here, the deep rank is skipped with a note; `--contexts PATH` points to a moved file.
+- **Failures (`--failures`).** One summary line, then the view, for each failed headline question: answerable and
+  not correct, or unanswerable and not abstained. Figure-only questions are left out. With `--deep`, a last summary
+  line counts the failures by the best gold chunk's rank: top k, 11-20, 21-50, and beyond. The verdicts come from
+  `scores.jsonl` when the run was scored. In a search-only run, a failure is a question whose located gold chunk is
+  not in the top k.
+- **The HTML page (`--html`).** One self-contained local page, with the full text of every chunk in collapsible
+  blocks, the gold chunks highlighted and the gold value marked. It shows the failures, every question with
+  `--all`, or one question with `--qid`. The default path is `runs/<run_id>/inspect.html`. It holds paper text, so
+  keep it local and never publish it. `runs/` is gitignored.
+- **Test split.** On a test run, every output starts with "TEST SPLIT — look, do not tune (see
+  analysis/PREREGISTRATION.md)".
+
 ### API key and cost
 
 `--llm` needs `ANTHROPIC_API_KEY` in the environment, or a login with `ant auth login`. A wrong key stops the run
