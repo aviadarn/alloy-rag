@@ -282,6 +282,54 @@ def test_rrf_ties_are_ordered_by_chunk_id_whatever_the_input_order():
     assert forward == backward
 
 
+def old_rrf(retrievers: list, query: str, k: int, depth: int = 100, k_rrf: int = 60) -> list[tuple[Chunk, float]]:
+    """HybridRetriever.search as it was before weights (commit eb806a0), kept here to pin the plain hybrid."""
+    scores: dict[str, float] = {}
+    chunks: dict[str, Chunk] = {}
+    for retriever in retrievers:
+        for rank, (found, _score) in enumerate(retriever.search(query, depth), start=1):
+            scores[found.chunk_id] = scores.get(found.chunk_id, 0.0) + 1 / (k_rrf + rank)
+            chunks[found.chunk_id] = found
+    ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
+    return [(chunks[chunk_id], scores[chunk_id]) for chunk_id in ranked[:k]]
+
+
+def test_weighted_rrf_scores_match_the_formula_worked_by_hand():
+    # List 1 (weight 1) ranks a, b. List 2 (weight 2) ranks d, b. With k_rrf = 60:
+    # a = 1/61        = 0.016393442622951  (in list 1 only)
+    # b = 1/62 + 2/62 = 0.048387096774194
+    # d = 2/61        = 0.032786885245902  (in list 2 only)
+    # With equal weights a and d would tie at 1/61, and a would come first by chunk_id. Weight 2 puts d ahead.
+    hybrid = HybridRetriever([FixedRetriever([A, B]), FixedRetriever([D, B])], weights=[1, 2])
+    results = hybrid.search("any", k=10)
+
+    assert [c.chunk_id for c, _ in results] == ["b::0000", "d::0000", "a::0000"]
+    expected = [0.048387096774194, 0.032786885245902, 0.016393442622951]
+    for (_, score), value in zip(results, expected):
+        assert score == pytest.approx(value, abs=1e-12)
+
+
+def test_weights_of_one_give_exactly_the_old_hybrid():
+    # A real BM25 and a fake dense retriever over the same chunks, so the two lists disagree on many ranks.
+    chunks = [chunk(f"p{n}::0000", f"alloy sample {n} hardness {n % 3}") for n in range(30)]
+    retrievers = [BM25Retriever(chunks), DenseRetriever(chunks, encoder=FakeEncoder())]
+    for query in ("alloy hardness 2", "sample 7", "hardness"):
+        expected = old_rrf(retrievers, query, k=20)
+        assert HybridRetriever(retrievers, weights=[1.0, 1.0]).search(query, k=20) == expected
+        assert HybridRetriever(retrievers).search(query, k=20) == expected  # no weights means 1 each
+
+
+def test_hybrid_needs_one_weight_per_retriever():
+    with pytest.raises(ValueError, match="2 retrievers and 1 weights"):
+        HybridRetriever([FixedRetriever([A]), FixedRetriever([B])], weights=[1.0])
+
+
+def test_make_retriever_gives_bm25_weight_1_and_dense_the_dense_weight(fake_models, tmp_path):
+    assert make_retriever("hybrid", NUMBERED, cache_dir=tmp_path).weights == [1.0, 1.0]
+    assert make_retriever("hybrid", NUMBERED, cache_dir=tmp_path, dense_weight=2.0).weights == [1.0, 2.0]
+    assert make_retriever("hybrid_rerank", NUMBERED, cache_dir=tmp_path, dense_weight=3.0).base.weights == [1.0, 3.0]
+
+
 # --- re-ranking ---
 
 

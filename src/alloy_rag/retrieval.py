@@ -143,30 +143,40 @@ class DenseRetriever:
 
 
 class HybridRetriever:
-    """Merge several ranked lists with reciprocal rank fusion (RRF). Only ranks are used, never the raw scores.
+    """Merge several ranked lists with weighted reciprocal rank fusion (RRF). Only ranks are used, never raw scores.
 
     Each retriever returns its top `depth` chunks for the query. A chunk d then scores
 
-        RRF(d) = sum over the lists that contain d of  1 / (k_rrf + rank of d in that list)
+        RRF(d) = sum over the lists i that contain d of  w_i / (k_rrf + rank of d in list i)
 
-    where the rank starts at 1. A list that does not contain d adds nothing, so a chunk found by one retriever
-    still scores. k_rrf = 60 is the value from the original RRF paper (Cormack et al., 2009). It keeps one first
-    place from outweighing several good places. BM25 and dense scores are on different scales, and fusing ranks
-    avoids having to calibrate them against each other.
+    where the rank starts at 1 and w_i is the weight of list i (1 for every list unless weights are given, which is
+    plain RRF). A list that does not contain d adds nothing, so a chunk found by one retriever still scores.
+    k_rrf = 60 is the value from the original RRF paper (Cormack et al., 2009). It keeps one first place from
+    outweighing several good places. BM25 and dense scores are on different scales, and fusing ranks avoids having
+    to calibrate them against each other.
+
+    Why weights: with equal weights, a chunk that only one list finds scores at most 1/61, while a chunk that both
+    lists rank lower can beat it. On dev, dense alone found the e16020870 Table 3 chunk for 12 of 17 questions and
+    BM25 never did, so plain RRF lost it every time. A dense weight above 1 lets a strong dense-only find survive.
     """
 
-    def __init__(self, retrievers: list[Retriever], depth: int = 100, k_rrf: int = 60):
+    def __init__(
+        self, retrievers: list[Retriever], depth: int = 100, k_rrf: int = 60, weights: list[float] | None = None
+    ):
         self.retrievers = list(retrievers)
         self.depth = depth
         self.k_rrf = k_rrf
+        self.weights = [1.0] * len(self.retrievers) if weights is None else [float(w) for w in weights]
+        if len(self.weights) != len(self.retrievers):
+            raise ValueError(f"{len(self.retrievers)} retrievers and {len(self.weights)} weights; give one each")
 
     def search(self, query: str, k: int) -> list[tuple[Chunk, float]]:
         """The k chunks with the highest fused score, best first. Equal scores are ordered by chunk_id."""
         scores: dict[str, float] = defaultdict(float)
         chunks: dict[str, Chunk] = {}
-        for retriever in self.retrievers:
+        for retriever, weight in zip(self.retrievers, self.weights):
             for rank, (chunk, _score) in enumerate(retriever.search(query, self.depth), start=1):
-                scores[chunk.chunk_id] += 1 / (self.k_rrf + rank)
+                scores[chunk.chunk_id] += weight / (self.k_rrf + rank)
                 chunks[chunk.chunk_id] = chunk
         ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
         return [(chunks[chunk_id], scores[chunk_id]) for chunk_id in ranked[:k]]
@@ -210,20 +220,25 @@ class NullRetriever:
         return []
 
 
-def make_retriever(name: str, chunks: list[Chunk], *, cache_dir: Path | None, device: str = "cpu") -> Retriever:
+def make_retriever(
+    name: str, chunks: list[Chunk], *, cache_dir: Path | None, device: str = "cpu", dense_weight: float = 1.0
+) -> Retriever:
     """Build the retriever called `name`, one of RETRIEVER_NAMES, over the chunks.
 
-    hybrid fuses BM25 and dense (top 100 of each, k_rrf = 60). hybrid_rerank re-ranks the hybrid's top 30.
-    cache_dir holds the chunk embeddings of the dense models.
+    hybrid fuses BM25 (weight 1) and dense (weight dense_weight), top 100 of each, k_rrf = 60. A dense_weight of 1
+    is plain RRF. hybrid_rerank re-ranks the hybrid's top 30. cache_dir holds the chunk embeddings of the dense
+    models.
     """
     if name == "bm25":
         return BM25Retriever(chunks)
     if name == "dense":
         return DenseRetriever(chunks, cache_dir=cache_dir, device=device)
     if name == "hybrid":
-        return HybridRetriever([BM25Retriever(chunks), DenseRetriever(chunks, cache_dir=cache_dir, device=device)])
+        dense = DenseRetriever(chunks, cache_dir=cache_dir, device=device)
+        return HybridRetriever([BM25Retriever(chunks), dense], weights=[1.0, dense_weight])
     if name == "hybrid_rerank":
-        return RerankRetriever(make_retriever("hybrid", chunks, cache_dir=cache_dir, device=device), device=device)
+        hybrid = make_retriever("hybrid", chunks, cache_dir=cache_dir, device=device, dense_weight=dense_weight)
+        return RerankRetriever(hybrid, device=device)
     if name == "none":
         return NullRetriever()
     raise ValueError(f"unknown retriever {name!r}; choose one of {', '.join(RETRIEVER_NAMES)}")
