@@ -1,4 +1,5 @@
 import json
+import subprocess
 import zlib
 from collections import defaultdict
 from pathlib import Path
@@ -11,6 +12,7 @@ from alloy_rag.chunking import load_corpus
 from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
 from alloy_rag.inspect import (
     TEST_BANNER,
+    commit_warning,
     failed_qids,
     has_gold_value,
     load_inspection,
@@ -428,3 +430,30 @@ def test_the_html_escapes_paper_text(data_dir, tmp_path):
     main(["--run", str(make_run(data_dir, "bm25")), "--data", str(data_dir), "--html", str(page)])
     html = page.read_text(encoding="utf-8")
     assert "&lt;b&gt;bold&lt;/b&gt; &amp; more" in html and "<b>bold</b>" not in html
+
+
+def git_repo(folder: Path) -> Path:
+    """A new git work tree that ignores runs/, as this repository does."""
+    folder.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    (folder / ".gitignore").write_text("runs/\n", encoding="utf-8")
+    return folder
+
+
+def test_an_html_page_that_git_could_commit_gets_a_loud_warning(data_dir, tmp_path, capsys):
+    page = git_repo(tmp_path / "repo") / "page.html"
+    main(["--run", str(make_run(data_dir, "bm25")), "--data", str(data_dir), "--html", str(page)])
+    out = capsys.readouterr().out
+    assert f"!!! WARNING: {page} is inside a git work tree and git does not ignore it." in out
+    assert "paper text" in out and "never commit it" in out
+
+
+def test_an_html_page_under_an_ignored_folder_or_outside_git_gets_no_warning(tmp_path):
+    repo = git_repo(tmp_path / "repo")
+    ignored = repo / "runs" / "dev-hybrid" / "inspect.html"
+    ignored.parent.mkdir(parents=True)
+    assert commit_warning(ignored) is None
+    outside = tmp_path / "elsewhere" / "page.html"
+    outside.parent.mkdir()
+    assert commit_warning(outside) is None
+    assert commit_warning(repo / "page.html") is not None

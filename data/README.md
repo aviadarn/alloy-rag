@@ -469,6 +469,10 @@ no result and makes no API call.
   the run's stored top k, because then the ranks may not be the run's. Dense reads the cached embeddings
   (`--cache-dir`, default `data/cache/embeddings`), or computes them on the CPU and caches them. When the run used
   a contexts file that is not here, the deep rank is skipped with a note; `--contexts PATH` points to a moved file.
+  - `--deep` loads the embedding model. That may contact the Hugging Face Hub to check the model, unless
+    `HF_HUB_OFFLINE=1` is set. It is no API call, but it is network traffic.
+  - The first `--deep` run with an empty cache embeds the whole corpus, which takes about 3–4 minutes on the CPU.
+    Later runs read the cache.
 - **Failures (`--failures`).** One summary line, then the view, for each failed headline question: answerable and
   not correct, or unanswerable and not abstained. Figure-only questions are left out. With `--deep`, a last summary
   line counts the failures by the best gold chunk's rank: top k, 11-20, 21-50, and beyond. The verdicts come from
@@ -477,7 +481,8 @@ no result and makes no API call.
 - **The HTML page (`--html`).** One self-contained local page, with the full text of every chunk in collapsible
   blocks, the gold chunks highlighted and the gold value marked. It shows the failures, every question with
   `--all`, or one question with `--qid`. The default path is `runs/<run_id>/inspect.html`. It holds paper text, so
-  keep it local and never publish it. `runs/` is gitignored.
+  keep it local and never publish it. `runs/` is gitignored. When the page is inside the git work tree and git does
+  not ignore it (`git check-ignore`), the tool prints a loud warning: never commit it.
 - **Test split.** On a test run, every output starts with "TEST SPLIT — look, do not tune (see
   analysis/PREREGISTRATION.md)".
 

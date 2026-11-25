@@ -16,7 +16,8 @@ also lists the question's tokens that the gold chunk shares and those it lacks.
 --deep rebuilds the run's retriever from its config.json and searches the question again, 200 deep, to find where
 the gold chunk really ranked. A hybrid run shows its two lists and their fusion, such as "BM25 #87, dense #9,
 fused #14", and how the fused score was made. Dense reads the cached chunk embeddings (--cache-dir, default
-<data>/cache/embeddings) or computes them on the CPU, and writes them to that cache.
+<data>/cache/embeddings) or computes them on the CPU, and writes them to that cache. Loading the embedding model may
+contact the Hugging Face Hub, unless HF_HUB_OFFLINE=1 is set.
 
 --failures prints one summary line for each failed headline question, then the view of each. A question fails when
 it is answerable and the answer is not correct, or unanswerable and the answer did not abstain. Figure-only
@@ -25,6 +26,7 @@ answers, so there a question fails when its located gold chunk is not in the top
 
 --html writes the views into one local HTML page, with the full text of every chunk in collapsible blocks. The
 default path is runs/<run_id>/inspect.html. The page holds paper text, so it stays local and is never committed.
+When the page is inside a git work tree and git does not ignore it, the tool prints a loud warning.
 It shows the failed questions, or every question with --all, or one question with --qid.
 
 A run on the test split gets a banner at the top of every output: look at it, but do not tune on it.
@@ -33,6 +35,7 @@ A run on the test split gets a banner at the top of every output: look at it, bu
 import argparse
 import html
 import json
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,11 +82,35 @@ def main(argv: list[str] | None = None) -> None:
         path.write_text(render_html(inspection, views), encoding="utf-8")
         lines += summary_lines(inspection, views)
         lines.append(f"wrote {path} with {len(views)} questions. It holds paper text: keep it local.")
+        warning = commit_warning(path)
+        if warning:
+            lines.append(warning)
     else:
         if not args.qid:
             lines += [*summary_lines(inspection, views), ""]
         lines += [render_text(view) for view in views]
     print("\n".join(lines))
+
+
+def commit_warning(path: Path) -> str | None:
+    """A loud warning when git could commit the HTML page: it is inside a git work tree, and git does not ignore it.
+
+    The page holds the full text of copyrighted papers, so it must never be committed. `git check-ignore` exits with 0
+    when git ignores the path (runs/ is in .gitignore), with 1 when the path is in a work tree and not ignored, and
+    with 128 when it is not in a work tree at all. Only 1 gets the warning. The page's folder must exist.
+    """
+    try:
+        check = subprocess.run(
+            ["git", "-C", str(path.parent), "check-ignore", "-q", path.name], capture_output=True, check=False
+        )
+    except FileNotFoundError:  # git is not installed, so nothing can be committed
+        return None
+    if check.returncode != 1:
+        return None
+    return (
+        f"!!! WARNING: {path} is inside a git work tree and git does not ignore it. The page holds paper text: "
+        "never commit it. Write it under runs/, or outside the repository. !!!"
+    )
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
