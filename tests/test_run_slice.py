@@ -205,12 +205,18 @@ def test_a_rerun_with_another_retriever_is_refused(data_dir):
     "setting, first, second",
     [
         ("chunking", ["--chunking", "section"], ["--chunking", "fixed"]),
-        ("dense_weight", ["--dense-weight", "1"], ["--dense-weight", "2"]),
+        (
+            "dense_weight",
+            ["--retriever", "hybrid", "--dense-weight", "1"],
+            ["--retriever", "hybrid", "--dense-weight", "2"],
+        ),
         ("retriever", ["--retriever", "bm25"], ["--retriever", "oracle"]),
         ("retriever", ["--retriever", "oracle"], ["--retriever", "whole_paper"]),
     ],
 )
-def test_a_rerun_with_another_chunking_dense_weight_or_retriever_is_refused(data_dir, setting, first, second):
+def test_a_rerun_with_another_chunking_dense_weight_or_retriever_is_refused(
+    data_dir, fake_encoder, setting, first, second
+):
     run(parse_args(args_for(data_dir, "--run-id", "guarded", *first)))
     with pytest.raises(SystemExit, match=setting):
         run(parse_args(args_for(data_dir, "--run-id", "guarded", *second)))
@@ -432,6 +438,47 @@ def test_the_oracle_skips_a_question_with_no_gold_chunk_and_never_calls_the_mode
 
 def test_other_rows_skip_nothing(data_dir):
     assert run(parse_args(args_for(data_dir, "--run-id", "no-skip", "--retriever", "none")))["skipped"] == 0
+    run_dir = data_dir.parent / "runs" / "no-skip"
+    assert not (run_dir / "skipped.jsonl").exists()
+    assert "oracle_skipped" not in json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+
+
+def test_the_oracle_lists_its_skipped_questions_and_counts_them_in_the_config(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "oracle-list", "--retriever", "oracle")))
+    run_dir = data_dir.parent / "runs" / "oracle-list"
+    assert read_lines(run_dir / "skipped.jsonl") == [{"qid": "q2", "reason": "no located gold chunk"}]
+    assert json.loads((run_dir / "config.json").read_text(encoding="utf-8"))["oracle_skipped"] == 1
+
+    # A resume tries q2 again, skips it again, and does not list it twice.
+    summary = run(parse_args(args_for(data_dir, "--run-id", "oracle-list", "--retriever", "oracle")))
+    assert [line["qid"] for line in read_lines(run_dir / "skipped.jsonl")] == ["q2"]
+    assert summary["skipped"] == 1
+
+
+# --- flag combinations that would measure nothing or mislead ---
+
+
+@pytest.mark.parametrize("retriever", ["oracle", "whole_paper"])
+def test_a_reference_row_with_fixed_chunks_is_refused(data_dir, capsys, retriever):
+    with pytest.raises(SystemExit):
+        parse_args(args_for(data_dir, "--retriever", retriever, "--chunking", "fixed"))
+    assert f"--retriever {retriever} needs --chunking section" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("retriever", ["bm25", "dense", "none", "oracle", "whole_paper"])
+def test_a_dense_weight_without_a_hybrid_retriever_is_refused(data_dir, capsys, retriever):
+    with pytest.raises(SystemExit):
+        parse_args(args_for(data_dir, "--retriever", retriever, "--dense-weight", "2"))
+    assert "--dense-weight goes with --retriever hybrid or hybrid_rerank" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("retriever", ["hybrid", "hybrid_rerank"])
+def test_a_dense_weight_with_a_hybrid_retriever_is_accepted(data_dir, retriever):
+    assert parse_args(args_for(data_dir, "--retriever", retriever, "--dense-weight", "2")).dense_weight == 2.0
+
+
+def test_a_dense_weight_of_1_is_accepted_with_any_retriever(data_dir):
+    assert parse_args(args_for(data_dir, "--retriever", "bm25", "--dense-weight", "1")).dense_weight == 1.0
 
 
 def interleaved_questions(data_dir: Path) -> None:

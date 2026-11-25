@@ -8,15 +8,17 @@ the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/e
 otherwise. --dense-weight is the weight of dense in the hybrid's fusion (BM25 has weight 1).
 
 Two reference rows are not real systems. oracle gives each question exactly its gold chunks and skips a question
-with none. whole_paper gives each question every chunk of its gold paper, and caches the paper in the prompt.
+with none. whole_paper gives each question every chunk of its gold paper, and caches the paper in the prompt. Both
+need section chunks.
 --chunking fixed cuts the papers into fixed windows instead of section-aware chunks.
 --contexts PATH is the contextual retrieval row: it puts the context sentences that contextualize.py wrote into the
 chunks, before the retriever indexes them. The answer model sees them too.
 
-Writes runs/<run_id>/config.json, answers.jsonl (one line per question), timing.jsonl and cost.json. Each line is
-appended as soon as its question is done, so a crash keeps the finished work, and a rerun with the same run_id skips
-those questions. The retrieval seconds go in timing.jsonl and not in answers.jsonl, because answers.jsonl is
-committed and two identical runs must give the same lines, apart from the model's own output.
+Writes runs/<run_id>/config.json, answers.jsonl (one line per question), timing.jsonl and cost.json. The oracle also
+writes skipped.jsonl, the questions it skipped. Each line is appended as soon as its question is done, so a crash
+keeps the finished work, and a rerun with the same run_id skips those questions. The retrieval seconds go in
+timing.jsonl and not in answers.jsonl, because answers.jsonl is committed and two identical runs must give the same
+lines, apart from the model's own output.
 """
 
 import argparse
@@ -94,6 +96,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         # The contexts are keyed by section chunk id. Fixed windows reuse the same id format ("<paper>::0003"), so
         # the contexts would silently attach to the wrong windows.
         parser.error("--contexts needs --chunking section: the contexts belong to section chunks")
+    if args.retriever in ("oracle", "whole_paper") and args.chunking != "section":
+        # The gold chunks are located with section rules: a table chunk must start with its caption, which a window
+        # almost never does, so the oracle would skip almost every table question. The whole paper is the same text
+        # in either chunking, only with the window overlaps repeated.
+        parser.error(f"--retriever {args.retriever} needs --chunking section: it measures nothing new with windows")
+    if args.dense_weight != 1.0 and args.retriever not in ("hybrid", "hybrid_rerank"):
+        # Only the hybrid fuses two lists (hybrid_rerank fuses them before it re-ranks), so the weight would do nothing.
+        parser.error("--dense-weight goes with --retriever hybrid or hybrid_rerank: no other retriever fuses lists")
     return args
 
 
@@ -140,7 +150,8 @@ def run(args: argparse.Namespace, client=None) -> dict:
     finished = {line["qid"] for line in _read_lines(answers_path)}
     answer_client = client if args.llm else None
     cache_excerpts = args.retriever == "whole_paper"  # D17: the whole-paper row caches the paper in the prompt
-    skipped = 0
+    skipped_path = run_dir / "skipped.jsonl"
+    skipped = {line["qid"] for line in _read_lines(skipped_path)}
     for record in questions:
         if record["qid"] in finished:
             continue
@@ -148,18 +159,25 @@ def run(args: argparse.Namespace, client=None) -> dict:
         results = retrieve(record, retriever, args.k)
         retrieval_seconds = time.perf_counter() - started
         if args.retriever == "oracle" and not results:
-            # No gold chunk was located, so there is no ceiling to measure: no API call and no answer line.
-            skipped += 1
+            # No gold chunk was located, so there is no ceiling to measure: no API call and no answer line. The qid is
+            # listed, so a reader sees that the oracle's accuracy covers fewer questions than the other rows. A resume
+            # tries the question again and skips it again, so the list keeps each qid once.
+            if record["qid"] not in skipped:
+                _append_line({"qid": record["qid"], "reason": "no located gold chunk"}, skipped_path)
+                skipped.add(record["qid"])
             continue
         line = question_line(record, results, answer_client, args.effort, cache_excerpts)
         _append_line(line, answers_path)
         _append_line({"qid": record["qid"], "seconds": round(retrieval_seconds, 4)}, timing_path)
 
+    if args.retriever == "oracle":
+        # The count goes into the config too, so the scorer can print it next to the oracle's accuracy.
+        _write_json(json.loads(config_path.read_text(encoding="utf-8")) | {"oracle_skipped": len(skipped)}, config_path)
     lines = _read_lines(answers_path)
     cost = cost_summary(lines)
     _write_json(cost, run_dir / "cost.json")
     seconds = {row["qid"]: row["seconds"] for row in _read_lines(timing_path)}
-    return summarize(lines, cost, seconds) | {"build_seconds": build_seconds, "skipped": skipped}
+    return summarize(lines, cost, seconds) | {"build_seconds": build_seconds, "skipped": len(skipped)}
 
 
 def add_contexts(chunks: list[Chunk], path: Path) -> tuple[list[Chunk], dict]:

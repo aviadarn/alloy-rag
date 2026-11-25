@@ -222,8 +222,8 @@ answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gi
 | `--retriever none` | Retrieves nothing. This is the closed-book row. |
 | `--retriever oracle` | A reference row, not a system: each question gets exactly its gold chunks. See below. |
 | `--retriever whole_paper` | A reference row: each question gets every chunk of its own gold paper. See below. |
-| `--dense-weight W` | The weight of dense in the hybrid's fusion; BM25 has weight 1. The default 1 is plain RRF. |
-| `--chunking fixed` | Fixed windows of about 300 tokens instead of section-aware chunks (`section`, the default). |
+| `--dense-weight W` | The weight of dense in the hybrid's fusion; BM25 has weight 1. The default 1 is plain RRF. Only with `hybrid` or `hybrid_rerank`. |
+| `--chunking fixed` | Fixed windows of about 300 tokens instead of section-aware chunks (`section`, the default). Not with `oracle`, `whole_paper` or `--contexts`. |
 | `--contexts PATH` | The contextual retrieval row: put the context sentences from `contextualize` into the chunks. See below. |
 | `--llm` | Also ask the answer model. Needs an API key and costs money. |
 | `--effort` | Thinking effort of the answer model: `low` (the default), `medium`, `high`, `xhigh` or `max`. |
@@ -274,8 +274,11 @@ uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever 
 - **Oracle.** Each question gets exactly the chunks the scorer counts as gold (`gold_chunks.py`, the same code), and
   `--k` is not applied. A question with no located gold chunk is skipped: no API call and no line in
   `answers.jsonl`. That is every unanswerable question, and each answerable one whose source matches no chunk. The
-  run prints how many it skipped. The oracle's accuracy is the ceiling of the answer step: what the model gets right
-  when retrieval is perfect.
+  run prints how many it skipped, lists them in `skipped.jsonl` and writes the count to `config.json`
+  (`oracle_skipped`). The oracle's accuracy is the ceiling of the answer step: what the model gets right when
+  retrieval is perfect. But it covers only the located questions (99 of the 111 answerable dev questions), not all
+  answerable ones, so it is not over the same questions as the other rows. Compare it with a row by `--paired`,
+  which uses only the questions both runs contain. The oracle needs section chunks.
 - **Whole paper (D17).** Each question gets every chunk of its own gold paper, in document order, and `--k` is not
   applied. Retrieval cannot miss, but the model reads a whole paper (4,700 words on average) instead of 10 chunks.
   The paper goes in its own block of the prompt, marked for prompt caching, and the questions are answered sorted by
