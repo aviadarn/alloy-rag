@@ -18,6 +18,14 @@ QUOTE_MIN_SCORE = 90
 SECTION_NUMBER = re.compile(r"\d+(?:\.\d+)*")
 
 
+def chunks_by_paper(chunks: list[Chunk]) -> dict[str, list[Chunk]]:
+    """Each paper's chunks in document order, which is chunk_id order, as locate_gold_chunks expects them."""
+    grouped: dict[str, list[Chunk]] = {}
+    for chunk in sorted(chunks, key=lambda chunk: chunk.chunk_id):
+        grouped.setdefault(chunk.paper_id, []).append(chunk)
+    return grouped
+
+
 def locate_gold_chunks(question: dict, chunks_by_paper: dict[str, list[Chunk]]) -> list[str]:
     """The ids of the gold paper's chunks that hold the question's value, found from its source pointer.
 
