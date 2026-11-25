@@ -1,0 +1,16 @@
+test-agent (B) minus test-hybrid-ctx (A): test, 190 shared headline questions from 13 papers, 0 dropped (in one run only)
+95% intervals: paired paper-level bootstrap, B = 2000, seed 0, drawing the same papers for both runs. Differences are in percentage points (pp).
+A/A gap: how far apart test-hybrid and test-hybrid-aa landed. A clear difference must be larger.
+
+metric               test-hybrid-ctx  test-agent  B - A     95% CI          A/A gap  verdict
+accuracy             91.4%            93.1%       +1.7 pp   [-1.5, +8.8]    0.6 pp   no clear difference
+hit@10               92.6%            54.3%       -38.3 pp  [-62.7, -11.5]  0.0 pp   clear difference
+value@10             93.1%            93.1%       +0.0 pp   [-4.9, +7.7]    0.0 pp   no clear difference
+wrong_state_rate     0.6%             1.1%        +0.6 pp   [+0.0, +2.2]    0.6 pp   no clear difference
+abstention_accuracy  100.0%           86.7%       -13.3 pp  [-33.3, +0.0]   0.0 pp   no clear difference
+citation_ok_rate     100.0%           100.0%      +0.0 pp   [+0.0, +0.0]    1.5 pp   no clear difference
+
+Leave one paper out, accuracy only. This describes how much single papers matter; it is not a second verdict rule.
+  B is better on 3 of 13 papers, tied on 8, worse on 2.
+  With one paper left out, B - A ranges from +0.6 to +2.5 pp.
+  The verdict "no clear difference" holds in 13 of 13.

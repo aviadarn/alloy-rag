@@ -1,0 +1,19 @@
+errors of test-hybrid-fixed: hybrid, fixed chunks, k 10, claude-opus-5-5
+190 headline questions, 36 failed; figure-only apart: 1, 1 failed
+
+type                          count  % of failures  % of headline
+no_answer                     0      0.0%           0.0%
+made_up_answer                0      0.0%           0.0%
+gave_up_answer_retrieved      2      5.6%           1.1%
+gave_up_answer_not_retrieved  30     83.3%          15.8%
+wrong_state                   2      5.6%           1.1%
+unit_problem                  0      0.0%           0.0%
+other_paper                   1      2.8%           0.5%
+near_miss                     1      2.8%           0.5%
+table_cut                     0      0.0%           0.0%
+read_wrong                    0      0.0%           0.0%
+search_missed_located         0      0.0%           0.0%
+search_missed_unlocated       0      0.0%           0.0%
+other                         0      0.0%           0.0%
+all failures                  36     100.0%         18.9%
+

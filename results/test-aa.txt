@@ -1,0 +1,10 @@
+A/A: test-hybrid-aa minus test-hybrid: test, 190 shared headline questions from 13 papers, 0 dropped (in one run only)
+95% intervals: paired paper-level bootstrap, B = 2000, seed 0, drawing the same papers for both runs. Differences are in percentage points (pp).
+
+metric               test-hybrid  test-hybrid-aa  X2 - X   95% CI        A/A gap
+accuracy             74.3%        74.9%           +0.6 pp  [+0.0, +2.2]  0.6 pp
+hit@10               75.3%        75.3%           +0.0 pp  [+0.0, +0.0]  0.0 pp
+value@10             77.7%        77.7%           +0.0 pp  [+0.0, +0.0]  0.0 pp
+wrong_state_rate     1.7%         1.1%            -0.6 pp  [-2.2, +0.0]  0.6 pp
+abstention_accuracy  100.0%       100.0%          +0.0 pp  [+0.0, +0.0]  0.0 pp
+citation_ok_rate     98.5%        100.0%          +1.5 pp  [+0.0, +5.2]  1.5 pp

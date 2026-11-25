@@ -1,0 +1,30 @@
+run dev-v2-best: retriever v2, k 10, cost $6.2135
+
+dev: 125 questions in the headline (111 answerable), and figure-only questions apart: 5
+metric                  headline  figure_only
+gold_chunk_found_rate   89.2%     100.0%
+hit@1                   17.2%     0.0%
+hit@5                   79.8%     40.0%
+hit@10                  96.0%     100.0%
+value@1                 21.6%     -
+value@5                 79.3%     -
+value@10                94.6%     -
+accuracy                96.4%     100.0%
+wrong_state_rate        0.0%      0.0%
+citation_ok_rate        98.1%     100.0%
+other_paper_rate        0.0%      0.0%
+wrong_other_paper_rate  0.0%      0.0%
+abstention_accuracy     100.0%    -
+false_abstain_rate      2.7%      0.0%
+refusals                0         0
+errors                  0         0
+unit_assumed            7         0
+unit_errors             0         0
+
+source_type   n   gold_chunk_found_rate  hit@1  hit@5   hit@10  value@10  accuracy  wrong_state_rate
+figure        5   100.0%                 0.0%   40.0%   100.0%  -         100.0%    0.0%
+none          9   0.0%                   -      -       -       88.9%     88.9%     0.0%
+quote         22  86.4%                  26.3%  78.9%   89.5%   81.8%     86.4%     0.0%
+section       9   100.0%                 0.0%   100.0%  100.0%  100.0%    100.0%    0.0%
+table         71  100.0%                 16.9%  77.5%   97.2%   98.6%     100.0%    0.0%
+unanswerable  14  -                      -      -       -       -         -         -

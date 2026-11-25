@@ -1,0 +1,30 @@
+run test-oracle: retriever oracle, k 10, cost $0.5219
+
+test: 81 questions in the headline (81 answerable), and figure-only questions apart: 1
+metric                  headline  figure_only
+gold_chunk_found_rate   100.0%    100.0%
+hit@1                   -         -
+hit@5                   -         -
+hit@10                  -         -
+value@1                 -         -
+value@5                 -         -
+value@10                -         -
+accuracy                93.8%     100.0%
+wrong_state_rate        0.0%      0.0%
+citation_ok_rate        100.0%    100.0%
+other_paper_rate        0.0%      0.0%
+wrong_other_paper_rate  0.0%      0.0%
+abstention_accuracy     -         -
+false_abstain_rate      4.9%      0.0%
+refusals                0         0
+errors                  0         0
+unit_assumed            0         0
+unit_errors             1         0
+
+source_type  n   gold_chunk_found_rate  hit@1  hit@5  hit@10  value@10  accuracy  wrong_state_rate
+figure       1   100.0%                 -      -      -       -         100.0%    0.0%
+quote        16  100.0%                 -      -      -       -         68.8%     0.0%
+section      1   100.0%                 -      -      -       -         100.0%    0.0%
+table        64  100.0%                 -      -      -       -         100.0%    0.0%
+
+!!! WARNING: oracle accuracy covers 81 of 175 answerable questions; 109 skipped (15 unanswerable); compare with --paired !!!

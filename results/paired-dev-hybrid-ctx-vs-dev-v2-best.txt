@@ -1,0 +1,16 @@
+dev-v2-best (B) minus dev-hybrid-ctx (A): dev, 125 shared headline questions from 6 papers, 0 dropped (in one run only)
+95% intervals: paired paper-level bootstrap, B = 2000, seed 0, drawing the same papers for both runs. Differences are in percentage points (pp).
+No A/A pair given: the verdict reads only the interval.
+
+metric               dev-hybrid-ctx  dev-v2-best  B - A    95% CI         A/A gap  verdict
+accuracy             89.2%           96.4%        +7.2 pp  [+0.0, +13.2]  -        no clear difference (no A/A gap)
+hit@10               90.9%           96.0%        +5.1 pp  [-3.5, +11.3]  -        no clear difference (no A/A gap)
+value@10             91.0%           94.6%        +3.6 pp  [-1.7, +8.0]   -        no clear difference (no A/A gap)
+wrong_state_rate     0.9%            0.0%         -0.9 pp  [-2.2, +0.0]   -        no clear difference (no A/A gap)
+abstention_accuracy  100.0%          100.0%       +0.0 pp  [+0.0, +0.0]   -        no clear difference (no A/A gap)
+citation_ok_rate     98.0%           98.1%        +0.1 pp  [+0.0, +0.5]   -        no clear difference (no A/A gap)
+
+Leave one paper out, accuracy only. This describes how much single papers matter; it is not a second verdict rule.
+  B is better on 4 of 6 papers, tied on 1, worse on 1.
+  With one paper left out, B - A ranges from +3.6 to +8.9 pp.
+  The verdict "no clear difference" holds in 5 of 6.

@@ -1,0 +1,19 @@
+errors of test-bm25: bm25, section chunks, k 10, claude-opus-5-5
+190 headline questions, 41 failed; figure-only apart: 1, 1 failed
+
+type                          count  % of failures  % of headline
+no_answer                     0      0.0%           0.0%
+made_up_answer                0      0.0%           0.0%
+gave_up_answer_retrieved      3      7.3%           1.6%
+gave_up_answer_not_retrieved  38     92.7%          20.0%
+wrong_state                   0      0.0%           0.0%
+unit_problem                  0      0.0%           0.0%
+other_paper                   0      0.0%           0.0%
+near_miss                     0      0.0%           0.0%
+table_cut                     0      0.0%           0.0%
+read_wrong                    0      0.0%           0.0%
+search_missed_located         0      0.0%           0.0%
+search_missed_unlocated       0      0.0%           0.0%
+other                         0      0.0%           0.0%
+all failures                  41     100.0%         21.6%
+

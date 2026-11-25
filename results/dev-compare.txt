@@ -1,0 +1,5 @@
+run         retriever  k   n    hit@10  accuracy  wrong_state  wrong_other_paper  citation_ok  abstention_accuracy  cost $
+dev-none    none       10  125  -       4.5%      1.8%         0.0%               0.0%         85.7%                0.5534
+dev-bm25    bm25       10  125  43.4%   44.1%     0.0%         0.0%               95.9%        100.0%               4.1596
+dev-dense   dense      10  125  69.7%   62.2%     6.3%         0.0%               97.4%        100.0%               3.7848
+dev-hybrid  hybrid     10  125  76.8%   74.8%     0.9%         0.0%               96.5%        100.0%               3.8920

@@ -1,0 +1,16 @@
+test-hybrid-w3 (B) minus test-hybrid (A): test, 190 shared headline questions from 13 papers, 0 dropped (in one run only)
+95% intervals: paired paper-level bootstrap, B = 2000, seed 0, drawing the same papers for both runs. Differences are in percentage points (pp).
+A/A gap: how far apart test-hybrid and test-hybrid-aa landed. A clear difference must be larger.
+
+metric               test-hybrid  test-hybrid-w3  B - A     95% CI         A/A gap  verdict
+accuracy             74.3%        68.6%           -5.7 pp   [-10.7, -2.0]  0.6 pp   clear difference
+hit@10               75.3%        64.2%           -11.1 pp  [-20.6, +0.0]  0.0 pp   no clear difference
+value@10             77.7%        72.6%           -5.1 pp   [-11.5, -1.2]  0.0 pp   clear difference
+wrong_state_rate     1.7%         1.1%            -0.6 pp   [-2.2, +0.0]   0.6 pp   no clear difference
+abstention_accuracy  100.0%       100.0%          +0.0 pp   [+0.0, +0.0]   0.0 pp   no clear difference
+citation_ok_rate     98.5%        100.0%          +1.5 pp   [+0.0, +5.2]   1.5 pp   no clear difference
+
+Leave one paper out, accuracy only. This describes how much single papers matter; it is not a second verdict rule.
+  B is better on 0 of 13 papers, tied on 8, worse on 5.
+  With one paper left out, B - A ranges from -7.4 to -4.4 pp.
+  The verdict "clear difference" holds in 13 of 13.

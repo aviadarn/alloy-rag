@@ -1,3 +1,192 @@
-# alloy-rag
+# alloy-rag: measuring a RAG system on materials-science papers
 
-RAG evaluation over LitXBench alloy papers.
+A question-answering system over high-entropy-alloy papers, and an evaluation that says how well it works, where
+it breaks, and which of its gains are real. The questions come from expert annotations (LitXBench), not from an
+LLM, and every headline number has a paper-level confidence interval.
+
+**In one line:** search is the bottleneck. LLM-written chunk contexts lift accuracy from 74 % to 91 %, a bigger
+embedder and neighbour chunks find more of the right text, a reranker hurts on tables, and on a corpus this small,
+reading the whole paper beats search.
+
+Full research notes, with every number: [analysis/RESULTS.md](analysis/RESULTS.md).
+
+## Results on the test split
+
+190 questions from 13 papers, searched among 169 papers (19 gold + 150 distractors). The test split was not used
+for any choice, and the analysis was pre-registered before the first test run
+([analysis/PREREGISTRATION.md](analysis/PREREGISTRATION.md)). Answer model: Claude Opus 5.5, effort low, k = 10.
+
+| System | Accuracy [95 % CI] | hit@10 | value@10 | Cost |
+| --- | --- | --- | --- | --- |
+| Closed book (no search) | 9.7 % [0.0, 21.3] | - | - | $0.87 |
+| BM25 | 76.6 % [56.3, 92.8] | 81.5 % | 79.4 % | $6.30 |
+| Dense (bge-small) | 61.1 % [41.4, 79.7] | 45.7 % | 64.0 % | $5.78 |
+| Hybrid (BM25 + dense, RRF) | 74.3 % [49.7, 94.0] | 75.3 % | 77.7 % | $6.17 |
+| Hybrid, run again (A/A) | 74.9 % [50.4, 94.4] | 75.3 % | 77.7 % | $6.17 |
+| Hybrid, fixed 300-token windows | 79.4 % [61.5, 90.5] | n/a ¹ | 81.7 % | $6.13 |
+| **Hybrid + chunk contexts** | **91.4 %** [76.8, 97.4] | 92.6 % | 93.1 % | $6.79 |
+| Agent (Opus searches up to 5 times) ² | 93.1 % [83.3, 98.1] | 54.3 % ³ | 93.1 % | $7.28 |
+| v2: bge-large + neighbours + query expansion ² | 93.1 % [80.0, 98.5] | 95.1 % | 94.9 % | $9.53 |
+| Reference: whole gold paper in the prompt | 96.6 % [85.4, 100.0] | - | - | $2.08 |
+| Reference: oracle (gold chunk given, 81 questions) | 93.8 % [71.9, 100.0] | - | - | $0.52 |
+
+- **Accuracy:** the answer matches the expert value after unit conversion, within ±0.5 % (EXACT) or ±2 %
+  (APPROX). Unanswerable questions count as correct only when the system abstains.
+- **hit@10:** the located gold chunk is in the top 10. It covers the 81 test questions whose gold chunk could be
+  located. **value@10:** a top-10 chunk from the gold paper writes the gold value. It covers all 175 answerable
+  questions.
+- **95 % CI:** paper-level cluster bootstrap, B = 2000. Thirteen papers give wide intervals.
+- ¹ Fixed windows rarely contain a whole located chunk, so hit@10 is not comparable; use value@10.
+- ² Exploratory rows, added after the main pre-registration. The v2 row has its own pre-registration (below).
+- ³ The agent's hit@10 reads the first 10 chunks of all its searches together, so it is not comparable.
+
+## What I learned
+
+1. **Search is the bottleneck, not reading.** With the right chunk in hand (oracle), the model answers 94-100 %
+   correctly. In the hybrid + contexts row, 13 of the 15 failures are "the model gave up because the gold chunk was
+   never retrieved". It never made up a value.
+2. **Chunk contexts are the biggest single gain.** One short sentence per chunk, written once by Claude Haiku 5.5
+   for $1.96, lifts accuracy from 74.3 % to 91.4 % and hit@10 by 17 points. It fixed 25 questions that hybrid
+   search missed.
+3. **The fusion weight overfits easily.** Dense weight 3 looked fine on dev and is clearly worse on test
+   (-5.7 points [-10.7, -2.0]).
+4. **A reranker hurts on tables.** bge-reranker-base cut hit@10 by 9-11 points on dev, and 13 of its 14 losses
+   were table questions: a cross-encoder trained on web prose pushes tables down.
+5. **On a small corpus, reading beats searching.** The whole gold paper in the prompt scores 96.6 % for $2.08,
+   thanks to prompt caching. Search earns its place when the corpus is too large to read, so the rows above
+   measure search quality, not the cheapest way to answer these 190 questions.
+6. **Two dev findings did not hold on test.** Fixed windows cost 21 points on dev but did not differ on test, and
+   v2 gained 7 points on dev but 1.7 on test. With 6 dev papers, a single paper can move a result, which is why
+   the test analysis was pre-registered.
+
+## Pre-registered verdicts
+
+A difference is "clear" only if its 95 % interval excludes 0 and it is larger than the A/A gap (0.6 points).
+
+| Comparison (accuracy, test) | B - A | 95 % CI | Verdict |
+| --- | --- | --- | --- |
+| Hybrid vs BM25 | -2.3 | [-10.5, +7.2] | no clear difference |
+| Hybrid + contexts vs hybrid | +17.1 | [+0.0, +38.1] | no clear difference (the interval touches 0; hit@10 +17.3 is clear) |
+| Section chunks vs fixed windows | -5.1 | [-29.6, +20.5] | no clear difference |
+| v2 vs hybrid + contexts (separate pre-registration) | +1.7 | [+0.0, +5.8] | no clear difference |
+
+None of the four is a clear win in accuracy. The contexts result is the strongest: it stays positive whichever
+single paper is left out (+3.7 to +22.1 points), and its retrieval gain is clear.
+
+## The v2 experiment
+
+After the main test runs, I tried six retrieval ideas from recent RAG practice, each as an on/off switch, measured
+first with retrieval-only metrics on dev (no API cost). hit@ctx counts every chunk the answer model would see:
+
+| Switch (dev, retrieval only) | hit@ctx | vs baseline 90.9 % (questions won/lost) |
+| --- | --- | --- |
+| bge-large instead of bge-small | 96.0 % | +5.1 (5/0) |
+| Neighbour chunks (±1 around the top 5) | 97.0 % | +6.1 (6/0) |
+| Control: simply k = 20 | 94.9 % | +4.0 (4/0) |
+| Abbreviation and alias query expansion | 92.9 % | +2.0 (2/0) |
+| One extra index entry per table row | 91.9 % | +1.0 (2/1) |
+| Contexts in BM25 only | 88.9 % | -2.0 (0/2) |
+| bge-base instead of bge-small | 85.9 % | -5.1 (2/7) |
+| Cross-encoder rerank | 79.8-81.8 % | -9 to -11 |
+| Fixed slots per retriever | 60.6 % | -30.3 (0/30) |
+
+The three switches that won without a loss were combined, pre-registered
+([analysis/PREREGISTRATION-v2-test.md](analysis/PREREGISTRATION-v2-test.md)) and run once on test. Result: +1.7
+points [+0.0, +5.8], no clear difference, as the pre-registration expected. It finds more gold chunks (hit@10
+95.1 % against 92.6 %) and fails 13 questions instead of 15. But it costs 40 % more, and it made up one answer to
+an unanswerable question, which the baseline never did.
+
+## How it works
+
+```
+LitXBench (19 papers, 403 expert rows) ──► 321 questions (292 answerable, 29 unanswerable)
+Europe PMC (150 open-access distractors) ─┐            split by paper: dev 6 papers / test 13 papers
+19 gold papers ───────────────────────────┴─► 169 papers ─► 5,121 section chunks (tables kept whole)
+                                                              │  + header [Paper | Section]
+                                                              │  + one-sentence context (Claude Haiku 5.5)
+question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude Opus 5.5 ─► {value, unit, cited chunk ids, not_found}
+                                                                             ─► scorer (units, tolerance, states)
+```
+
+- **Questions.** Each comes from one expert-annotated measurement: an alloy, its full process history, the test
+  conditions, a property, a value and a unit. Claude Opus 5.5 rewrote them into natural questions; automatic
+  checks make sure each still names the exact alloy and process and never states the answer. The 29 unanswerable
+  questions swap the property or shift the test temperature, so a correct system must abstain.
+- **Distractors.** 150 open-access alloy papers from Europe PMC, converted to the same text format as the gold
+  papers. A collision rule drops distractors that study a gold alloy, so the gold answer stays unique.
+- **Chunking.** Section-aware chunks of at most 400 tokens; a table stays whole with its caption.
+- **Retrieval.** BM25 written from scratch with a tokenizer that keeps chemical formulas whole, dense retrieval
+  with bge-small, and reciprocal rank fusion.
+- **Answer.** Claude Opus 5.5 with structured output: one value with the paper's unit, the cited chunk ids, or
+  `not_found`. Citations to chunks that were not retrieved are dropped.
+- **Scorer.** Unit conversion (including reference electrodes for corrosion potentials), the tolerance by
+  qualifier, and flags for the field's typical errors: `wrong_state` (a value of the same alloy in another
+  processing state), answers taken from another paper, unit errors, and citations that do not hold the value.
+
+## How the evaluation guards against fooling myself
+
+- **Pre-registration.** The test analysis (metric, three comparisons, verdict rule) was committed before the first
+  test run. The v2 test run has its own pre-registration, and a code guard refuses a test run whose settings do
+  not match the committed file.
+- **A/A run.** The hybrid row ran twice on test. Its accuracy gap (0.6 points) is the noise floor a "clear"
+  difference must beat.
+- **Paper-level intervals.** Questions from one paper are not independent, so the bootstrap resamples papers.
+  With 13 papers, a simulation gave about 91 % coverage for a nominal 95 % interval; this is disclosed, not
+  corrected.
+- **Closed-book gate.** Without search the model scores 9.7 %, so the questions are not answerable from memory.
+- **Reference rows.** The oracle (gold chunk given) and the whole paper set the ceiling for the answer step.
+- **Error analysis.** Every failure gets exactly one type from an ordered rule list (`errors`), and `inspect`
+  shows where the gold chunk ranked in BM25, dense and the fused list.
+- **Question check.** 50 random questions were checked against their whole papers by GPT-6.2-Astra (OpenAI, max
+  reasoning), a model family independent of the one that worded them. All 50 gold values were confirmed. 28 had
+  wording issues that do not change the answer (mostly "23 °C" stored for "room temperature"), and 3 could allow
+  a second reading. Details in [analysis/RESULTS.md](analysis/RESULTS.md#10-question-check-50-random-questions).
+
+## Limitations
+
+- 19 gold papers and 321 questions: intervals are wide, and dev results did not always carry over to test.
+- The questions come from one benchmark of high-entropy alloys; other materials and paper styles may behave
+  differently.
+- hit@k needs a located gold chunk, which exists for 81 of 175 answerable test questions; value@k covers all of
+  them but can count a coincidental number.
+- The answer model is one model at one setting (Claude Opus 5.5, effort low).
+- The question check used a strong LLM, not a human expert.
+
+## Reproduce
+
+Python 3.12+ and [uv](https://docs.astral.sh/uv/). Paper text is not in the repository: it is rebuilt from
+LitXBench and Europe PMC.
+
+```bash
+uv sync
+uv run alloy-rag build-data --distractors 150            # gold papers, ground truth, distractor corpus
+uv run python -m alloy_rag.build_questions --seed 0      # questions (add --llm to reword them, about $1)
+uv run python -m alloy_rag.contextualize                 # chunk contexts with Claude Haiku 5.5, about $2
+uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
+    --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
+uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
+uv run pytest -q                                          # 919 tests, no network
+```
+
+Every command, flag and cost is documented in [data/README.md](data/README.md). The numeric outputs behind this
+page are in [results/](results/).
+
+## Repository map
+
+| Path | What it holds |
+| --- | --- |
+| `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
+| `tests/` | 919 tests with fake clients and fake encoders; no network |
+| `analysis/` | Pre-registrations, the v2 exploratory plan, and the full results notes |
+| `results/` | Score tables, paired comparisons, A/A, error counts and sweep tables (numbers only, no paper text) |
+| `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
+| `docs/` | The original design document and implementation plan |
+
+## Credits
+
+The gold papers and measurement annotations come from **LitXBench** (Chong & Colindres 2026, arXiv 2604.07649, MIT
+licence). This project is independent and is not affiliated with or endorsed by Radical AI. Distractor papers are
+open-access full texts from Europe PMC, each under its own licence (listed in `data/distractors.csv`).
+
+I designed the evaluation and made the main decisions; the code was written with Claude Code as a pair programmer,
+with a review on every change.

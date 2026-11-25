@@ -1,0 +1,321 @@
+# Results and research notes
+
+Written 2026-11-25, after every planned run was finished. All numbers below come from the files in
+[`results/`](../results/). Percentages are rounded to one decimal place; intervals are 95 % paired or unpaired
+paper-level cluster bootstraps (B = 2000, seed 0) unless the line says otherwise.
+
+## 1. Summary
+
+- **Search is the bottleneck.** Given the right chunk, the answer model is right on 93.8-100 % of questions.
+  Most failures of every search row are "gave up, the gold chunk was not retrieved".
+- **Chunk contexts are the largest gain.** Hybrid search with an LLM-written context per chunk scores 91.4 % on
+  test, against 74.3 % without (+17.1 points [+0.0, +38.1]). The accuracy interval touches 0, so the
+  pre-registered verdict is "no clear difference"; the retrieval gain (hit@10 +17.3 points [+2.6, +48.6]) is clear.
+- **No pre-registered comparison is a clear accuracy win.** Hybrid vs BM25, section vs fixed chunks, contexts vs
+  none, and v2 vs contexts all have intervals that reach 0.
+- **Dev results did not always carry over.** Fixed windows, the dense weight of 3 and the v2 combination all
+  looked better on 6 dev papers than they turned out on 13 test papers.
+- **On this corpus, reading the whole paper is better and cheaper than searching** (96.6 % for $2.08 with prompt
+  caching). The search rows measure retrieval quality for corpora too large to read.
+
+## 2. Setup
+
+### Data
+- **Gold papers:** the 19 papers of LitXBench, with 403 expert-annotated measurements (alloy, process history,
+  test conditions, property, value, unit, source pointer). Source types: table 164, none 113, quote 102,
+  section 12, figure 12.
+- **Distractors:** 150 open-access alloy papers from Europe PMC (450 candidates; 33 dropped because they study a
+  gold alloy, 4 too short). They use the same text format as the gold papers, checked by a format-leak table
+  (data/README.md).
+- **Corpus:** 169 papers, 5,121 section chunks (at most 400 tokens; a table stays whole with its caption), 489
+  tables.
+
+### Questions
+- 321 questions from the 403 rows: 292 answerable and 29 unanswerable (15 property swaps, 14 temperature shifts).
+  19 rows were dropped because another row would give the same question.
+- Split by paper with a fixed seed: **dev** 6 papers, 130 questions (116 answerable, 14 unanswerable, 5
+  figure-only); **test** 13 papers, 191 questions (176 answerable, 15 unanswerable, 1 figure-only).
+- Claude Opus 5.5 reworded every question from a template ($1.17). Automatic checks keep the exact alloy and
+  process in the wording and refuse any wording that states the answer.
+- Figure-only questions (the value is only in a plot) are scored apart and kept out of the headline.
+
+### System
+- **Retrievers:** BM25 (own implementation, Lucene IDF, a tokenizer that keeps chemical formulas whole), dense
+  (BAAI/bge-small-en-v1.5 with the BGE query prefix), hybrid (reciprocal rank fusion, k_rrf = 60, depth 100).
+- **Contexts:** one sentence per chunk by Claude Haiku 5.5, written once for the whole corpus ($1.96), placed
+  between the chunk header and its body in both indexes.
+- **Answer step:** Claude Opus 5.5, effort low, k = 10, structured output: `value`, `unit`, `cited_chunk_ids`,
+  `not_found`. Cited ids that were not retrieved are dropped.
+- **Agent row:** a manual tool loop; Opus calls `search` (hybrid, k = 5) at most 5 times and must finish with
+  `submit_answer`.
+
+### Metrics
+- **Accuracy** (primary): on answerable questions, the value matches the gold value after unit conversion, within
+  ±0.5 % (EXACT) or ±2 % (APPROX), and the system did not abstain. On unanswerable questions, the system
+  abstained.
+- **hit@k:** a located gold chunk is in the top k. Measured only for questions whose gold chunk could be located
+  in the section chunks: 99 of 111 answerable dev questions, 81 of 175 on test.
+- **value@k:** a top-k chunk from the gold paper writes the gold value. Covers every answerable question, but can
+  count a coincidental number.
+- **wrong_state_rate:** the answer equals a sibling value (same alloy and property, another processing state).
+- **abstention_accuracy:** the share of unanswerable questions where the system abstained.
+- **citation_ok_rate:** a cited chunk writes the answered value.
+
+## 3. Dev results (6 papers, 125 headline questions)
+
+| Row | Accuracy [95 % CI] | hit@10 | value@10 | wrong_state | Abstention | Cost |
+| --- | --- | --- | --- | --- | --- | --- |
+| Closed book | 4.5 % [0.0, 13.8] | - | - | 1.8 % | 85.7 % | $0.55 |
+| BM25 | 44.1 % [22.1, 73.3] | 43.4 % | 49.5 % | 0.0 % | 100 % | $4.16 |
+| Dense | 62.2 % [42.0, 83.1] | 69.7 % | 70.3 % | 6.3 % | 100 % | $3.78 |
+| Hybrid | 74.8 % [42.8, 94.3] | 76.8 % | 75.7 % | 0.9 % | 100 % | $3.89 |
+| Hybrid, dense weight 3 | 73.0 % [55.1, 85.6] | 77.8 % | 76.6 % | 3.6 % | 100 % | $3.87 |
+| Hybrid, fixed windows | 54.1 % [25.0, 81.8] | n/a | 61.3 % | 0.0 % | 100 % | $4.03 |
+| Hybrid + contexts | 89.2 % [81.5, 96.6] | 90.9 % | 91.0 % | 0.9 % | 100 % | $4.47 |
+| Agent | 91.9 % [78.8, 98.6] | n/a | 82.9 % | 0.0 % | 85.7 % | $5.21 |
+| v2-best (tuned on dev) | 96.4 % [90.8, 99.3] | 96.0 % | 94.6 % | 0.0 % | 100 % | $6.21 |
+| Oracle (99 questions) | 100 % (99/99) | - | - | 0.0 % | - | $0.71 |
+| Whole paper | 99.1 % [97.8, 100.0] | - | - | 0.0 % | 100 % | $1.11 |
+
+What dev suggested, before any test run:
+- Hybrid cut dense's wrong-state answers from 6.3 % to 0.9 %.
+- Contexts gave +14.4 points.
+- Fixed windows cost about 21 points.
+- Dense weight 3 helped one table and was expected to overfit.
+
+## 4. Test results (13 papers, 190 headline questions)
+
+| Row | Accuracy [95 % CI] | hit@10 | value@10 | wrong_state | Abstention | Cost |
+| --- | --- | --- | --- | --- | --- | --- |
+| Closed book | 9.7 % [0.0, 21.3] | - | - | 1.1 % | 100 % | $0.87 |
+| BM25 | 76.6 % [56.3, 92.8] | 81.5 % | 79.4 % | 0.0 % | 100 % | $6.30 |
+| Dense | 61.1 % [41.4, 79.7] | 45.7 % | 64.0 % | 0.6 % | 100 % | $5.78 |
+| Hybrid | 74.3 % [49.7, 94.0] | 75.3 % | 77.7 % | 1.7 % | 100 % | $6.17 |
+| Hybrid (A/A repeat) | 74.9 % [50.4, 94.4] | 75.3 % | 77.7 % | 1.1 % | 100 % | $6.17 |
+| Hybrid, dense weight 3 | 68.6 % [46.2, 87.7] | 64.2 % | 72.6 % | 1.1 % | 100 % | $6.04 |
+| Hybrid, fixed windows | 79.4 % [61.5, 90.5] | n/a | 81.7 % | 1.1 % | 100 % | $6.13 |
+| Hybrid + contexts | 91.4 % [76.8, 97.4] | 92.6 % | 93.1 % | 0.6 % | 100 % | $6.79 |
+| Agent | 93.1 % [83.3, 98.1] | n/a | 93.1 % | 1.1 % | 86.7 % | $7.28 |
+| v2-best | 93.1 % [80.0, 98.5] | 95.1 % | 94.9 % | 0.6 % | 93.3 % | $9.53 |
+| Oracle (81 questions) | 93.8 % [71.9, 100.0] | - | - | 0.0 % | - | $0.52 |
+| Whole paper | 96.6 % [85.4, 100.0] | - | - | 0.6 % | 93.3 % | $2.08 |
+
+No run had an API error or a refusal.
+
+**Hybrid + contexts by source type (test):**
+
+| Source type | Questions | Accuracy | hit@10 |
+| --- | --- | --- | --- |
+| table | 64 | 100.0 % | 98.4 % |
+| none (no source pointer) | 77 | 92.2 % | - |
+| quote | 31 | 77.4 % | 68.8 % |
+| section | 3 | 33.3 % | 100.0 % |
+
+Values quoted in running text are the hardest: their chunks are prose, and the question's wording rarely matches
+the sentence.
+
+## 5. Pre-registered verdicts
+
+The rule (analysis/PREREGISTRATION.md): a difference is clear only if its 95 % paired interval excludes 0 and the
+difference is larger than the A/A gap. The A/A gap is 0.6 points on accuracy (74.3 % and 74.9 %).
+
+| Comparison (B - A, accuracy) | Difference | 95 % CI | Verdict | Leave one paper out |
+| --- | --- | --- | --- | --- |
+| Hybrid vs BM25 | -2.3 | [-10.5, +7.2] | no clear difference | -4.1 to +2.2 |
+| Hybrid + contexts vs hybrid | +17.1 | [+0.0, +38.1] | no clear difference | +3.7 to +22.1 |
+| Hybrid (section) vs fixed windows | -5.1 | [-29.6, +20.5] | no clear difference | -13.1 to +9.6 |
+
+- **Contexts:** better on 4 papers, tied on 8, worse on 1. With one paper left out, the verdict becomes clear in 1
+  of 13 cases. Its hit@10 gain, +17.3 points [+2.6, +48.6], is a clear difference.
+- **Hybrid vs BM25:** on dev, hybrid was 30.7 points ahead of BM25; on test, BM25 alone was 2.3 points ahead. The
+  dev gap did not carry over (section 8).
+- **Section vs fixed:** the 21-point dev gap reversed in sign on test, inside a very wide interval.
+
+The pre-registration disclosed that, with 13 papers, percentile cluster-bootstrap intervals cover about 91 % for a
+nominal 95 %.
+
+## 6. Exploratory comparisons on test
+
+| Comparison (B - A, accuracy) | Difference | 95 % CI | Note |
+| --- | --- | --- | --- |
+| Hybrid weight 3 vs hybrid | -5.7 | [-10.7, -2.0] | clear difference: worse on 5 papers, better on none |
+| Agent vs hybrid | +18.9 | [+2.8, +40.6] | clear difference: better on 7 papers, worse on none |
+| Agent vs hybrid + contexts | +1.7 | [-1.5, +8.8] | no clear difference |
+| v2-best vs hybrid + contexts | +1.7 | [+0.0, +5.8] | its own pre-registration; see section 9 |
+
+The agent matches contexts without needing them, but it answered 2 of the 15 unanswerable questions with a value
+(abstention 86.7 %), and it costs 7 % more.
+
+## 7. Error analysis
+
+Each failed headline question gets exactly one type, from an ordered rule list (src/alloy_rag/errors.py).
+
+| Type | Hybrid | Hybrid + contexts | Agent | v2-best |
+| --- | --- | --- | --- | --- |
+| gave up, gold not retrieved | 37 | 13 | 5 | 10 |
+| gave up, gold retrieved | 2 | 1 | 2 | 1 |
+| wrong state | 3 | 1 | 2 | 1 |
+| near miss (within 5 %, outside tolerance) | 3 | 0 | 1 | 0 |
+| unit problem | 0 | 0 | 2 | 0 |
+| made-up answer (unanswerable) | 0 | 0 | 2 | 1 |
+| **all failures** | **45** | **15** | **14** | **13** |
+
+- From hybrid to hybrid + contexts, 34 questions changed type: 25 moved from "gave up, not retrieved" to correct,
+  2 from "gave up, retrieved" to correct, 2 from wrong state to correct, 3 from near miss to correct, and 2
+  correct answers became failures.
+- No search row ever answered from another paper, even though 46 test and dev questions have an alloy that 11
+  distractor papers also study.
+- The answer step is careful: it abstains instead of guessing when the gold chunk is missing. That keeps
+  wrong-state and made-up answers near zero, but it turns every search miss into a failure.
+
+## 8. What did not replicate
+
+| Finding on dev (6 papers) | On test (13 papers) |
+| --- | --- |
+| BM25 44.1 %, far below hybrid 74.8 % | BM25 76.6 %, slightly above hybrid 74.3 % |
+| Fixed windows 20.7 points below section chunks | 5.1 points above, no clear difference |
+| Dense weight 3 within 2 points of hybrid | 5.7 points worse, a clear difference |
+| v2-best 7.2 points above hybrid + contexts | 1.7 points above, no clear difference |
+
+The dev papers differ from the test papers more than the dev intervals suggested. A single dev paper with many
+table questions can swing a row by 20 points. This is the main reason the test analysis was fixed in advance, and
+why every dev-only finding in this repository is labelled exploratory.
+
+## 9. Retrieval v2 (exploratory)
+
+### Motivation
+A survey of recent RAG practice (late November 2026) suggested six changes: a stronger embedder before more LLM
+enrichment, contexts mainly for keyword search, neighbour-window expansion, a different fusion or a reranker, table
+row entries, and query expansion. Since dev accuracy followed hit@10 almost exactly (hybrid 74.8 % / 76.8 %;
+contexts 89.2 % / 90.9 %), each change could be measured with retrieval-only metrics at no API cost.
+
+### Retrieval-only sweep on dev
+The grid was committed before any number (analysis/EXPLORATORY-retrieval-v2.md). Every S row is the hybrid +
+contexts baseline (R1) plus one switch. hit@ctx counts every chunk passed to the answer model; won/lost counts
+questions against R1. Device: Apple mps (R0 and R1 reproduce the paid CPU rows exactly on CPU).
+
+| Row | Change | hit@1 | hit@10 | hit@ctx | Chunks | Tokens | Won/lost |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| R0 | no contexts | 14.1 | 76.8 | 76.8 | 10.0 | 1,834 | 2/16 |
+| R1 | baseline | 10.1 | 90.9 | 90.9 | 10.0 | 2,169 | - |
+| S1a | bge-base | 7.1 | 85.9 | 85.9 | 10.0 | 2,139 | 2/7 |
+| S1b | bge-large | 12.1 | 96.0 | 96.0 | 10.0 | 2,163 | 5/0 |
+| S2 | contexts in BM25 only | 16.2 | 88.9 | 88.9 | 10.0 | 2,185 | 0/2 |
+| S3 | neighbours (±1 around the top 5) | 10.1 | 90.9 | 97.0 | 15.6 | 3,253 | 6/0 |
+| S3-ctrl | k = 20 instead | 10.1 | 90.9 | 94.9 | 20.0 | 4,225 | 4/0 |
+| S4a | fixed slots (interleave) | 2.0 | 60.6 | 60.6 | 10.0 | 2,201 | 0/30 |
+| S4b | rerank the union of both top-30 lists | 13.1 | 79.8 | 79.8 | 10.0 | 2,242 | 3/14 |
+| S4c | rerank the RRF top 30 | 14.1 | 81.8 | 81.8 | 10.0 | 2,222 | 3/12 |
+| S5 | one index entry per table row | 13.1 | 91.9 | 91.9 | 10.0 | 2,140 | 2/1 |
+| S6 | abbreviation and alias expansion | 11.1 | 92.9 | 92.9 | 10.0 | 2,163 | 2/0 |
+| ALL-large | all on, bge-large, rerank union | 12.1 | 76.8 | 96.0 | 15.5 | 3,321 | 6/1 |
+| ALL-free | all on, no paid contexts | 12.1 | 72.7 | 82.8 | 15.7 | 2,805 | 6/14 |
+
+Observations:
+- **The reranker loses tables.** 13 of S4b's 14 losses are table questions. bge-reranker-base raises hit@1 a
+  little but pushes table chunks out of the top 10.
+- **"Contexts mainly for BM25" did not hold.** Contexts help the dense index too (S2 is worse).
+- **Bigger is not monotone.** bge-base is worse than bge-small; bge-large is better.
+- **Neighbours beat simply retrieving more.** S3 reaches a higher hit@ctx than k = 20 with 23 % fewer tokens.
+- **The free switches do not replace contexts.** ALL-free is 8.1 points below R1.
+
+### The best-of row
+BEST = bge-large + neighbours + query expansion: the switches that won with no question lost. Chosen on dev, so
+its dev numbers are optimistic.
+
+| Dev | hit@1 | hit@5 | hit@10 | hit@ctx | Won/lost | Answer accuracy | Cost |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 (hybrid + contexts) | 10.1 | 54.5 | 90.9 | 90.9 | - | 89.2 % | $4.47 |
+| BEST | 17.2 | 79.8 | 96.0 | 98.0 | 8/1 | 96.4 % | $6.21 |
+
+### One pre-registered test run
+The settings, the comparison and the expectation ("a clear difference is unlikely with 13 papers") were committed
+before any paid v2 run (analysis/PREREGISTRATION-v2-test.md), and run_slice refuses a v2 test run that does not
+match that file. The run used commit b457751, with no limit, and covered all 191 questions.
+
+| Test | Accuracy | hit@10 | value@10 | Abstention | Failures | Cost |
+| --- | --- | --- | --- | --- | --- | --- |
+| Hybrid + contexts | 91.4 % | 92.6 % | 93.1 % | 100 % | 15 | $6.79 |
+| v2-best | 93.1 % | 95.1 % | 94.9 % | 93.3 % | 13 | $9.53 |
+
+**Verdict:** +1.7 points [+0.0, +5.8], no clear difference. Better on 2 papers, tied on 11, worse on none; with
+one paper left out, +0.6 to +2.2 points. v2 finds more gold chunks and gives up less often, but it made up one
+answer to an unanswerable question, and it costs 40 % more because neighbours add about 50 % more text.
+
+## 10. Question check (50 random questions)
+
+The question builder drew 50 random answerable questions for a hand check (data/questions_review.csv). Each was
+checked by **GPT-6.2-Astra** (OpenAI, reasoning effort max), a model family independent of the Claude model that
+worded the questions. GPT got the question, its gold row and the whole gold paper, and was asked three things:
+- Does the paper report the gold value for exactly this alloy, process and condition?
+- Would a careful reader reach the gold value and not a sibling value?
+- Is anything wrongly worded?
+
+It ran read-only, with one fresh session per question; the 50 checks used 1.57 million tokens. The verdicts are in
+[`results/question-check-gpt-6.2-astra.csv`](../results/question-check-gpt-6.2-astra.csv).
+
+| Outcome | Questions |
+| --- | --- |
+| Gold value found in the paper | **50 of 50** (no wrong gold value, none missing from the text) |
+| No problem at all | 19 |
+| Wording or encoding issue that does not change the answer | 28 |
+| Could change the answer | 3 |
+
+**The 28 issues that do not change the answer:**
+- **12: "23 °C" where the paper says only "room temperature"**, sometimes also without the strain rate. The
+  structured conditions store room temperature as 23 °C. One of them, q0288, sits in a table row labelled
+  −23 °C and needs a human look.
+- **9: a process step encoded differently from the paper.**
+  - In 4 questions on one paper, a 1,400 °C mold temperature is recorded as the induction-melting temperature.
+  - In 3, a minimum time held molten is recorded as the arc-melting time.
+  - In 2, the preparation of a steel substrate is listed as part of a coating powder's history.
+- **5: the paper's own tables label the alloy inconsistently** (Cu3 in one table, Cu5 in the other), so the
+  process attribution is uncertain but the value is unique.
+- **2: corrosion questions that omit the test solution and the reference electrode.**
+
+**The 3 that could change the answer:**
+- **q0022** (figure-only, so outside the headline): the question does not say "crack initiation", and the paper
+  also reports a higher toughness after crack growth.
+- **q0267:** the question does not say which grain-size mean. The paper gives an EBSD mean (39.5 μm, the gold
+  value) and ASTM means of 127 and 90 μm. Fittingly, hybrid search answered a sibling value here, and the
+  contexts row answered it correctly.
+- **q0078:** the denominator of a boundary fraction (CSL boundaries or all grain boundaries) is not stated.
+
+**What this means.** The gold values hold up. Nearly all issues come from the structured ground truth (the process
+strings and the conditions), which the wording step was required to keep. They were not introduced by the LLM
+wording. About 3 in 50 questions (6 %, Wilson 95 % interval 2-16 %) may allow a second reading. That is a small
+ceiling below 100 % and would not change any verdict. Four items are worth a human expert's look: q0288, q0267,
+q0078 and q0022. This is an LLM check, not an expert review.
+
+## 11. Cost
+
+| Item | Cost |
+| --- | --- |
+| Question wording (Claude Opus 5.5, 321 questions) | $1.17 |
+| Chunk contexts (Claude Haiku 5.5, 5,121 chunks) | $1.96 |
+| Dev answer runs (10 rows, including the agent and its smoke test) | $32.18 |
+| Test answer runs (11 rows) | $54.13 |
+| v2 dev and test answer runs | $15.74 |
+| **Total (Anthropic API)** | **$105.18** |
+
+The retrieval-only sweep and every test of the code cost nothing.
+
+## 12. Limitations
+
+- **Small sample.** 19 gold papers: 6 for dev and 13 for test. Intervals are wide, and section 8 shows how far a
+  dev result can move.
+- **Partial gold location.** hit@k exists only where the gold chunk can be located (81 of 175 answerable test
+  questions). value@k covers everything, but it can count a coincidental number.
+- **One domain.** High-entropy alloys from one benchmark.
+- **One answer model.** Claude Opus 5.5 at effort low; other models may abstain less and guess more.
+- **Interval coverage.** With 13 clusters, the bootstrap covers about 91 % for a nominal 95 %.
+- **The question check is an LLM's.** It is independent of the wording model, but it is not an expert review.
+
+## 13. What I would try next
+
+- **Quote questions (77.4 %).** Better retrieval for prose: a sentence-level index or a small window around each
+  number.
+- **The agent with v2 retrieval.** Plus an explicit "abstain unless a chunk states the value" check, to stop the
+  made-up answers.
+- **A table-aware reranker.** Or rerank only text chunks and pass tables through.
+- **A larger corpus.** The whole-paper row stops being possible there, so search quality matters more.

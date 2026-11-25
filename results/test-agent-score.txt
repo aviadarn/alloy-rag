@@ -1,0 +1,30 @@
+run test-agent: retriever agent, k 10, cost $7.2777
+
+test: 190 questions in the headline (175 answerable), and figure-only questions apart: 1
+metric                  headline  figure_only
+gold_chunk_found_rate   46.3%     100.0%
+hit@1                   7.4%      0.0%
+hit@5                   39.5%     0.0%
+hit@10                  54.3%     0.0%
+value@1                 38.3%     -
+value@5                 72.6%     -
+value@10                93.1%     -
+accuracy                93.1%     0.0%
+wrong_state_rate        1.1%      100.0%
+citation_ok_rate        100.0%    100.0%
+other_paper_rate        0.0%      0.0%
+wrong_other_paper_rate  0.0%      0.0%
+abstention_accuracy     86.7%     -
+false_abstain_rate      4.0%      0.0%
+refusals                0         0
+errors                  0         0
+unit_assumed            2         0
+unit_errors             2         0
+
+source_type   n   gold_chunk_found_rate  hit@1  hit@5  hit@10  value@10  accuracy  wrong_state_rate
+figure        1   100.0%                 0.0%   0.0%   0.0%    -         0.0%      100.0%
+none          77  0.0%                   -      -      -       96.1%     94.8%     1.3%
+quote         31  51.6%                  37.5%  56.2%  75.0%   87.1%     83.9%     0.0%
+section       3   33.3%                  0.0%   0.0%   0.0%    66.7%     66.7%     33.3%
+table         64  100.0%                 0.0%   35.9%  50.0%   93.8%     96.9%     0.0%
+unanswerable  15  -                      -      -      -       -         -         -

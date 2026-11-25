@@ -1,0 +1,6 @@
+run             retriever  k   n    hit@10               value@10            accuracy            wrong_state                                       wrong_other_paper  citation_ok          abstention_accuracy                                    cost $
+dev-hybrid      hybrid     10  125  76.8% [34.5, 98.9]   75.7% [44.3, 95.7]  74.8% [42.8, 94.3]  0.9% [0.0, 2.2]                                   0.0%               96.5% [88.9, 100.0]  100.0% (14/14) [Wilson 78.5, 100; ignores clustering]  3.8920
+dev-hybrid-ctx  hybrid     10  125  90.9% [80.8, 100.0]  91.0% [81.6, 99.1]  89.2% [81.5, 96.6]  0.9% [0.0, 2.2]                                   0.0%               98.0% [95.5, 100.0]  100.0% (14/14) [Wilson 78.5, 100; ignores clustering]  4.4705
+dev-agent       agent      10  125  85.9% [77.6, 97.1]   82.9% [70.0, 94.7]  91.9% [78.8, 98.6]  0.0% (0/111) [Wilson 0, 3.3; ignores clustering]  0.0%               98.1% [95.3, 100.0]  85.7% [62.5, 100.0]                                    5.2100
+
+95% intervals in brackets: paper-level cluster bootstrap, B = 2000, seed 0. Question-level intervals are in summary.json, for comparison only. A rate of 0% or 100% has a zero-width interval, so it shows its count and a question-level Wilson interval, which ignores the paper clustering.

@@ -1,0 +1,30 @@
+run test-dense: retriever dense, k 10, cost $5.7766
+
+test: 190 questions in the headline (175 answerable), and figure-only questions apart: 1
+metric                  headline  figure_only
+gold_chunk_found_rate   46.3%     100.0%
+hit@1                   6.2%      0.0%
+hit@5                   24.7%     0.0%
+hit@10                  45.7%     0.0%
+value@1                 25.1%     -
+value@5                 52.0%     -
+value@10                64.0%     -
+accuracy                61.1%     0.0%
+wrong_state_rate        0.6%      0.0%
+citation_ok_rate        99.1%     -
+other_paper_rate        0.0%      -
+wrong_other_paper_rate  0.0%      -
+abstention_accuracy     100.0%    -
+false_abstain_rate      36.6%     100.0%
+refusals                0         0
+errors                  0         0
+unit_assumed            0         0
+unit_errors             0         0
+
+source_type   n   gold_chunk_found_rate  hit@1  hit@5  hit@10  value@10  accuracy  wrong_state_rate
+figure        1   100.0%                 0.0%   0.0%   0.0%    -         0.0%      0.0%
+none          77  0.0%                   -      -      -       59.7%     57.1%     1.3%
+quote         31  51.6%                  31.2%  68.8%  68.8%   67.7%     61.3%     0.0%
+section       3   33.3%                  0.0%   0.0%   0.0%    0.0%      0.0%      0.0%
+table         64  100.0%                 0.0%   14.1%  40.6%   70.3%     68.8%     0.0%
+unanswerable  15  -                      -      -      -       -         -         -

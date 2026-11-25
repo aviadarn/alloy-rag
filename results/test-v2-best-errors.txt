@@ -1,0 +1,19 @@
+errors of test-v2-best: v2, section chunks, k 10, claude-opus-5-5
+190 headline questions, 13 failed; figure-only apart: 1, 1 failed
+
+type                          count  % of failures  % of headline
+no_answer                     0      0.0%           0.0%
+made_up_answer                1      7.7%           0.5%
+gave_up_answer_retrieved      1      7.7%           0.5%
+gave_up_answer_not_retrieved  10     76.9%          5.3%
+wrong_state                   1      7.7%           0.5%
+unit_problem                  0      0.0%           0.0%
+other_paper                   0      0.0%           0.0%
+near_miss                     0      0.0%           0.0%
+table_cut                     0      0.0%           0.0%
+read_wrong                    0      0.0%           0.0%
+search_missed_located         0      0.0%           0.0%
+search_missed_unlocated       0      0.0%           0.0%
+other                         0      0.0%           0.0%
+all failures                  13     100.0%         6.8%
+

@@ -1,0 +1,19 @@
+# Result files
+
+The numeric outputs behind README.md and analysis/RESULTS.md, copied from the local `runs/` folders, which are not
+committed because they hold the full answer records. These files hold numbers, question ids and short notes only, and
+no paper text.
+
+| Files | What they are |
+| --- | --- |
+| `test-compare.txt`, `dev-compare.txt`, `dev7-compare.txt`, `dev-agent-compare.txt` | Side-by-side tables of every row, with paper-level 95 % intervals (`score --compare --ci`) |
+| `test-aa.txt` | The A/A noise check: the hybrid row run twice on test |
+| `paired-*-vs-*.txt` | Paired comparisons, B minus A (`score --paired`, with `--aa` and leave-one-paper-out on test) |
+| `<run>-score.txt` | One run's full metrics, by split and by source type (`score --run`) |
+| `<run>-errors.txt`, `errors-compare-hybrid-ctx.txt` | Failure types per run, and how questions moved between types (`errors`) |
+| `v2-sweep-dev.md`, `v2-sweep-dev-best.md` | The retrieval-only v2 sweeps on dev (`sweep`) |
+| `question-check-gpt-6.2-astra.csv` | GPT-6.2-Astra's verdict on 50 random questions |
+
+The pre-registered comparisons are `paired-test-bm25-vs-test-hybrid.txt`,
+`paired-test-hybrid-vs-test-hybrid-ctx.txt`, `paired-test-hybrid-fixed-vs-test-hybrid.txt`, and, under its own
+pre-registration, `paired-test-hybrid-ctx-vs-test-v2-best.txt`.

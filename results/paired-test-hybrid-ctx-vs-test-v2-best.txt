@@ -1,0 +1,31 @@
+test-v2-best (B) minus test-hybrid-ctx (A): test, 190 shared headline questions from 13 papers, 0 dropped (in one run only)
+95% intervals: paired paper-level bootstrap, B = 2000, seed 0, drawing the same papers for both runs. Differences are in percentage points (pp).
+A/A gap: how far apart test-hybrid and test-hybrid-aa landed. A clear difference must be larger.
+
+metric               test-hybrid-ctx  test-v2-best  B - A    95% CI         A/A gap  verdict
+accuracy             91.4%            93.1%         +1.7 pp  [+0.0, +5.8]   0.6 pp   no clear difference
+hit@10               92.6%            95.1%         +2.5 pp  [+0.0, +10.0]  0.0 pp   no clear difference
+value@10             93.1%            94.9%         +1.7 pp  [+0.0, +5.8]   0.0 pp   no clear difference
+wrong_state_rate     0.6%             0.6%          +0.0 pp  [+0.0, +0.0]   0.6 pp   no clear difference
+abstention_accuracy  100.0%           93.3%         -6.7 pp  [-25.0, +0.0]  0.0 pp   no clear difference
+citation_ok_rate     100.0%           100.0%        +0.0 pp  [+0.0, +0.0]   1.5 pp   no clear difference
+
+Leave one paper out, accuracy only. This describes how much single papers matter; it is not a second verdict rule.
+  B is better on 2 of 13 papers, tied on 11, worse on 0.
+  With one paper left out, B - A ranges from +0.6 to +2.2 pp.
+  The verdict "no clear difference" holds in 13 of 13.
+
+left out                           B - A    95% CI        verdict
+doi_10_1016__j_proeng_2012_03_043  +1.8 pp  [+0.0, +6.0]  no clear difference
+doi_10_1038__s41467_019_08460_2    +1.8 pp  [+0.0, +6.1]  no clear difference
+doi_10_1038__s41467_019_10533_1    +1.8 pp  [+0.0, +6.2]  no clear difference
+doi_10_1038__s41598_017_16509_9    +0.6 pp  [+0.0, +1.5]  no clear difference
+doi_10_1038__s41598_019_43329_w    +2.1 pp  [+0.0, +6.9]  no clear difference
+doi_10_1155__2019__2157592         +1.7 pp  [+0.0, +5.7]  no clear difference
+doi_10_3390__e18050189             +1.8 pp  [+0.0, +5.7]  no clear difference
+doi_10_3390__e21010015             +2.2 pp  [+0.0, +7.6]  no clear difference
+doi_10_3390__e21020114             +1.5 pp  [+0.0, +6.9]  no clear difference
+doi_10_3390__e21030288             +1.8 pp  [+0.0, +6.2]  no clear difference
+doi_10_3390__ma12071136            +1.9 pp  [+0.0, +6.5]  no clear difference
+doi_10_3390__met10111466           +1.9 pp  [+0.0, +6.4]  no clear difference
+doi_10_3390__met9030351            +1.7 pp  [+0.0, +5.6]  no clear difference

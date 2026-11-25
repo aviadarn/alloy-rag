@@ -1,0 +1,27 @@
+Error types, test-hybrid-ctx (B) minus test-hybrid (A): 190 shared headline questions, 0 dropped (in one run only)
+
+type                          test-hybrid  test-hybrid-ctx  B - A
+correct                       130          160              +30
+correct_abstention            15           15               +0
+no_answer                     0            0                +0
+made_up_answer                0            0                +0
+gave_up_answer_retrieved      2            1                -1
+gave_up_answer_not_retrieved  37           13               -24
+wrong_state                   3            1                -2
+unit_problem                  0            0                +0
+other_paper                   0            0                +0
+near_miss                     3            0                -3
+table_cut                     0            0                +0
+read_wrong                    0            0                +0
+search_missed_located         0            0                +0
+search_missed_unlocated       0            0                +0
+other                         0            0                +0
+failures                      45           15               -30
+
+Moved between types (A -> B): 34 questions
+  correct -> gave_up_answer_retrieved (1): q0224
+  correct -> gave_up_answer_not_retrieved (1): q0209
+  gave_up_answer_retrieved -> correct (2): q0042, q0236
+  gave_up_answer_not_retrieved -> correct (25): q0004, q0010, q0037, q0039, q0041, q0045, q0060, q0086, q0105, q0109, q0130, q0133, q0150, q0165, q0174, q0204, q0206, q0235, q0246, q0256, q0279, q0292, q0296, q0308, q0320
+  wrong_state -> correct (2): q0214, q0267
+  near_miss -> correct (3): q0085, q0200, q0271
