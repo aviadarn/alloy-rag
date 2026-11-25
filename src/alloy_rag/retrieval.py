@@ -176,8 +176,8 @@ class HybridRetriever:
     to calibrate them against each other.
 
     Why weights: with equal weights, a chunk that only one list finds scores at most 1/61, while a chunk that both
-    lists rank lower can beat it. On dev, dense alone found the e16020870 Table 3 chunk for 12 of 17 questions and
-    BM25 never did, so plain RRF lost it every time. A dense weight above 1 lets a strong dense-only find survive.
+    lists rank lower can beat it. So a chunk that dense ranks first and BM25 misses can drop out of the top k. A
+    dense weight above 1 lets a strong dense-only find survive.
     """
 
     def __init__(
@@ -263,7 +263,8 @@ class WholePaperRetriever:
 
     Retrieval cannot miss here, but the answer model has to find the value in a whole paper instead of in 10
     chunks. k is not applied, and every chunk gets the score 1. The answer step caches the paper in the prompt, so
-    the later questions about the same paper read it from the cache, at $0.20 instead of $4 per million tokens.
+    the later questions about the same paper read it from the cache, at the cache-read price instead of the input
+    price (answer.USD_PER_MILLION_TOKENS).
     """
 
     def __init__(self, chunks: list[Chunk]):

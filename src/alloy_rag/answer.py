@@ -84,8 +84,9 @@ def _message_content(question: str, chunks: list[Chunk], cache_excerpts: bool) -
 
     With cache_excerpts, the first block holds the excerpts and is marked for the prompt cache, and the second holds
     the question and the rules. The cache is a prefix match: a later request that starts with the same excerpt block
-    reads it from the cache, which costs $0.20 instead of $4 per million tokens. So every question about one paper
-    after the first pays little for the paper. The two blocks hold the same words as build_prompt's string.
+    reads it from the cache, at the cache-read price instead of the input price (USD_PER_MILLION_TOKENS). So every
+    question about one paper after the first pays little for the paper. The two blocks hold the same words as
+    build_prompt's string.
     """
     if not (cache_excerpts and chunks):
         return build_prompt(question, chunks)
