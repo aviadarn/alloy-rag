@@ -23,8 +23,17 @@ records B minus A. Both runs find the same papers hard or easy, and drawing the 
 part. So the paired interval of the difference is narrower than two separate intervals would suggest.
 
 The random generator is numpy's default_rng with a fixed seed, so the same rows always give the same interval.
+
+Two helpers describe what the interval cannot show:
+
+- A rate of 0 % or 100 % gives an interval of zero width, because every resample is also 0 % or 100 %. For those,
+  rate_counts gives the count (such as 14 of 14) and wilson_interval a question-level Wilson interval. The Wilson
+  interval treats the questions as independent, so it ignores the paper clustering, and it is labelled that way.
+- per_cluster and leave_one_out show how much single papers drive a paired difference: the difference on each paper
+  alone, and the paired bootstrap again with each paper left out in turn. They describe; they decide nothing.
 """
 
+import math
 from collections.abc import Callable
 
 import numpy as np
@@ -36,6 +45,8 @@ ClusterOf = Callable[[dict], str]
 
 # The middle 95 % of the resampled values: from the 2.5th to the 97.5th percentile.
 PERCENTILES = (2.5, 97.5)
+# The normal quantile of a 95 % interval, for the Wilson interval.
+Z_95 = 1.959963984540054
 CLEAR = "clear difference"
 NOT_CLEAR = "no clear difference"
 
@@ -102,6 +113,85 @@ def verdict(paired: dict, aa_gap: float | None) -> str:
     excludes_zero = paired["lo"] > 0 or paired["hi"] < 0
     above_noise = aa_gap is None or abs(paired["diff"]) > aa_gap
     return CLEAR if excludes_zero and above_noise else NOT_CLEAR
+
+
+def rate_counts(rows: list[dict], metric: Metric) -> tuple[int, int]:
+    """The k and n behind a rate: k rows of n count as 1. Example: abstention accuracy 100 % is 14 of 14.
+
+    The counts come from the metric itself, so no metric is defined twice. A row counts in n when the metric of that
+    row alone has a value, and in k when that value is 1. This works for a metric that is the share of rows where
+    something is true, over the rows where it is set, as every headline rate is. Any other metric is refused.
+    """
+    values = [value for value in (metric([row]) for row in rows) if value is not None]
+    if any(value not in (0.0, 1.0) for value in values):
+        raise ValueError("rate_counts needs a metric whose value on one row is 0 or 1")
+    return int(sum(values)), len(values)
+
+
+def wilson_interval(k: int, n: int, z: float = Z_95) -> tuple[float, float]:
+    """The 95 % Wilson score interval for k successes out of n independent trials.
+
+    Unlike the bootstrap, it has width at 0 of n and n of n. Example: 14 of 14 gives about [0.785, 1], so the true
+    rate could still be as low as 78.5 %. It treats the n questions as independent, so it ignores the paper
+    clustering, and with clustered questions it is too narrow too.
+    """
+    p = k / n
+    center = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    # At k = 0 or k = n, one end is exactly 0 or 1; rounding could otherwise leave it a hair off.
+    lo = 0.0 if k == 0 else max(0.0, center - half)
+    hi = 1.0 if k == n else min(1.0, center + half)
+    return lo, hi
+
+
+def per_cluster(rows_a: list[dict], rows_b: list[dict], metric: Metric, cluster_of: ClusterOf) -> list[dict]:
+    """The metric of each cluster alone, in both runs: [{cluster, a, b, diff}], with the clusters in sorted order.
+
+    diff is B minus A, or None when either run has no value on that cluster. Only questions in both runs are used.
+    """
+    by_qid_b = _by_qid(rows_b)
+    shared_a = [row for row in rows_a if row["qid"] in by_qid_b]
+    clusters = sorted({cluster_of(row) for row in shared_a})
+    entries = []
+    for cluster in clusters:
+        group_a = [row for row in shared_a if cluster_of(row) == cluster]
+        group_b = [by_qid_b[row["qid"]] for row in group_a]
+        entries.append(
+            {
+                "cluster": cluster,
+                "a": metric(group_a),
+                "b": metric(group_b),
+                "diff": _difference(metric, group_a, group_b),
+            }
+        )
+    return entries
+
+
+def leave_one_out(
+    rows_a: list[dict], rows_b: list[dict], metric: Metric, cluster_of: ClusterOf, B: int = 2000, seed: int = 0
+) -> list[dict]:
+    """The paired bootstrap again with each cluster left out in turn: [{cluster, **paired_bootstrap result}].
+
+    It shows whether one paper carries a difference. Example: if B minus A is +30 points with all papers, but +12
+    points with one paper left out, that one paper carries more than half of the difference.
+    """
+    # The clusters of the questions both runs contain, as in per_cluster.
+    qids_b = {row["qid"] for row in rows_b}
+    clusters = sorted({cluster_of(row) for row in rows_a if row["qid"] in qids_b})
+    return [
+        {
+            "cluster": cluster,
+            **paired_bootstrap(
+                [row for row in rows_a if cluster_of(row) != cluster],
+                [row for row in rows_b if cluster_of(row) != cluster],
+                metric,
+                cluster_of,
+                B,
+                seed,
+            ),
+        }
+        for cluster in clusters
+    ]
 
 
 def _draws(n_clusters: int, B: int, seed: int) -> np.ndarray:

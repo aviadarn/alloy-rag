@@ -1,6 +1,14 @@
 import pytest
 
-from alloy_rag.bootstrap import cluster_bootstrap, paired_bootstrap, verdict
+from alloy_rag.bootstrap import (
+    cluster_bootstrap,
+    leave_one_out,
+    paired_bootstrap,
+    per_cluster,
+    rate_counts,
+    verdict,
+    wilson_interval,
+)
 
 
 def make_rows(papers: dict[str, list[bool | None]], prefix: str = "q") -> list[dict]:
@@ -123,6 +131,20 @@ def test_no_rows_give_no_interval():
     assert (result["n_clusters"], result["n_rows"]) == (0, 0)
 
 
+def test_a_drawn_paper_brings_all_its_questions_so_a_big_paper_weighs_more():
+    rows = make_rows({"small": [True], "big": [True] * 9})
+    sizes = set()
+
+    def record_size(sample: list[dict]) -> float:
+        sizes.add(len(sample))
+        return 0.0
+
+    cluster_bootstrap(rows, record_size, by_paper, B=200)
+
+    # A draw of 2 papers: small twice (2 rows), one of each (10 rows) or big twice (18 rows). The point uses 10 rows.
+    assert sizes == {2, 10, 18}
+
+
 # --- paired_bootstrap ---
 
 
@@ -216,3 +238,57 @@ def test_an_interval_that_excludes_zero_with_a_diff_at_or_below_the_aa_gap_is_no
 
 def test_a_diff_that_could_not_be_measured_has_no_verdict():
     assert verdict({"diff": None, "lo": None, "hi": None}, aa_gap=0.01) == "not measurable"
+
+
+# --- Counts and the Wilson interval, for rates of 0 % or 100 % ---
+
+
+def test_the_wilson_interval_of_14_of_14_and_of_0_of_111():
+    lo, hi = wilson_interval(14, 14)
+    assert lo == pytest.approx(0.785, abs=0.001) and hi == 1.0
+    lo, hi = wilson_interval(0, 111)
+    assert lo == 0.0 and hi == pytest.approx(0.0335, abs=0.0005)
+
+
+def test_the_wilson_interval_of_half_is_symmetric_around_half():
+    lo, hi = wilson_interval(5, 10)
+    assert lo == pytest.approx(0.2366, abs=0.0001) and lo + hi == pytest.approx(1.0)
+
+
+def test_rate_counts_reads_k_and_n_from_the_metric_itself():
+    # A row counts in n when the metric of that row alone has a value, and in k when that value is 1.
+    rows = make_rows({"p1": [True, None, False], "p2": [True]})
+    assert rate_counts(rows, accuracy) == (2, 3)
+
+
+def test_rate_counts_refuses_a_metric_that_is_not_a_share_of_rows():
+    with pytest.raises(ValueError, match="0 or 1"):
+        rate_counts(MIXED, lambda rows: 0.5)
+
+
+# --- Leave one paper out ---
+
+# B is better on p1 and p3, tied on p2 and worse on p4.
+LOO_A = make_rows({"p1": [True, False], "p2": [True, True], "p3": [False, False], "p4": [True]})
+LOO_B = make_rows({"p1": [True, True], "p2": [True, True], "p3": [False, True], "p4": [False]})
+
+
+def test_per_cluster_gives_the_metric_of_each_paper_alone_in_both_runs():
+    per = per_cluster(LOO_A, LOO_B, accuracy, by_paper)
+
+    assert [(entry["cluster"], entry["a"], entry["b"], entry["diff"]) for entry in per] == [
+        ("p1", 0.5, 1.0, 0.5),
+        ("p2", 1.0, 1.0, 0.0),
+        ("p3", 0.0, 0.5, 0.5),
+        ("p4", 1.0, 0.0, -1.0),
+    ]
+
+
+def test_leave_one_out_runs_the_paired_bootstrap_once_without_each_paper():
+    loo = leave_one_out(LOO_A, LOO_B, accuracy, by_paper, B=200)
+
+    assert [entry["cluster"] for entry in loo] == ["p1", "p2", "p3", "p4"]
+    without_p4 = loo[3]
+    # Without p4 (the last row of each run): A is right on 3 of 6 questions and B on 5 of 6.
+    assert without_p4["diff"] == pytest.approx(2 / 6)
+    assert without_p4 == {"cluster": "p4", **paired_bootstrap(LOO_A[:-1], LOO_B[:-1], accuracy, by_paper, B=200)}

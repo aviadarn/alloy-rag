@@ -2,7 +2,7 @@
 
     uv run python -m alloy_rag.score --run runs/<run_id> --data data
     uv run python -m alloy_rag.score --compare runs/a runs/b ... [--ci]
-    uv run python -m alloy_rag.score --paired runs/a runs/b [--aa runs/x runs/x2] --data data
+    uv run python -m alloy_rag.score --paired runs/a runs/b [--aa runs/x runs/x2] [--loo] --data data
     uv run python -m alloy_rag.score --aa runs/x runs/x2 --data data
 
 --run reads the run's config.json, answers.jsonl and cost.json, the corpus and data/questions.jsonl. It writes
@@ -10,11 +10,14 @@ scores.jsonl (one line per question) and summary.json into the run folder, and p
 also holds 95 % intervals for the headline metrics (D19): ci_paper resamples papers and is the one to report;
 ci_question resamples single questions and is kept only for comparison. bootstrap.py explains the method.
 --compare reads the summary.json of each run and prints one row per run. With --ci, each headline metric shows its
-paper-level interval, as in "50.0% [31.2, 68.8]".
+paper-level interval, as in "50.0% [31.2, 68.8]". A rate of 0 % or 100 % has an interval of zero width; it shows
+its count and a question-level Wilson interval instead, as in "100.0% (14/14) [Wilson 78.5, 100; ignores clustering]".
 --paired reads the scores.jsonl of two scored runs and prints, for each headline metric, the difference B minus A on
-the questions both runs answered, its paired 95 % interval and a verdict. --aa names two runs with identical configs
-(D20): on its own it prints how far apart they landed, the noise floor; with --paired, a difference must be larger
-than that gap to count as a clear difference. Both read the paper of each question from --data.
+the questions both runs contain (abstentions included), its paired 95 % interval and a verdict. For accuracy, it
+also describes how much single papers matter, by leaving each paper out in turn; --loo prints each of those
+intervals. --aa names two runs with identical configs (D20): on its own it prints how far apart they landed, the
+noise floor; with --paired, a difference must be larger than that gap to count as a clear difference. A verdict
+made without an A/A gap says "(no A/A gap)". Both read the paper of each question from --data.
 
 D12: a closed-book run (no retriever, or k = 0) that is right on more than 15 % of the answerable dev questions
 prints a loud warning. The model may have memorized these papers, and then the retrieval rows prove little.
@@ -26,7 +29,15 @@ from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
-from alloy_rag.bootstrap import cluster_bootstrap, paired_bootstrap, verdict
+from alloy_rag.bootstrap import (
+    cluster_bootstrap,
+    leave_one_out,
+    paired_bootstrap,
+    per_cluster,
+    rate_counts,
+    verdict,
+    wilson_interval,
+)
 from alloy_rag.chunking import Chunk, load_corpus
 
 # The hash of questions.jsonl and the papers that run_slice records in config.json, to check a run's data.
@@ -72,14 +83,20 @@ BOOTSTRAP_SEED = 0
 CI_SETTINGS = {"level": 0.95, "B": BOOTSTRAP_B, "seed": BOOTSTRAP_SEED, "interval": "percentile"}
 CI_NOTE = (
     f"95% intervals in brackets: paper-level cluster bootstrap, B = {BOOTSTRAP_B}, seed {BOOTSTRAP_SEED}. "
-    "Question-level intervals are in summary.json, for comparison only."
+    "Question-level intervals are in summary.json, for comparison only. A rate of 0% or 100% has a zero-width "
+    "interval, so it shows its count and a question-level Wilson interval, which ignores the paper clustering."
 )
+WILSON_NOTE = "question-level Wilson score interval: it ignores paper clustering"
 CI_NOTE_PAIRED = (
     f"95% intervals: paired paper-level bootstrap, B = {BOOTSTRAP_B}, seed {BOOTSTRAP_SEED}, drawing the same papers "
     "for both runs. Differences are in percentage points (pp)."
 )
 # The config.json args that may differ between the two runs of an A/A pair: the run's name and the folders.
 AA_FREE_ARGS = {"run_id", "runs_dir", "data", "cache_dir"}
+# The A/A pair should contain at least this share of the questions that A and B share, or its gaps may not fit them.
+AA_MIN_SHARED = 0.9
+# The primary metric. --paired describes leave-one-paper-out for it alone.
+PRIMARY_METRIC = "accuracy"
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -87,7 +104,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.compare:
         print(format_comparison([_load_summary(run_dir) for run_dir in args.compare], ci=args.ci))
     elif args.paired:
-        print(paired_report(*args.paired, args.aa, args.data))
+        print(paired_report(*args.paired, args.aa, args.data, loo=args.loo))
     elif args.aa:
         print(aa_report(*args.aa, args.data))
     else:
@@ -102,6 +119,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     mode.add_argument("--paired", type=Path, nargs=2, metavar=("A", "B"), help="two scored runs: print B minus A")
     parser.add_argument("--aa", type=Path, nargs=2, metavar=("X", "X2"), help="two scored runs with identical configs")
     parser.add_argument("--ci", action="store_true", help="with --compare: show the paper-level 95%% intervals")
+    parser.add_argument("--loo", action="store_true", help="with --paired: print B - A with each paper left out")
     parser.add_argument("--data", type=Path, help="folder with papers/ and questions.jsonl, for --run, --paired, --aa")
     args = parser.parse_args(argv)
     if not (args.run or args.compare or args.paired or args.aa):
@@ -110,6 +128,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--aa goes alone or with --paired")
     if args.ci and not args.compare:
         parser.error("--ci goes with --compare")
+    if args.loo and not args.paired:
+        parser.error("--loo goes with --paired")
     if (args.run or args.paired or args.aa) and args.data is None:
         parser.error("--run, --paired and --aa need --data")
     return args
@@ -216,11 +236,23 @@ def headline_intervals(headline: list[dict], cluster_of: Callable[[dict], str]) 
     intervals = {}
     for split in sorted({row["split"] for row in headline}):
         rows = [row for row in headline if row["split"] == split]
-        intervals[split] = {
-            name: cluster_bootstrap(rows, headline_metric(name), cluster_of, BOOTSTRAP_B, BOOTSTRAP_SEED)
-            for name in CI_METRICS
-        }
+        intervals[split] = {name: _interval(rows, name, cluster_of) for name in CI_METRICS}
     return intervals
+
+
+def _interval(rows: list[dict], name: str, cluster_of: Callable[[dict], str]) -> dict:
+    """The bootstrap interval of one metric. A zero-width interval also gets "wilson": the count and a Wilson interval.
+
+    At 0 % or 100 %, every resample gives the same value, so the interval has no width, and that would read as
+    certainty. Example: 14 of 14 gives [100, 100], but the Wilson interval is about [78.5, 100].
+    """
+    metric = headline_metric(name)
+    interval = cluster_bootstrap(rows, metric, cluster_of, BOOTSTRAP_B, BOOTSTRAP_SEED)
+    if interval["lo"] is not None and interval["lo"] == interval["hi"]:
+        k, n = rate_counts(rows, metric)
+        lo, hi = wilson_interval(k, n)
+        interval["wilson"] = {"k": k, "n": n, "lo": lo, "hi": hi, "note": WILSON_NOTE}
+    return interval
 
 
 def paired_metrics(rows_a: list[dict], rows_b: list[dict], paper_of: dict[str, str]) -> dict[str, dict]:
@@ -233,20 +265,33 @@ def paired_metrics(rows_a: list[dict], rows_b: list[dict], paper_of: dict[str, s
     }
 
 
-def paired_report(dir_a: Path, dir_b: Path, aa_dirs: list[Path] | None, data_dir: Path) -> str:
+def paired_report(dir_a: Path, dir_b: Path, aa_dirs: list[Path] | None, data_dir: Path, loo: bool = False) -> str:
     """The --paired table: for each headline metric, B minus A, its paired 95 % interval and a verdict.
 
-    With an A/A pair, a difference must also be larger than the A/A gap of its metric to be clear (D20).
+    With an A/A pair, a difference must also be larger than the A/A gap of its metric to be clear (D20). The A/A
+    pair must be on the split of A and B. A verdict without an A/A gap is marked "(no A/A gap)". Below the table
+    comes the leave-one-paper-out description of accuracy; with loo, also the interval without each paper.
     """
     paper_of = _paper_ids(data_dir)
     run_a, run_b = load_scored(dir_a, paper_of), load_scored(dir_b, paper_of)
     if run_a["split"] != run_b["split"]:
         raise SystemExit(f"{run_a['name']} is on {run_a['split']} and {run_b['name']} on {run_b['split']}")
     results = paired_metrics(run_a["rows"], run_b["rows"], paper_of)
-    runs, aa_warning = [run_a, run_b], None
+    runs, aa_warnings = [run_a, run_b], []
     if aa_dirs:
         x, x2 = load_scored(aa_dirs[0], paper_of), load_scored(aa_dirs[1], paper_of)
-        runs, aa_warning = [*runs, x, x2], _aa_warning(x, x2)
+        # An A/A pair on another split shares no question with A and B. Its gaps would all be missing, and every
+        # verdict would quietly read only the interval.
+        for run in (x, x2):
+            if run["split"] != run_a["split"]:
+                raise SystemExit(
+                    f"the A/A runs must be on {run_a['split']}, the split of the A/B pair, "
+                    f"but {run['name']} is on {run['split']}"
+                )
+        runs = [*runs, x, x2]
+        aa_warnings = [
+            warning for warning in (_aa_warning(x, x2), _aa_coverage_warning(run_a, run_b, x, x2)) if warning
+        ]
         gaps = {name: _gap(result) for name, result in paired_metrics(x["rows"], x2["rows"], paper_of).items()}
         gap_note = f"A/A gap: how far apart {x['name']} and {x2['name']} landed. A clear difference must be larger."
     else:
@@ -255,12 +300,65 @@ def paired_report(dir_a: Path, dir_b: Path, aa_dirs: list[Path] | None, data_dir
 
     header = ["metric", run_a["name"], run_b["name"], "B - A", "95% CI", "A/A gap", "verdict"]
     rows = [
-        [*_diff_cells(name, result), _points(gaps[name]), verdict(result, gaps[name])]
+        [*_diff_cells(name, result), _points(gaps[name]), _verdict_cell(result, gaps[name])]
         for name, result in results.items()
     ]
     intro = _pair_intro(f"{run_b['name']} (B) minus {run_a['name']} (A)", run_a["split"], results)
-    warnings = _data_warnings(data_dir, runs) + ([aa_warning] if aa_warning else [])
-    return "\n".join([intro, CI_NOTE_PAIRED, gap_note, "", *_table(header, rows), *_loud(warnings)])
+    loo_lines, loo_notes = _leave_one_out_lines(run_a, run_b, paper_of, results[PRIMARY_METRIC], gaps, loo)
+    notes = _notes(_skipped_notes("B - A", results) + loo_notes)
+    warnings = _data_warnings(data_dir, runs) + aa_warnings
+    return "\n".join([intro, CI_NOTE_PAIRED, gap_note, "", *_table(header, rows), *loo_lines, *notes, *_loud(warnings)])
+
+
+def _leave_one_out_lines(
+    run_a: dict, run_b: dict, paper_of: dict[str, str], full: dict, gaps: dict, show_each: bool
+) -> tuple[list[str], list[str]]:
+    """How much single papers matter for the primary metric: a description, not a second verdict rule.
+
+    It gives the papers where B is better, tied or worse; the range of B minus A with each paper left out; and in
+    how many of those the full verdict holds. With show_each, it also prints the interval without each paper.
+    Returns the lines and the notes on skipped resamples.
+    """
+    title = (
+        f"Leave one paper out, {PRIMARY_METRIC} only. "
+        "This describes how much single papers matter; it is not a second verdict rule."
+    )
+    if full["diff"] is None:
+        return ["", title, f"  {PRIMARY_METRIC} is not measurable."], []
+    metric, gap = headline_metric(PRIMARY_METRIC), gaps[PRIMARY_METRIC]
+
+    def cluster_of(row: dict) -> str:
+        return paper_of[row["qid"]]
+
+    per_paper = [entry["diff"] for entry in per_cluster(run_a["rows"], run_b["rows"], metric, cluster_of)]
+    measured = [diff for diff in per_paper if diff is not None]
+    counts = (
+        f"  B is better on {sum(diff > 0 for diff in measured)} of {len(per_paper)} papers, "
+        f"tied on {sum(diff == 0 for diff in measured)}, worse on {sum(diff < 0 for diff in measured)}"
+    )
+    if len(measured) < len(per_paper):
+        counts += f", no value on {len(per_paper) - len(measured)}"
+    left_out = leave_one_out(run_a["rows"], run_b["rows"], metric, cluster_of, BOOTSTRAP_B, BOOTSTRAP_SEED)
+    diffs = [entry["diff"] for entry in left_out if entry["diff"] is not None]
+    spread = (
+        f"  With one paper left out, B - A ranges from {_signed(min(diffs))} to {_signed(max(diffs))} pp."
+        if diffs
+        else "  With one paper left out, B - A has no value."
+    )
+    full_verdict = verdict(full, gap)
+    holds = sum(verdict(entry, gap) == full_verdict for entry in left_out)
+    lines = ["", title, counts + ".", spread, f'  The verdict "{full_verdict}" holds in {holds} of {len(left_out)}.']
+    if not show_each:
+        return lines, []
+    header = ["left out", "B - A", "95% CI", "verdict"]
+    rows = [
+        [entry["cluster"], _signed_points(entry["diff"]), _signed_interval(entry), _verdict_cell(entry, gap)]
+        for entry in left_out
+    ]
+    notes = [
+        note for entry in left_out for note in _skipped_notes(f"without {entry['cluster']}", {PRIMARY_METRIC: entry})
+    ]
+    return [*lines, "", *_table(header, rows)], notes
 
 
 def aa_report(dir_x: Path, dir_x2: Path, data_dir: Path) -> str:
@@ -270,13 +368,18 @@ def aa_report(dir_x: Path, dir_x2: Path, data_dir: Path) -> str:
     """
     paper_of = _paper_ids(data_dir)
     x, x2 = load_scored(dir_x, paper_of), load_scored(dir_x2, paper_of)
+    if x["split"] != x2["split"]:
+        raise SystemExit(
+            f"the A/A runs must be on one split, but {x['name']} is on {x['split']} and {x2['name']} on {x2['split']}"
+        )
     results = paired_metrics(x["rows"], x2["rows"], paper_of)
     header = ["metric", x["name"], x2["name"], "X2 - X", "95% CI", "A/A gap"]
     rows = [[*_diff_cells(name, result), _points(_gap(result))] for name, result in results.items()]
     intro = _pair_intro(f"A/A: {x2['name']} minus {x['name']}", x["split"], results)
     warning = _aa_warning(x, x2)
     warnings = _data_warnings(data_dir, [x, x2]) + ([warning] if warning else [])
-    return "\n".join([intro, CI_NOTE_PAIRED, "", *_table(header, rows), *_loud(warnings)])
+    notes = _notes(_skipped_notes("X2 - X", results))
+    return "\n".join([intro, CI_NOTE_PAIRED, "", *_table(header, rows), *notes, *_loud(warnings)])
 
 
 def load_scored(run_dir: Path, paper_of: dict[str, str]) -> dict:
@@ -317,6 +420,25 @@ def _aa_warning(x: dict, x2: dict) -> str | None:
     fields_x, fields_x2 = fields(x["config"]), fields(x2["config"])
     differ = sorted(key for key in fields_x.keys() | fields_x2.keys() if fields_x.get(key) != fields_x2.get(key))
     return f"the A/A runs differ in {', '.join(differ)}: their gap is not pure noise" if differ else None
+
+
+def _aa_coverage_warning(run_a: dict, run_b: dict, x: dict, x2: dict) -> str | None:
+    """A warning when the A/A pair contains under 90 % of the questions that A and B share.
+
+    Its gaps then measure the noise on other questions, so they may not fit this comparison.
+    """
+    shared_ab = _qids(run_a) & _qids(run_b)
+    covered = shared_ab & _qids(x) & _qids(x2)
+    if not shared_ab or len(covered) >= AA_MIN_SHARED * len(shared_ab):
+        return None
+    return (
+        f"the A/A pair shares only {len(covered)} of the {len(shared_ab)} questions of the A/B pair: "
+        "its gaps may not fit this comparison"
+    )
+
+
+def _qids(run: dict) -> set[str]:
+    return {row["qid"] for row in run["rows"]}
 
 
 def _data_warnings(data_dir: Path, runs: list[dict]) -> list[str]:
@@ -372,14 +494,15 @@ def format_comparison(summaries: list[dict], ci: bool = False) -> str:
     With ci, each metric in CI_METRICS shows its paper-level 95 % interval after the value: "50.0% [31.2, 68.8]".
     """
     header = ["run", "retriever", "k", *(column for column, _ in COMPARE_COLUMNS), "cost $"]
-    rows = []
+    rows, skipped = [], []
     for summary in summaries:
         metrics = summary["by_split"].get(summary["split"], {})
         intervals = _paper_intervals(summary) if ci else {}
         values = [_show_ci(metrics.get(name), intervals.get(name)) for _, name in COMPARE_COLUMNS]
         cost = "-" if summary["cost_usd"] is None else f"{summary['cost_usd']:.4f}"
         rows.append([summary["run"], summary["retriever"], str(summary["k"]), *values, cost])
-    notes = ["", CI_NOTE] if ci else []
+        skipped += _skipped_notes(summary["run"], intervals)
+    notes = ["", CI_NOTE, *skipped] if ci else []
     warnings = [warning for summary in summaries for warning in summary["warnings"]]
     return "\n".join(_table(header, rows) + notes + _loud(warnings))
 
@@ -414,10 +537,45 @@ def _show(value) -> str:
 
 
 def _show_ci(value, interval: dict | None) -> str:
-    """A rate with its interval in percent, as "50.0% [31.2, 68.8]". Without an interval, the value alone."""
+    """A rate with its interval in percent, as "50.0% [31.2, 68.8]". Without an interval, the value alone.
+
+    A zero-width interval shows the count and the Wilson interval instead, labelled as ignoring the paper
+    clustering: "100.0% (14/14) [Wilson 78.5, 100; ignores clustering]".
+    """
     if value is None or interval is None or interval["lo"] is None:
         return _show(value)
+    wilson = interval.get("wilson")
+    if wilson:
+        counts = f"({wilson['k']}/{wilson['n']})"
+        return f"{_show(value)} {counts} [Wilson {_short(wilson['lo'])}, {_short(wilson['hi'])}; ignores clustering]"
     return f"{_show(value)} [{100 * interval['lo']:.1f}, {100 * interval['hi']:.1f}]"
+
+
+def _short(rate: float) -> str:
+    """A rate in percent with at most one decimal and no trailing ".0": 0.785 gives "78.5", 1.0 gives "100"."""
+    return f"{round(100 * rate, 1):g}"
+
+
+def _verdict_cell(result: dict, gap: float | None) -> str:
+    """The verdict, marked "(no A/A gap)" when no A/A gap was checked, so it never passes for a full D20 verdict."""
+    text = verdict(result, gap)
+    return text if gap is not None or text == "not measurable" else f"{text} (no A/A gap)"
+
+
+def _skipped_notes(label: str, results: dict[str, dict]) -> list[str]:
+    """A note for each interval that skipped resamples where its metric had no value (bootstrap.py, step 4).
+
+    A metric with no value on all rows skips every resample, and its cell already shows "-", so it gets no note.
+    """
+    return [
+        f"note: {label}, {name}: {result['n_skipped']} of {BOOTSTRAP_B} resamples had no value and were skipped"
+        for name, result in results.items()
+        if result["n_skipped"] and result.get("point", result.get("diff")) is not None
+    ]
+
+
+def _notes(notes: list[str]) -> list[str]:
+    return ["", *notes] if notes else []
 
 
 def _diff_cells(name: str, result: dict) -> list[str]:
