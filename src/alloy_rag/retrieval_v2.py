@@ -28,6 +28,8 @@ from alloy_rag.gold_chunks import chunks_by_paper
 from alloy_rag.query_expansion import expand_query
 from alloy_rag.retrieval import BM25Retriever, DenseRetriever, HybridRetriever, RerankRetriever
 
+# Every v2 entry point refuses the test split with this message. The test split stays frozen by PREREGISTRATION.md.
+DEV_ONLY = "v2 is exploratory and dev-only; see analysis/EXPLORATORY-retrieval-v2.md"
 # The values of each switch, in the order the switches are written in a settings string. The first is the default.
 SWITCHES: dict[str, tuple] = {
     "embedder": ("small", "base", "large"),

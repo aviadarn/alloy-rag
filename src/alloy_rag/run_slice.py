@@ -1,15 +1,20 @@
 """Run the thin slice: retrieval for each question and, with --llm, the answer step.
 
     uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--retriever bm25] [--llm]
-        [--effort low] [--chunking section] [--dense-weight 1] [--contexts PATH] [--run-id NAME]
+        [--effort low] [--chunking section] [--dense-weight 1] [--contexts PATH] [--v2 SETTINGS] [--run-id NAME]
 
-The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank, none and agent. none retrieves nothing,
-which is the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless
+The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank, none, agent and v2. none retrieves
+nothing, which is the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless
 --cache-dir says otherwise. --dense-weight is the weight of dense in the hybrid's fusion (BM25 has weight 1).
 
 agent is the exploratory agent row (agent.py): the answer model searches the hybrid index up to 5 times, then
 answers. It needs --llm, section chunks and no --contexts. Its retrieved_chunk_ids are the union of its searches, and
 its timing.jsonl seconds cover the whole question, model turns included.
+
+v2 is the exploratory retrieval v2 (retrieval_v2.py and analysis/EXPLORATORY-retrieval-v2.md), on dev only.
+--v2 "embedder=large,neighbours=1" sets its switches; a switch left out keeps its default. It needs section chunks
+and takes no --dense-weight. It needs --contexts unless context_in=none, and then it refuses them. With
+neighbours=1, retrieved_chunk_ids holds up to k + 10 chunks; the scorer still reads only the first k for hit@k.
 
 Two reference rows are not real systems. oracle gives each question exactly its gold chunks and skips a question
 with none. whole_paper gives each question every chunk of its gold paper, and caches the paper in the prompt. Both
@@ -40,6 +45,7 @@ from alloy_rag.answer import MODEL, USD_PER_MILLION_TOKENS, answer_question
 from alloy_rag.chunking import CHUNKING_STRATEGIES, Chunk, corpus_hash, load_corpus
 from alloy_rag.contextualize import load_contexts, matching_contexts, with_contexts
 from alloy_rag.retrieval import RETRIEVER_NAMES, QuestionAwareRetriever, Retriever, make_retriever, truncated_chunks
+from alloy_rag.retrieval_v2 import DEV_ONLY, V2Retriever, V2Settings
 
 # A rerun that resumes a run must keep these, the same data files and the same code, or answers.jsonl would mix
 # two runs.
@@ -54,10 +60,12 @@ SETTINGS_THAT_CHANGE_ANSWERS = (
     "device",
     "chunking",
     "dense_weight",
+    "v2",
 )
 # Only these modules decide what a question's answer line contains: the chunks, the retrievers, the gold chunk
 # locator (the oracle row's retriever), the tokenizer (and data/compositions.py, which the tokenizer uses), the
-# prompt, the code that reads and applies the contexts, the agent loop, and this file. The scorer, the unit code and
+# prompt, the code that reads and applies the contexts, the agent loop, retrieval v2 with its query expansion (and
+# data/aliases.py, which the expansion reads), and this file. The scorer, the unit code and
 # the wording code run after the answers are saved. Editing them must not block resuming a paid run, which would pay
 # again. Paths are relative to src/alloy_rag.
 CODE_FILES_THAT_CHANGE_ANSWERS = (
@@ -68,8 +76,11 @@ CODE_FILES_THAT_CHANGE_ANSWERS = (
     "contextualize.py",
     "tokenize.py",
     "agent.py",
+    "retrieval_v2.py",
+    "query_expansion.py",
     "run_slice.py",
     "data/compositions.py",
+    "data/aliases.py",
 )
 # --contexts stops the run when fewer chunks than this share have a non-empty context. A file written for another
 # corpus, or a context run that did not finish, would otherwise mix chunks with and without context.
@@ -89,11 +100,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions of the split")
     parser.add_argument("--k", type=int, default=10, help="chunks retrieved per question")
     parser.add_argument(
-        "--retriever", choices=[*RETRIEVER_NAMES, "agent"], default="bm25", help="none means closed book"
+        "--retriever", choices=[*RETRIEVER_NAMES, "agent", "v2"], default="bm25", help="none means closed book"
     )
     parser.add_argument("--chunking", choices=CHUNKING_STRATEGIES, default="section", help="fixed: 300-token windows")
     parser.add_argument("--dense-weight", type=float, default=1.0, help="weight of dense in the hybrid's fusion")
     parser.add_argument("--contexts", type=Path, default=None, help="a contexts file from contextualize.py")
+    parser.add_argument("--v2", default=None, help='with --retriever v2: its switches, such as "embedder=large"')
     parser.add_argument("--device", default="cpu", help="where the embedding and re-rank models run")
     parser.add_argument("--cache-dir", type=Path, default=None, help="default <data>/cache/embeddings")
     parser.add_argument("--llm", action="store_true", help="also ask the answer model")
@@ -128,10 +140,39 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error("--retriever agent needs --chunking section: it searches the same chunks as the hybrid row")
         if args.contexts:
             parser.error("--retriever agent does not take --contexts: it searches the same chunks as the hybrid row")
+    if args.retriever == "v2":
+        _check_v2_args(parser, args)
+    elif args.v2 is not None:
+        parser.error("--v2 goes with --retriever v2")
     if args.dense_weight != 1.0 and args.retriever not in ("hybrid", "hybrid_rerank"):
         # Only the hybrid fuses two lists (hybrid_rerank fuses them before it re-ranks), so the weight would do nothing.
         parser.error("--dense-weight goes with --retriever hybrid or hybrid_rerank: no other retriever fuses lists")
     return args
+
+
+def _check_v2_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Stop on v2 arguments that make no sense, and write the v2 settings in their one fixed spelling.
+
+    The fixed spelling names every switch in a fixed order, so "neighbours=1,embedder=large" and
+    "embedder=large,neighbours=1" are the same run for the resume guard.
+    """
+    try:
+        settings = V2Settings.parse(args.v2 or "")
+    except ValueError as error:
+        parser.error(f"--v2: {error}")
+    if args.split == "test":
+        parser.error(DEV_ONLY)
+    if args.chunking != "section":
+        parser.error("--retriever v2 needs --chunking section: neighbours and table rows follow the section chunks")
+    if args.dense_weight != 1.0:
+        parser.error("--retriever v2 does not take --dense-weight: its rrf fusion weighs BM25 and dense 1 and 1")
+    if settings.context_in != "none" and not args.contexts:
+        parser.error(
+            f"--retriever v2 with context_in={settings.context_in} needs --contexts: it indexes the chunk contexts"
+        )
+    if settings.context_in == "none" and args.contexts:
+        parser.error("--retriever v2 with context_in=none does not take --contexts: that row uses no context at all")
+    args.v2 = settings.as_string()
 
 
 def run(args: argparse.Namespace, client=None) -> dict:
@@ -144,6 +185,8 @@ def run(args: argparse.Namespace, client=None) -> dict:
         # This builds even with no API key. A missing key fails at the first request, with an error that
         # answer_question does not catch, so the run stops before it writes a line for that question.
         client = anthropic.Anthropic()
+    if args.retriever == "v2" and args.split != "dev":
+        raise SystemExit(DEV_ONLY)  # parse_args stops this too; this guard also covers args built another way
     run_dir = args.runs_dir / args.run_id
     chunks = load_corpus(args.data, args.chunking)
     contexts = None
@@ -165,7 +208,12 @@ def run(args: argparse.Namespace, client=None) -> dict:
     cache_dir = args.cache_dir or args.data / "cache" / "embeddings"
     # The agent searches with the plain hybrid retriever, the same one as the hybrid row (D25).
     index = "hybrid" if args.retriever == "agent" else args.retriever
-    retriever = make_retriever(index, chunks, cache_dir=cache_dir, device=args.device, dense_weight=args.dense_weight)
+    if args.retriever == "v2":
+        retriever = V2Retriever(chunks, V2Settings.parse(args.v2), cache_dir=cache_dir, device=args.device)
+    else:
+        retriever = make_retriever(
+            index, chunks, cache_dir=cache_dir, device=args.device, dense_weight=args.dense_weight
+        )
     build_seconds = time.perf_counter() - started
     if not config_path.exists():  # a resume keeps the config of the run it continues
         # The config is written after the retriever is built, because the truncation count comes from it.
@@ -199,7 +247,10 @@ def run(args: argparse.Namespace, client=None) -> dict:
                     _append_line({"qid": record["qid"], "reason": "no located gold chunk"}, skipped_path)
                     skipped.add(record["qid"])
                 continue
-            line = question_line(record, results, answer_client, args.effort, cache_excerpts)
+            # A v2 run with neighbours returns more than k chunks; its gold-paper count reads the first k, as the
+            # scorer does. The reference rows ignore k, so they count every chunk they give.
+            counted = args.k if args.retriever == "v2" else None
+            line = question_line(record, results, answer_client, args.effort, cache_excerpts, counted)
         _append_line(line, answers_path)
         _append_line({"qid": record["qid"], "seconds": round(seconds, 4)}, timing_path)
 
@@ -254,19 +305,25 @@ def retrieve(record: dict, retriever: Retriever | QuestionAwareRetriever, k: int
 
 
 def question_line(
-    record: dict, results: list[tuple[Chunk, float]], client, effort: str, cache_excerpts: bool = False
+    record: dict,
+    results: list[tuple[Chunk, float]],
+    client,
+    effort: str,
+    cache_excerpts: bool = False,
+    counted: int | None = None,
 ) -> dict:
     """The answers.jsonl line of one question: its retrieved chunks and, when a client is given, the answer.
 
     Only the question text and the chunks go to the answer model. The gold value in the record never does.
-    cache_excerpts puts the chunks in a cached block of the prompt (the whole-paper row).
+    cache_excerpts puts the chunks in a cached block of the prompt (the whole-paper row). gold_paper_chunks counts the
+    first `counted` chunks, or all of them when counted is None.
     """
     line = {
         "qid": record["qid"],
         "paper_id": record["paper_id"],
         "retrieved_chunk_ids": [chunk.chunk_id for chunk, _ in results],
         "retrieved_scores": [round(score, 6) for _, score in results],
-        "gold_paper_chunks": sum(chunk.paper_id == record["paper_id"] for chunk, _ in results),
+        "gold_paper_chunks": sum(chunk.paper_id == record["paper_id"] for chunk, _ in results[:counted]),
     }
     if client is not None:
         chunks = [chunk for chunk, _ in results]
@@ -367,6 +424,7 @@ def _config(args: argparse.Namespace, chunks: list[Chunk], contexts: dict | None
         "device": args.device,
         "contexts": contexts,
         "agent": agent_settings() if args.retriever == "agent" else None,
+        "v2": V2Settings.parse(args.v2).as_dict() if args.retriever == "v2" else None,
     }
 
 
@@ -374,8 +432,12 @@ def _truncation(retriever: Retriever, n_chunks: int) -> dict | None:
     """How many chunks the embedding model cut short and their share of all chunks, or None for bm25 and none.
 
     The model reads at most max_seq_length tokens and silently drops the rest of a longer chunk, so the share says
-    how much of the corpus the dense rows could not see in full.
+    how much of the corpus the dense rows could not see in full. A v2 run also gives how many table-row mini-chunks
+    were cut short ("rows"; 0 without table_rows).
     """
+    if isinstance(retriever, V2Retriever):
+        share = round(retriever.truncated / n_chunks, 4) if n_chunks else 0.0
+        return {"chunks": retriever.truncated, "share": share, "rows": retriever.truncated_rows}
     cut = truncated_chunks(retriever)
     return None if cut is None else {"chunks": cut, "share": round(cut / n_chunks, 4) if n_chunks else 0.0}
 

@@ -2,8 +2,11 @@ import json
 import re
 from pathlib import Path
 
+import numpy as np
 import pytest
 
+import alloy_rag.retrieval
+from alloy_rag import run_slice
 from alloy_rag.chunking import corpus_hash, load_corpus
 from alloy_rag.run_slice import data_fingerprint
 from alloy_rag.score import closed_book_warning, corpus_warning, main
@@ -816,3 +819,40 @@ def test_every_table_notes_resamples_that_were_skipped(two_papers, capsys):
 
     main(["--aa", str(weak), str(abstainer), "--data", str(two_papers)])
     assert re.search(r"X2 - X, citation_ok_rate: \d+ of 2000 resamples", capsys.readouterr().out)
+
+
+# --- a run of the exploratory v2 retriever ---
+
+
+class SameVectorEncoder:
+    """A stand-in for the embedding model: every text gets the same vector, so dense ties and orders by chunk id."""
+
+    max_seq_length = 512
+
+    def encode(self, texts, **kwargs):
+        return np.ones((len(texts), 4), dtype=np.float32)
+
+    def tokenizer(self, texts, **kwargs):
+        return {"input_ids": [text.split() for text in texts]}
+
+
+def test_a_v2_run_with_neighbours_is_scored_from_its_first_k_only(data_dir, monkeypatch):
+    # With neighbours=1 a v2 run returns k chunks and then their neighbours. score.py needs no change: run_k is the
+    # run's k, so hit@k reads the first k, and hit@5 and hit@10 stay null for a run with k = 1.
+    monkeypatch.setattr(alloy_rag.retrieval, "_load_encoder", lambda model_name, device: SameVectorEncoder())
+    args = ["--data", str(data_dir), "--runs-dir", str(data_dir.parent / "runs"), "--run-id", "v2", "--k", "1"]
+    run_slice.main([*args, "--retriever", "v2", "--v2", "context_in=none,neighbours=1"])
+    run_dir = data_dir.parent / "runs" / "v2"
+    answers = {line["qid"]: line for line in read_lines(run_dir / "answers.jsonl")}
+    # The text chunk comes first for q1 and q2, and the table follows as its neighbour.
+    assert answers["q1"]["retrieved_chunk_ids"] == [GOLD_TEXT, GOLD_TABLE]
+    assert answers["q2"]["retrieved_chunk_ids"] == [GOLD_TEXT, GOLD_TABLE]
+
+    score(run_dir, data_dir)
+    scores = {line["qid"]: line for line in read_lines(run_dir / "scores.jsonl")}
+    # q1's gold chunk is the table, which came after k = 1 as a neighbour: a miss at k. q2's quote is in the text.
+    assert (scores["q1"]["hit1"], scores["q2"]["hit1"]) == (False, True)
+    assert all(scores[qid]["hit5"] is None and scores[qid]["hit10"] is None for qid in scores)
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert (summary["retriever"], summary["k"]) == ("v2", 1)
+    assert summary["by_split"]["dev"]["hit@1"] == 0.5

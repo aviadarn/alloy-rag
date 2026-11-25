@@ -847,3 +847,121 @@ def test_the_summary_of_an_agent_run_gives_the_searches_per_question(data_dir, f
     assert "searches per question: 1.00 on average" in format_summary(summary, args)
     plain = parse_args(args_for(data_dir, "--run-id", "plain-printed"))
     assert "searches per question" not in format_summary(run(plain), plain)
+
+
+# --- the exploratory v2 retriever (retrieval_v2.py) ---
+
+DEV_ONLY = "v2 is exploratory and dev-only; see analysis/EXPLORATORY-retrieval-v2.md"
+
+
+def v2_args(data_dir: Path, *extra: str) -> list[str]:
+    return args_for(data_dir, "--retriever", "v2", *extra)
+
+
+def read_config(data_dir: Path, run_id: str) -> dict:
+    return json.loads((data_dir.parent / "runs" / run_id / "config.json").read_text(encoding="utf-8"))
+
+
+def test_v2_on_the_test_split_is_refused(data_dir, capsys):
+    with pytest.raises(SystemExit):
+        parse_args(v2_args(data_dir, "--v2", "context_in=none", "--split", "test"))
+    assert DEV_ONLY in capsys.readouterr().err
+
+
+def test_v2_on_the_test_split_is_refused_even_past_the_argument_checks(data_dir, fake_encoder):
+    args = parse_args(v2_args(data_dir, "--run-id", "sneaky", "--v2", "context_in=none"))
+    args.split = "test"
+    with pytest.raises(SystemExit, match="dev-only"):
+        run(args)
+    assert not (data_dir.parent / "runs" / "sneaky").exists()
+
+
+@pytest.mark.parametrize(
+    "extra, reason",
+    [
+        (["--chunking", "fixed"], "--retriever v2 needs --chunking section"),
+        (["--dense-weight", "2"], "--retriever v2 does not take --dense-weight"),
+        ([], "--retriever v2 with context_in=both needs --contexts"),
+        (["--v2", "context_in=bm25"], "--retriever v2 with context_in=bm25 needs --contexts"),
+        (["--v2", "embedder=huge"], "--v2: unknown value 'huge' for v2 switch embedder"),
+        (["--v2", "depth=5"], "--v2: unknown v2 switch 'depth'"),
+    ],
+)
+def test_v2_refuses_settings_that_make_no_sense(data_dir, capsys, extra, reason):
+    with pytest.raises(SystemExit):
+        parse_args(v2_args(data_dir, *extra))
+    assert reason in capsys.readouterr().err
+
+
+def test_v2_with_context_in_none_refuses_a_contexts_file(data_dir, capsys):
+    contexts = full_contexts(data_dir)
+    with pytest.raises(SystemExit):
+        parse_args(v2_args(data_dir, "--v2", "context_in=none", "--contexts", str(contexts)))
+    assert "--retriever v2 with context_in=none does not take --contexts" in capsys.readouterr().err
+
+
+def test_v2_settings_without_the_v2_retriever_are_refused(data_dir, capsys):
+    with pytest.raises(SystemExit):
+        parse_args(args_for(data_dir, "--retriever", "hybrid", "--v2", "embedder=large"))
+    assert "--v2 goes with --retriever v2" in capsys.readouterr().err
+
+
+def test_a_v2_run_records_its_settings_and_writes_one_spelling_of_them(data_dir, fake_encoder):
+    run(parse_args(v2_args(data_dir, "--run-id", "v2", "--v2", "neighbours=1, context_in=none")))
+    config = read_config(data_dir, "v2")
+    assert config["v2"] == {
+        "embedder": "small",
+        "context_in": "none",
+        "neighbours": 1,
+        "fusion": "rrf",
+        "table_rows": 0,
+        "query_expansion": 0,
+    }
+    assert (
+        config["args"]["v2"] == "embedder=small,context_in=none,neighbours=1,fusion=rrf,table_rows=0,query_expansion=0"
+    )
+    assert config["embedding_truncated"] == {"chunks": 0, "share": 0.0, "rows": 0}
+
+
+def test_a_v2_run_returns_k_chunks_and_then_their_neighbours(data_dir, fake_encoder):
+    run(parse_args(v2_args(data_dir, "--run-id", "v2-near", "--v2", "context_in=none,neighbours=1", "--k", "1")))
+    lines = read_lines(data_dir.parent / "runs" / "v2-near" / "answers.jsonl")
+    # Each test paper has two chunks, so the top chunk gets its one neighbour from the same paper.
+    for line in lines:
+        assert len(line["retrieved_chunk_ids"]) == 2
+        assert len({cid.split("::")[0] for cid in line["retrieved_chunk_ids"]}) == 1
+        assert line["retrieved_scores"][1] == 0.0
+        assert line["gold_paper_chunks"] <= 1  # it counts the first k, as the scorer reads them
+
+
+def test_a_v2_run_with_contexts_indexes_them_and_records_the_file(data_dir, fake_encoder):
+    contexts = full_contexts(data_dir)
+    run(parse_args(v2_args(data_dir, "--run-id", "v2-ctx", "--contexts", str(contexts), "--llm")), FakeClient())
+    config = read_config(data_dir, "v2-ctx")
+    assert config["contexts"]["n_with_context"] == 4
+    assert config["v2"]["context_in"] == "both"
+
+
+def test_other_rows_record_no_v2_settings(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "no-v2")))
+    config = read_config(data_dir, "no-v2")
+    assert config["v2"] is None and config["args"]["v2"] is None
+
+
+def test_a_rerun_with_other_v2_settings_is_refused(data_dir, fake_encoder):
+    run(parse_args(v2_args(data_dir, "--run-id", "v2-guard", "--v2", "context_in=none", "--limit", "1")))
+    with pytest.raises(SystemExit, match="v2"):
+        run(parse_args(v2_args(data_dir, "--run-id", "v2-guard", "--v2", "context_in=none,neighbours=1")))
+
+
+def test_the_same_v2_settings_in_another_order_resume_the_run(data_dir, fake_encoder):
+    run(parse_args(v2_args(data_dir, "--run-id", "v2-order", "--v2", "context_in=none,neighbours=1", "--limit", "1")))
+    run(parse_args(v2_args(data_dir, "--run-id", "v2-order", "--v2", "neighbours=1,context_in=none")))
+    lines = read_lines(data_dir.parent / "runs" / "v2-order" / "answers.jsonl")
+    assert [line["qid"] for line in lines] == ["q1", "q2"]
+
+
+def test_v2_is_a_setting_and_its_modules_change_answers():
+    assert "v2" in alloy_rag.run_slice.SETTINGS_THAT_CHANGE_ANSWERS
+    modules = set(alloy_rag.run_slice.CODE_FILES_THAT_CHANGE_ANSWERS)
+    assert {"retrieval_v2.py", "query_expansion.py", "data/aliases.py"} <= modules
