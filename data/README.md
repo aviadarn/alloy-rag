@@ -220,6 +220,10 @@ answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gi
 | `--retriever hybrid` | BM25 and dense, merged with reciprocal rank fusion. |
 | `--retriever hybrid_rerank` | The hybrid's top 30, re-ordered by the `BAAI/bge-reranker-base` cross-encoder. |
 | `--retriever none` | Retrieves nothing. This is the closed-book row. |
+| `--retriever oracle` | A reference row, not a system: each question gets exactly its gold chunks. See below. |
+| `--retriever whole_paper` | A reference row: each question gets every chunk of its own gold paper. See below. |
+| `--dense-weight W` | The weight of dense in the hybrid's fusion; BM25 has weight 1. The default 1 is plain RRF. |
+| `--chunking fixed` | Fixed windows of about 300 tokens instead of section-aware chunks (`section`, the default). |
 | `--llm` | Also ask the answer model. Needs an API key and costs money. |
 | `--effort` | Thinking effort of the answer model: `low` (the default), `medium`, `high`, `xhigh` or `max`. |
 | `--limit N` | Only the first N questions of the split. |
@@ -231,14 +235,49 @@ models run, `cpu` by default) and `--runs-dir`.
 
 - **Resume.** Each answer is saved as soon as it is done. If a run stops, run the same command again, and it only
   does the questions that are left. A rerun with the same `--run-id` is refused when `--data`, `--split`, `--k`,
-  `--llm`, `--effort`, `--retriever` or `--device` changed, when the data files changed, or when the answer code
-  changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`, `tokenize.py`, `run_slice.py` and
-  `data/compositions.py`. Changing the scorer does not block a resume. Use a new `--run-id` to start again.
-  `--limit` is not checked, so a run made with `--limit 20` can be continued without it.
+  `--llm`, `--effort`, `--retriever`, `--device`, `--chunking` or `--dense-weight` changed, when the data files
+  changed, or when the answer code changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`,
+  `gold_chunks.py`, `tokenize.py`, `run_slice.py` and `data/compositions.py`. Changing the scorer does not block a
+  resume. Use a new `--run-id` to start again. `--limit` is not checked, so a run made with `--limit 20` can be
+  continued without it.
 - **Timing.** `answers.jsonl` has no timings, so that two identical runs give the same lines, apart from the
   model's own output. The retrieval time of each question is in `timing.jsonl`.
 - **Truncation.** `config.json` records how many chunks the embedding model cut short (`embedding_truncated`) for
   `dense`, `hybrid` and `hybrid_rerank`, and the `device`.
+
+### The comparison rows
+
+Each row below is a separate run with its own `--run-id`. They explain the first table: closed book, BM25, dense
+and hybrid.
+
+```
+uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever hybrid --chunking fixed --llm --run-id dev-fixed-hybrid
+uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever hybrid --dense-weight 2 --llm --run-id dev-hybrid-w2
+uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever oracle --llm --run-id dev-oracle
+uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever whole_paper --llm --run-id dev-whole-paper
+```
+
+- **Fixed chunks (D16).** `--chunking fixed` cuts each paper into windows of 230 words (300 tokens at 1.3 tokens
+  per word), each starting 192 words after the one before, so two windows in a row share 38 words (50 tokens).
+  The windows ignore the structure, so they can cut a table in two. They run over the same text as the section
+  chunks (the paper without its `## ` heading lines), and get the same `[Paper: … | Section: …]` header, with the
+  section where the window starts. So only the chunk boundaries differ. A window is a `table` chunk when it holds a
+  table row. The fixed windows have their own embeddings in the cache.
+- **Weighted hybrid.** The hybrid adds `w / (60 + rank)` for each list a chunk is in, with `w = 1` for BM25 and
+  `w = --dense-weight` for dense. With equal weights a chunk that only dense finds scores at most 1/61, and a chunk
+  that both lists rank lower can push it out of the top 10. Tune the weight on dev with retrieval-only runs (free),
+  never on test.
+- **Oracle.** Each question gets exactly the chunks the scorer counts as gold (`gold_chunks.py`, the same code), and
+  `--k` is not applied. A question with no located gold chunk is skipped: no API call and no line in
+  `answers.jsonl`. That is every unanswerable question, and each answerable one whose source matches no chunk. The
+  run prints how many it skipped. The oracle's accuracy is the ceiling of the answer step: what the model gets right
+  when retrieval is perfect.
+- **Whole paper (D17).** Each question gets every chunk of its own gold paper, in document order, and `--k` is not
+  applied. Retrieval cannot miss, but the model reads a whole paper (4,700 words on average) instead of 10 chunks.
+  The paper goes in its own block of the prompt, marked for prompt caching, and the questions are answered sorted by
+  paper. So each paper is written to the cache once (at $5 per million tokens) and read from it by the next
+  questions about it (at $0.20 per million instead of $4). The other rows send the same single-string prompt as
+  before.
 
 ### Scoring: `score`
 
@@ -248,7 +287,8 @@ uv run python -m alloy_rag.score --compare runs/dev-bm25 runs/dev-hybrid runs/de
 ```
 
 `--run` scores one run. It writes `scores.jsonl` and `summary.json` into the run folder and prints the table of
-that run. `--compare` reads the `summary.json` of several scored runs and prints one row per run.
+that run. `--compare` reads the `summary.json` of several scored runs and prints one row per run. The corpus is
+chunked the way the run chunked it (`--chunking` in its `config.json`).
 
 - **Tolerance (D10).** After the unit is converted to the gold unit, a value is right when it is within 0.5 % of an
   exact gold value, or within 2 % of an approximate one such as "~400". Reference-electrode suffixes, as in
@@ -258,11 +298,19 @@ that run. `--compare` reads the `summary.json` of several scored runs and prints
 - **Closed-book gate (D12).** If the closed-book row is right on more than 15 % of the answerable dev questions, the
   scorer prints a loud warning: the model may have memorized the papers, and then the retrieval rows prove little.
   If the run has no dev headline rows, it prints "closed-book gate: no dev headline rows" instead.
+- **hit@k of the reference rows.** hit@k measures a ranking, and the oracle and whole-paper rows do not rank. The
+  oracle's hit@k is 100 % by construction. The whole-paper row lists the paper in document order, so its hit@10
+  only says whether the gold chunk is among the first 10 chunks of the paper. Read their accuracy instead.
+- **Gold chunks among fixed windows.** The gold chunks are located with the same rules for both chunkings. The
+  table rule needs a chunk that starts with its caption (`Table 2.`), and a fixed window almost never does. So in a
+  fixed-window run almost no table question has a located gold chunk, and its hit@k is over the quote and section
+  questions only. Compare the fixed row with the section rows by accuracy, not by hit@k.
 
 ### API key and cost
 
 `--llm` needs `ANTHROPIC_API_KEY` in the environment, or a login with `ant auth login`. A wrong key stops the run
 at the first question.
 
-A 130-question dev row with Opus 5.5 at k=10 and effort low costs about $3–4. This is an estimate. Replace it with
-the measured number once a paid run exists. `cost.json` of each run holds the tokens and the price estimate.
+A 130-question dev row with Opus 5.5 at k=10 and effort low cost $3.78 to $4.16 in the first paid run (closed book:
+$0.55). `cost.json` of each run holds the tokens and the price estimate: input at $4, output at $20, cache writes
+at $5 and cache reads at $0.20 per million tokens.
