@@ -965,3 +965,12 @@ def test_v2_is_a_setting_and_its_modules_change_answers():
     assert "v2" in alloy_rag.run_slice.SETTINGS_THAT_CHANGE_ANSWERS
     modules = set(alloy_rag.run_slice.CODE_FILES_THAT_CHANGE_ANSWERS)
     assert {"retrieval_v2.py", "query_expansion.py", "data/aliases.py"} <= modules
+
+
+def test_a_v2_run_built_without_parse_args_reads_no_settings_as_the_defaults(data_dir, fake_encoder):
+    # parse_args always writes the fixed spelling. An args object built another way may hold None, which means defaults.
+    args = parse_args(v2_args(data_dir, "--run-id", "v2-none", "--v2", "context_in=none"))
+    args.v2 = None
+    args.contexts = full_contexts(data_dir)
+    run(args)
+    assert read_config(data_dir, "v2-none")["v2"]["context_in"] == "both"

@@ -209,7 +209,7 @@ def run(args: argparse.Namespace, client=None) -> dict:
     # The agent searches with the plain hybrid retriever, the same one as the hybrid row (D25).
     index = "hybrid" if args.retriever == "agent" else args.retriever
     if args.retriever == "v2":
-        retriever = V2Retriever(chunks, V2Settings.parse(args.v2), cache_dir=cache_dir, device=args.device)
+        retriever = V2Retriever(chunks, V2Settings.parse(args.v2 or ""), cache_dir=cache_dir, device=args.device)
     else:
         retriever = make_retriever(
             index, chunks, cache_dir=cache_dir, device=args.device, dense_weight=args.dense_weight
@@ -424,7 +424,7 @@ def _config(args: argparse.Namespace, chunks: list[Chunk], contexts: dict | None
         "device": args.device,
         "contexts": contexts,
         "agent": agent_settings() if args.retriever == "agent" else None,
-        "v2": V2Settings.parse(args.v2).as_dict() if args.retriever == "v2" else None,
+        "v2": V2Settings.parse(args.v2 or "").as_dict() if args.retriever == "v2" else None,
     }
 
 
