@@ -224,6 +224,7 @@ answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gi
 | `--retriever whole_paper` | A reference row: each question gets every chunk of its own gold paper. See below. |
 | `--dense-weight W` | The weight of dense in the hybrid's fusion; BM25 has weight 1. The default 1 is plain RRF. |
 | `--chunking fixed` | Fixed windows of about 300 tokens instead of section-aware chunks (`section`, the default). |
+| `--contexts PATH` | The contextual retrieval row: put the context sentences from `contextualize` into the chunks. See below. |
 | `--llm` | Also ask the answer model. Needs an API key and costs money. |
 | `--effort` | Thinking effort of the answer model: `low` (the default), `medium`, `high`, `xhigh` or `max`. |
 | `--limit N` | Only the first N questions of the split. |
@@ -236,8 +237,9 @@ models run, `cpu` by default) and `--runs-dir`.
 - **Resume.** Each answer is saved as soon as it is done. If a run stops, run the same command again, and it only
   does the questions that are left. A rerun with the same `--run-id` is refused when `--data`, `--split`, `--k`,
   `--llm`, `--effort`, `--retriever`, `--device`, `--chunking` or `--dense-weight` changed, when the data files
-  changed, or when the answer code changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`,
-  `gold_chunks.py`, `tokenize.py`, `run_slice.py` and `data/compositions.py`. Changing the scorer does not block a
+  changed, when the contexts file changed (or was added or dropped), or when the answer code changed. The answer
+  code is `answer.py`, `retrieval.py`, `chunking.py`, `gold_chunks.py`, `contextualize.py`, `tokenize.py`,
+  `run_slice.py` and `data/compositions.py`. Changing the scorer does not block a
   resume. Use a new `--run-id` to start again. `--limit` is not checked, so a run made with `--limit 20` can be
   continued without it.
 - **Timing.** `answers.jsonl` has no timings, so that two identical runs give the same lines, apart from the
@@ -255,6 +257,8 @@ uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever 
 uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever hybrid --dense-weight 2 --llm --run-id dev-hybrid-w2
 uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever oracle --llm --run-id dev-oracle
 uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever whole_paper --llm --run-id dev-whole-paper
+uv run python -m alloy_rag.contextualize --data data
+uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever hybrid --contexts data/cache/contexts/<file>.jsonl --llm --run-id dev-hybrid-contexts
 ```
 
 - **Fixed chunks (D16).** `--chunking fixed` cuts each paper into windows of 230 words (300 tokens at 1.3 tokens
@@ -278,6 +282,14 @@ uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever 
   paper. So each paper is written to the cache once (at $5 per million tokens) and read from it by the next
   questions about it (at $0.20 per million instead of $4). The other rows send the same single-string prompt as
   before.
+- **Contextual retrieval.** `contextualize` asks Claude Haiku 5.5 for 1 or 2 sentences that place each section
+  chunk in its paper, and writes them to `data/cache/contexts/<model>-<hash>.jsonl` (about $1 for the corpus). The
+  hash covers every chunk id and body, so a changed corpus gets a new file. `--contexts` puts each sentence between
+  the chunk's header and its body, before the retriever indexes the chunks, so BM25 and dense both search it and the
+  answer model reads it. The run stops when under 99 % of the chunks get a non-empty context, and prints how many
+  do. `config.json` records the file's path, its hash and that count. Dense embeds the chunks again, into a cache
+  file of their own, because the cache key hashes the indexed text. `--contexts` only works with section chunks:
+  the contexts are keyed by chunk id, and fixed windows reuse the same ids for other text.
 
 ### Scoring: `score`
 

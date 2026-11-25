@@ -1,7 +1,7 @@
 """Run the thin slice: retrieval for each question and, with --llm, the answer step.
 
     uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--retriever bm25] [--llm]
-        [--effort low] [--chunking section] [--dense-weight 1] [--run-id NAME]
+        [--effort low] [--chunking section] [--dense-weight 1] [--contexts PATH] [--run-id NAME]
 
 The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank and none. none retrieves nothing, which is
 the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless --cache-dir says
@@ -10,6 +10,8 @@ otherwise. --dense-weight is the weight of dense in the hybrid's fusion (BM25 ha
 Two reference rows are not real systems. oracle gives each question exactly its gold chunks and skips a question
 with none. whole_paper gives each question every chunk of its gold paper, and caches the paper in the prompt.
 --chunking fixed cuts the papers into fixed windows instead of section-aware chunks.
+--contexts PATH is the contextual retrieval row: it puts the context sentences that contextualize.py wrote into the
+chunks, before the retriever indexes them. The answer model sees them too.
 
 Writes runs/<run_id>/config.json, answers.jsonl (one line per question), timing.jsonl and cost.json. Each line is
 appended as soon as its question is done, so a crash keeps the finished work, and a rerun with the same run_id skips
@@ -29,6 +31,7 @@ import anthropic
 
 from alloy_rag.answer import MODEL, USD_PER_MILLION_TOKENS, answer_question
 from alloy_rag.chunking import CHUNKING_STRATEGIES, Chunk, load_corpus
+from alloy_rag.contextualize import load_contexts, with_contexts
 from alloy_rag.retrieval import RETRIEVER_NAMES, QuestionAwareRetriever, Retriever, make_retriever, truncated_chunks
 
 # A rerun that resumes a run must keep these, the same data files and the same code, or answers.jsonl would mix
@@ -46,18 +49,22 @@ SETTINGS_THAT_CHANGE_ANSWERS = (
     "dense_weight",
 )
 # Only these modules decide what a question's answer line contains: the chunks, the retrievers, the gold chunk
-# locator (the oracle row's retriever), the tokenizer (and data/compositions.py, which the tokenizer uses), the prompt
-# and this file. The scorer, the unit code and the wording code run after the answers are saved. Editing them must not
+# locator (the oracle row's retriever), the tokenizer (and data/compositions.py, which the tokenizer uses), the prompt,
+# the code that reads and applies the contexts, and this file. The scorer, the unit code and the wording code run after the answers are saved. Editing them must not
 # block resuming a paid run, which would pay again. Paths are relative to src/alloy_rag.
 CODE_FILES_THAT_CHANGE_ANSWERS = (
     "answer.py",
     "retrieval.py",
     "chunking.py",
     "gold_chunks.py",
+    "contextualize.py",
     "tokenize.py",
     "run_slice.py",
     "data/compositions.py",
 )
+# --contexts stops the run when fewer chunks than this share have a non-empty context. A file written for another
+# corpus, or a context run that did not finish, would otherwise mix chunks with and without context.
+MIN_CONTEXT_COVERAGE = 0.99
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -75,13 +82,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--retriever", choices=RETRIEVER_NAMES, default="bm25", help="none means closed book")
     parser.add_argument("--chunking", choices=CHUNKING_STRATEGIES, default="section", help="fixed: 300-token windows")
     parser.add_argument("--dense-weight", type=float, default=1.0, help="weight of dense in the hybrid's fusion")
+    parser.add_argument("--contexts", type=Path, default=None, help="a contexts file from contextualize.py")
     parser.add_argument("--device", default="cpu", help="where the embedding and re-rank models run")
     parser.add_argument("--cache-dir", type=Path, default=None, help="default <data>/cache/embeddings")
     parser.add_argument("--llm", action="store_true", help="also ask the answer model")
     parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="low")
     parser.add_argument("--run-id", default=datetime.now().strftime("%Y%m%d-%H%M%S"))
     parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.contexts and args.chunking != "section":
+        # The contexts are keyed by section chunk id. Fixed windows reuse the same id format ("<paper>::0003"), so
+        # the contexts would silently attach to the wrong windows.
+        parser.error("--contexts needs --chunking section: the contexts belong to section chunks")
+    return args
 
 
 def run(args: argparse.Namespace, client=None) -> dict:
@@ -96,12 +109,18 @@ def run(args: argparse.Namespace, client=None) -> dict:
         client = anthropic.Anthropic()
     run_dir = args.runs_dir / args.run_id
     chunks = load_corpus(args.data, args.chunking)
+    contexts = None
+    if args.contexts:
+        # Before the retriever is built, so the contexts are indexed. The embedding cache key hashes index_text,
+        # which holds the context, so the contextual vectors get their own cache file.
+        chunks, contexts = add_contexts(chunks, args.contexts)
+        print(f"contexts: {contexts['n_with_context']} of {len(chunks)} chunks have one, from {args.contexts}")
     questions = load_questions(args.data / "questions.jsonl", args.split, args.limit)
     if args.retriever == "whole_paper":
         # The questions about one paper go one after another, so the cached paper is still there for the next one.
         # A cache entry lives 5 minutes after its last use. sorted keeps the file order within each paper.
         questions = sorted(questions, key=lambda record: record["paper_id"])
-    config = _config(args, chunks)
+    config = _config(args, chunks, contexts)
     config_path = run_dir / "config.json"
     _check_same_settings(config_path, config)
 
@@ -141,6 +160,25 @@ def run(args: argparse.Namespace, client=None) -> dict:
     _write_json(cost, run_dir / "cost.json")
     seconds = {row["qid"]: row["seconds"] for row in _read_lines(timing_path)}
     return summarize(lines, cost, seconds) | {"build_seconds": build_seconds, "skipped": skipped}
+
+
+def add_contexts(chunks: list[Chunk], path: Path) -> tuple[list[Chunk], dict]:
+    """The chunks with their context from the contexts file, and the record of that file for config.json.
+
+    Stops when the file is missing, or when under 99 % of the chunks get a non-empty context. The record holds the
+    path, a hash of the file (the resume guard compares it) and how many chunks got a context.
+    """
+    if not path.exists():
+        raise SystemExit(f"no contexts file {path}; write it with: uv run python -m alloy_rag.contextualize")
+    contexts = load_contexts(path)
+    n_with_context = sum(1 for chunk in chunks if contexts.get(chunk.chunk_id))
+    if n_with_context < MIN_CONTEXT_COVERAGE * len(chunks):
+        raise SystemExit(
+            f"only {n_with_context} of {len(chunks)} chunks have a context in {path}; "
+            f"at least {MIN_CONTEXT_COVERAGE:.0%} must. Is the file for this corpus, and did its run finish?"
+        )
+    record = {"path": str(path), "sha256": _file_sha256(path), "n_with_context": n_with_context}
+    return with_contexts(chunks, contexts), record
 
 
 def load_questions(path: Path, split: str, limit: int | None) -> list[dict]:
@@ -233,7 +271,7 @@ def format_summary(summary: dict, args: argparse.Namespace) -> str:
     return "\n".join(lines)
 
 
-def _config(args: argparse.Namespace, chunks: list[Chunk]) -> dict:
+def _config(args: argparse.Namespace, chunks: list[Chunk], contexts: dict | None) -> dict:
     return {
         "args": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
         "data_sha256": data_fingerprint(args.data),
@@ -246,6 +284,7 @@ def _config(args: argparse.Namespace, chunks: list[Chunk]) -> dict:
         },
         "model": MODEL if args.llm else None,
         "device": args.device,
+        "contexts": contexts,
     }
 
 
@@ -270,6 +309,9 @@ def _check_same_settings(config_path: Path, config: dict) -> None:
         changed.append("data files")
     if old.get("code_sha256") != config["code_sha256"]:
         changed.append("code (the modules that change answers)")
+    # The contexts are compared by the hash of their file, not by its path. A run without contexts has none.
+    if (old.get("contexts") or {}).get("sha256") != (config["contexts"] or {}).get("sha256"):
+        changed.append("contexts")
     if changed:
         raise SystemExit(f"run {config['args']['run_id']} exists with other {', '.join(changed)}; use a new --run-id")
 
@@ -281,6 +323,11 @@ def data_fingerprint(data_dir: Path) -> str:
         digest.update(path.relative_to(data_dir).as_posix().encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()[:16]
+
+
+def _file_sha256(path: Path) -> str:
+    """A short hash of one file, as short as the data and code hashes."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
 def _code_fingerprint(package: Path | None = None) -> str:

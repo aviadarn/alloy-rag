@@ -37,7 +37,7 @@ class Chunk:
 
     header: "[Paper: <title> | Section: <section>]", built from the markdown for free.
     context: a sentence an LLM writes to place the chunk in its paper (Anthropic's "contextual retrieval").
-        It is always "" for now. A later evening fills it in, as a comparison row.
+        It is "" unless run_slice --contexts fills it in, for the contextual retrieval row (contextualize.py).
     oversize: the body is over the token limit. Only a table or a single long paragraph can be, because
         neither is ever split.
     """

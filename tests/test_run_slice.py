@@ -476,6 +476,117 @@ def test_only_the_whole_paper_row_uses_the_cache(data_dir):
     assert all(isinstance(call["messages"][0]["content"], str) for call in client.messages.calls)
 
 
+# --- contextual retrieval: --contexts ---
+
+ALL_CHUNK_IDS = ["gold_a::0000", "gold_a::0001", "gold_b::0000", "gold_b::0001"]
+
+
+def write_contexts(data_dir: Path, contexts: dict[str, str], name: str = "contexts.jsonl") -> Path:
+    """A contexts file as contextualize.py writes it: one JSON line per chunk."""
+    path = data_dir.parent / name
+    rows = [{"chunk_id": chunk_id, "context": context} for chunk_id, context in contexts.items()]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def full_contexts(data_dir: Path, word: str = "ZEBRA") -> Path:
+    """A context for every chunk of the test papers. Each one holds `word`, so a test can find it in a prompt."""
+    return write_contexts(data_dir, {chunk_id: f"{word} context of {chunk_id}." for chunk_id in ALL_CHUNK_IDS})
+
+
+def test_contexts_reach_the_answer_model_through_the_chunks(data_dir):
+    contexts = full_contexts(data_dir)
+    client = FakeClient()
+    run(parse_args(args_for(data_dir, "--run-id", "ctx", "--llm", "--contexts", str(contexts))), client)
+    prompt = client.messages.calls[0]["messages"][0]["content"]
+    assert "ZEBRA context of gold_a::0001." in prompt
+
+
+def test_contexts_are_in_the_chunks_before_the_retriever_is_built(data_dir, monkeypatch):
+    seen = []
+    real = alloy_rag.run_slice.make_retriever
+
+    def spy(name, chunks, **options):
+        seen.extend(chunks)
+        return real(name, chunks, **options)
+
+    monkeypatch.setattr(alloy_rag.run_slice, "make_retriever", spy)
+    run(parse_args(args_for(data_dir, "--run-id", "ctx-built", "--contexts", str(full_contexts(data_dir)))))
+    assert [chunk.context for chunk in seen] == [f"ZEBRA context of {chunk_id}." for chunk_id in ALL_CHUNK_IDS]
+
+
+def test_config_records_the_contexts_file_its_hash_and_how_many_chunks_have_one(data_dir, capsys):
+    contexts = full_contexts(data_dir)
+    run(parse_args(args_for(data_dir, "--run-id", "ctx-config", "--contexts", str(contexts))))
+    config = json.loads((data_dir.parent / "runs" / "ctx-config" / "config.json").read_text(encoding="utf-8"))
+    assert config["contexts"]["path"] == str(contexts)
+    assert config["contexts"]["n_with_context"] == 4
+    assert len(config["contexts"]["sha256"]) == 16
+    assert "contexts: 4 of 4 chunks have one" in capsys.readouterr().out
+
+
+def test_a_run_without_contexts_records_none(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "no-ctx")))
+    config = json.loads((data_dir.parent / "runs" / "no-ctx" / "config.json").read_text(encoding="utf-8"))
+    assert config["contexts"] is None
+
+
+def test_contexts_with_fixed_chunking_are_refused(data_dir, capsys):
+    # The contexts are keyed by section chunk id, and fixed windows reuse that id format.
+    contexts = full_contexts(data_dir)
+    with pytest.raises(SystemExit):
+        parse_args(args_for(data_dir, "--contexts", str(contexts), "--chunking", "fixed"))
+    assert "--contexts needs --chunking section" in capsys.readouterr().err
+
+
+def test_a_contexts_file_that_covers_under_99_percent_of_the_chunks_stops_the_run(data_dir):
+    # 3 of 4 chunks have a context, and an empty context counts as none.
+    partial = write_contexts(data_dir, {"gold_a::0000": "A.", "gold_a::0001": "B.", "gold_b::0000": "C."})
+    with pytest.raises(SystemExit, match="3 of 4 chunks"):
+        run(parse_args(args_for(data_dir, "--run-id", "partial", "--contexts", str(partial))))
+    empty = write_contexts(data_dir, dict.fromkeys(ALL_CHUNK_IDS, "A.") | {"gold_b::0001": ""}, "empty.jsonl")
+    with pytest.raises(SystemExit, match="3 of 4 chunks"):
+        run(parse_args(args_for(data_dir, "--run-id", "partial", "--contexts", str(empty))))
+    assert not (data_dir.parent / "runs" / "partial").exists()
+
+
+def test_a_missing_contexts_file_stops_the_run(data_dir):
+    with pytest.raises(SystemExit, match="no contexts file"):
+        run(parse_args(args_for(data_dir, "--run-id", "gone", "--contexts", str(data_dir / "missing.jsonl"))))
+
+
+def test_a_rerun_with_another_contexts_file_is_refused(data_dir):
+    contexts = full_contexts(data_dir)
+    run(parse_args(args_for(data_dir, "--run-id", "ctx-guard", "--contexts", str(contexts))))
+    full_contexts(data_dir, word="OTHER")  # the same path, with other contexts in it
+    with pytest.raises(SystemExit, match="contexts"):
+        run(parse_args(args_for(data_dir, "--run-id", "ctx-guard", "--contexts", str(contexts))))
+
+
+def test_adding_or_dropping_contexts_on_a_rerun_is_refused(data_dir):
+    contexts = full_contexts(data_dir)
+    run(parse_args(args_for(data_dir, "--run-id", "plain-first")))
+    with pytest.raises(SystemExit, match="contexts"):
+        run(parse_args(args_for(data_dir, "--run-id", "plain-first", "--contexts", str(contexts))))
+    run(parse_args(args_for(data_dir, "--run-id", "ctx-first", "--contexts", str(contexts))))
+    with pytest.raises(SystemExit, match="contexts"):
+        run(parse_args(args_for(data_dir, "--run-id", "ctx-first")))
+
+
+def test_the_context_code_is_one_of_the_modules_that_change_answers():
+    assert "contextualize.py" in alloy_rag.run_slice.CODE_FILES_THAT_CHANGE_ANSWERS
+
+
+def test_contextual_embeddings_get_their_own_cache_file(data_dir, fake_encoder):
+    cache_dir = data_dir.parent / "embeddings"
+    base = args_for(data_dir, "--retriever", "dense", "--cache-dir", str(cache_dir))
+    run(parse_args(base + ["--run-id", "dense-plain"]))
+    assert len(list(cache_dir.glob("*.npy"))) == 1
+    run(parse_args(base + ["--run-id", "dense-ctx", "--contexts", str(full_contexts(data_dir))]))
+    # The cache key hashes each chunk's index_text, which holds the context, so the plain vectors are not reused.
+    assert len(list(cache_dir.glob("*.npy"))) == 2
+
+
 # --- with the answer model ---
 
 

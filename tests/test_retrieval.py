@@ -6,6 +6,7 @@ import pytest
 
 import alloy_rag.retrieval
 from alloy_rag.chunking import Chunk
+from alloy_rag.contextualize import with_contexts
 from alloy_rag.gold_chunks import locate_gold_chunks
 from alloy_rag.retrieval import (
     QUERY_PREFIX,
@@ -205,6 +206,16 @@ def test_changed_chunk_text_gets_a_new_cache_file(tmp_path):
     encoder = FakeEncoder()
     DenseRetriever(edited, encoder=encoder, cache_dir=tmp_path)
     assert len(encoder.calls) == 1
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_a_context_changes_the_index_text_and_so_the_cache_file(tmp_path):
+    DenseRetriever(DOCS, encoder=FakeEncoder(), cache_dir=tmp_path)
+    with_context = with_contexts(DOCS, {"a::0000": "This chunk is about CoCrFeNi."})
+    encoder = FakeEncoder()
+    DenseRetriever(with_context, encoder=encoder, cache_dir=tmp_path)
+    assert encoder.calls == [[c.index_text for c in with_context]]  # embedded again, with the context
+    assert "This chunk is about CoCrFeNi." in encoder.calls[0][0]
     assert len(list(tmp_path.iterdir())) == 2
 
 
