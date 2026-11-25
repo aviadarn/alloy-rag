@@ -31,7 +31,8 @@ for any choice, and the analysis was pre-registered before the first test run
 | Reference: oracle (gold chunk given, 81 questions) | 93.8 % [71.9, 100.0] | - | - | $0.52 |
 
 - **Accuracy:** the answer matches the expert value after unit conversion, within ±0.5 % (EXACT) or ±2 %
-  (APPROX). Unanswerable questions count as correct only when the system abstains.
+  (APPROX). It is measured over the 175 answerable questions. The 15 unanswerable ones are scored apart, as
+  abstention accuracy: there, the right answer is "not found".
 - **hit@10:** the located gold chunk is in the top 10. It covers the 81 test questions whose gold chunk could be
   located. **value@10:** a top-10 chunk from the gold paper writes the gold value. It covers all 175 answerable
   questions.
@@ -161,7 +162,7 @@ LitXBench and Europe PMC.
 uv sync
 uv run alloy-rag build-data --distractors 150            # gold papers, ground truth, distractor corpus
 uv run python -m alloy_rag.build_questions --seed 0      # questions (add --llm to reword them, about $1)
-uv run python -m alloy_rag.contextualize                 # chunk contexts with Claude Haiku 5.5, about $2
+uv run python -m alloy_rag.contextualize --data data     # chunk contexts with Claude Haiku 5.5, about $2
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
@@ -180,6 +181,7 @@ page are in [results/](results/).
 | `analysis/` | Pre-registrations, the v2 exploratory plan, and the full results notes |
 | `results/` | Score tables, paired comparisons, A/A, error counts and sweep tables (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
+| `data/SCHEMA.md` | Every data and run file, field by field: what it holds, why it has this shape, and a real example |
 
 ## Credits
 

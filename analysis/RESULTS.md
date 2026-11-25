@@ -50,9 +50,9 @@ paper-level cluster bootstraps (B = 2000, seed 0) unless the line says otherwise
   `submit_answer`.
 
 ### Metrics
-- **Accuracy** (primary): on answerable questions, the value matches the gold value after unit conversion, within
-  ±0.5 % (EXACT) or ±2 % (APPROX), and the system did not abstain. On unanswerable questions, the system
-  abstained.
+- **Accuracy** (primary): the share of answerable questions where the value matches the gold value after unit
+  conversion, within ±0.5 % (EXACT) or ±2 % (APPROX), and the system did not abstain. Unanswerable questions are
+  not part of it; abstention_accuracy scores them.
 - **hit@k:** a located gold chunk is in the top k. Measured only for questions whose gold chunk could be located
   in the section chunks: 99 of 111 answerable dev questions, 81 of 175 on test.
 - **value@k:** a top-k chunk from the gold paper writes the gold value. Covers every answerable question, but can

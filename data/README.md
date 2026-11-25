@@ -4,6 +4,8 @@ This folder holds the ground truth and the distractor list for a retrieval evalu
 The paper text itself is **not committed**. `data/papers/` and `data/raw/` are gitignored. Rebuild them with
 `uv run alloy-rag build-data --distractors 150`.
 
+Every field of every data and run file, with the reason for its shape and a real example, is in [SCHEMA.md](SCHEMA.md).
+
 ## Credit and independence
 
 The gold papers and the measurement annotations come from **LitXBench** (Chong & Colindres 2026, arXiv 2604.07649,
@@ -236,14 +238,14 @@ answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gi
 Other options are `--split` (`dev` or `test`), `--k` (chunks per question, 10 by default), `--device` (where the
 models run, `cpu` by default) and `--runs-dir`.
 
-- **Resume.** Each answer is saved as soon as it is done. If a run stops, run the same command again, and it only
-  does the questions that are left. A rerun with the same `--run-id` is refused when `--data`, `--split`, `--k`,
-  `--llm`, `--effort`, `--retriever`, `--device`, `--chunking` or `--dense-weight` changed, when the data files
-  changed, when the contexts file changed (or was added or dropped), when the agent's limits changed, or when the
-  answer code changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`, `gold_chunks.py`,
-  `contextualize.py`, `tokenize.py`, `agent.py`, `run_slice.py` and `data/compositions.py`. Changing the scorer does
-  not block a resume. Use a new `--run-id` to start again. `--limit` is not checked, so a run made with `--limit 20`
-  can be continued without it.
+- **Resume.** Each answer is saved as soon as it is done. If a run stops, run the same command again, and it only does
+  the questions that are left. A rerun with the same `--run-id` is refused when `--data`, `--split`, `--k`, `--llm`,
+  `--effort`, `--retriever`, `--device`, `--chunking`, `--dense-weight` or `--v2` changed, when the data files
+  changed, when the contexts file changed (or was added or dropped), when the agent's limits or the pre-registration
+  changed, or when the answer code changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`,
+  `gold_chunks.py`, `contextualize.py`, `tokenize.py`, `agent.py`, `retrieval_v2.py`, `query_expansion.py`,
+  `run_slice.py`, `data/compositions.py` and `data/aliases.py`. Changing the scorer does not block a resume. Use a new
+  `--run-id` to start again. `--limit` is not checked, so a run made with `--limit 20` can be continued without it.
 - **Timing.** `answers.jsonl` has no timings, so that two identical runs give the same lines, apart from the
   model's own output. The retrieval time of each question is in `timing.jsonl`.
 - **Truncation.** `config.json` records how many chunks the embedding model cut short (`embedding_truncated`) for
@@ -288,7 +290,7 @@ uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever 
   questions about it (at $0.20 per million instead of $4). The other rows send the same single-string prompt as
   before.
 - **Contextual retrieval.** `contextualize` asks Claude Haiku 5.5 for 1 or 2 sentences that place each section
-  chunk in its paper, and writes them to `data/cache/contexts/<model>-<hash>.jsonl` (about $1 for the corpus). The
+  chunk in its paper, and writes them to `data/cache/contexts/<model>-<hash>.jsonl` ($1.96 for the corpus). The
   hash covers every chunk id and body, so a changed corpus gets a new file. `--contexts` puts each sentence between
   the chunk's header and its body, before the retriever indexes the chunks, so BM25 and dense both search it and the
   answer model reads it. Each line of the file holds a short hash of the chunk body it was written for
