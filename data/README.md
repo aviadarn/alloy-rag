@@ -201,7 +201,8 @@ Counts with seed 0 (321 questions, all worded by the LLM, about $1.15 in total f
 
 ## Running the evaluation
 
-Two commands, one to run and one to score. Run them from the repository root, with `--data data`.
+Run a slice, then score it. `errors` and `inspect` read a scored run and explain its failures. The agent row is
+exploratory. Run every command from the repository root, with `--data data`.
 
 ### Running a slice: `run_slice`
 
@@ -222,7 +223,7 @@ answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gi
 | `--retriever none` | Retrieves nothing. This is the closed-book row. |
 | `--retriever oracle` | A reference row, not a system: each question gets exactly its gold chunks. See below. |
 | `--retriever whole_paper` | A reference row: each question gets every chunk of its own gold paper. See below. |
-| `--retriever agent` | Exploratory: the answer model searches with the hybrid retriever up to 5 times, then answers. Needs `--llm`. See below. |
+| `--retriever agent` | Exploratory: the answer model searches with the hybrid retriever up to 5 times, then answers. Needs `--llm`. See "The agent row" below. |
 | `--dense-weight W` | The weight of dense in the hybrid's fusion; BM25 has weight 1. The default 1 is plain RRF. Only with `hybrid` or `hybrid_rerank`. |
 | `--chunking fixed` | Fixed windows of about 300 tokens instead of section-aware chunks (`section`, the default). Not with `oracle`, `whole_paper` or `--contexts`. |
 | `--contexts PATH` | The contextual retrieval row: put the context sentences from `contextualize` into the chunks. See below. |
@@ -241,9 +242,8 @@ models run, `cpu` by default) and `--runs-dir`.
   changed, when the contexts file changed (or was added or dropped), when the agent's limits changed, or when the
   answer code changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`, `gold_chunks.py`,
   `contextualize.py`, `tokenize.py`, `agent.py`, `run_slice.py` and `data/compositions.py`. Changing the scorer does
-  not block a
-  resume. Use a new `--run-id` to start again. `--limit` is not checked, so a run made with `--limit 20` can be
-  continued without it.
+  not block a resume. Use a new `--run-id` to start again. `--limit` is not checked, so a run made with `--limit 20`
+  can be continued without it.
 - **Timing.** `answers.jsonl` has no timings, so that two identical runs give the same lines, apart from the
   model's own output. The retrieval time of each question is in `timing.jsonl`.
 - **Truncation.** `config.json` records how many chunks the embedding model cut short (`embedding_truncated`) for
@@ -261,7 +261,6 @@ uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever 
 uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever whole_paper --llm --run-id dev-whole-paper
 uv run python -m alloy_rag.contextualize --data data
 uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever hybrid --contexts data/cache/contexts/<file>.jsonl --llm --run-id dev-hybrid-contexts
-uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever agent --llm --run-id dev-agent
 ```
 
 - **Fixed chunks (D16).** `--chunking fixed` cuts each paper into windows of 230 words (300 tokens at 1.3 tokens
@@ -299,35 +298,6 @@ uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever 
   records the file's path, its hash and that count. Dense embeds the chunks again, into a cache
   file of their own, because the cache key hashes the indexed text. `--contexts` only works with section chunks:
   the contexts are keyed by chunk id, and fixed windows reuse the same ids for other text.
-- **Agent (exploratory).** This row was added after the pre-registration (`analysis/PREREGISTRATION.md`), so it is
-  exploratory and makes no headline claim. It asks: does an agent that can rephrase and search again beat one
-  hybrid search? On dev, the single hybrid search often missed a table whose words differ from the question's: the
-  question says "fracture strain" where the table says "εf", or "directional solidification" where it says "DS".
-  - **The loop.** The answer model (Claude Opus 5.5, effort low) gets the question and two tools. `search(query, k)`
-    runs the plain hybrid retriever of the hybrid row over the section chunks, and returns k excerpts labelled with
-    their chunk ids (5 when k is not given, at most 10). `submit_answer` has the fields of the single-shot answer,
-    and ends the question. The system prompt has the same answer rules as the single-shot prompt, says that it may
-    search again with other words (synonyms, abbreviations, the words of a table), and gives the budget.
-  - **The limits.** At most 5 searches. A sixth search is not run: its result says the budget is used up and asks
-    for the answer. At most 8 model turns, a guard against loops: past that, the answer is null with
-    `error: "turn limit"`. `config.json` records `agent: {max_searches: 5, search_k: 5, max_turns: 8}`, and a
-    resume must keep them.
-  - **Why the loop is written here.** `agent.py` is a manual Messages API tool loop of about 50 lines, not the SDK
-    tool runner and not Managed Agents. So the search budget and the token count are exact, and the tests run it
-    with a fake client. Each reply goes back into the conversation unchanged, and the request uses prompt caching,
-    so a turn reads the earlier turns from the cache.
-  - **Checks.** A cited id that none of the agent's own searches returned is dropped, as in the single-shot answer
-    step. Refusals and API errors are handled as there. A `submit_answer` whose input does not fit the schema gets
-    one message that says what is wrong; a second bad one gives a null answer.
-  - **What it writes.** `answers.jsonl` adds `search_queries`, `n_searches` and `n_turns`. `retrieved_chunk_ids` is
-    the union of all the searches, each id once, in the order it first came back, and there are no
-    `retrieved_scores`. `timing.jsonl` holds the seconds of the whole question, model turns included.
-  - **hit@k and value@k differ from the single-search rows.** The scorer reads the first k of that union, as it
-    reads any row's ranking. But the union is not one ranking: the chunks of the first search come first, even when
-    a later search found better ones. So the agent's hit@10 says whether the gold chunk came back early, not whether
-    the agent found it at all. `--k` does not change the agent's searches; the scorer reads it as the depth of hit@k
-    and value@k, so keep the default 10.
-  - It needs `--llm`, section chunks, no `--contexts` and the plain hybrid weight; other combinations are refused.
 
 ### Scoring: `score`
 
@@ -486,17 +456,71 @@ no result and makes no API call.
 - **Test split.** On a test run, every output starts with "TEST SPLIT — look, do not tune (see
   analysis/PREREGISTRATION.md)".
 
+### The agent row (exploratory): `--retriever agent`
+
+```
+uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever agent --llm --limit 10 --run-id dev-agent
+uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever agent --llm --run-id dev-agent
+```
+
+This row was added after the pre-registration (`analysis/PREREGISTRATION.md`), so it is exploratory and makes no
+headline claim. It asks: does an agent that can rephrase and search again beat one hybrid search? On dev, the single
+hybrid search often missed a table whose words differ from the question's: the question says "fracture strain"
+where the table says "εf", or "directional solidification" where it says "DS". Run it with `--limit 10` first, and
+check its cost (see "API key and cost" below). The same `--run-id` then resumes it.
+
+- **The loop.** The answer model (Claude Opus 5.5, effort low) gets the question and two tools. `search(query, k)`
+  runs the plain hybrid retriever of the hybrid row over the section chunks, and returns k excerpts labelled with
+  their chunk ids (5 when k is not given, at most 10). `submit_answer` has the fields of the single-shot answer, and
+  ends the question. The system prompt has the same answer rules as the single-shot prompt, says that it may search
+  again with other words (synonyms, abbreviations, the words of a table), and gives the budget.
+- **The limits.** At most 5 searches. A search past the fifth, in a later turn or in the same turn, is not run: its
+  result says the budget is used up and asks for the answer. At most 8 model turns, a guard against loops: past
+  that, the answer is null with `error: "turn limit"`. `config.json` records
+  `agent: {max_searches: 5, search_k: 5, max_turns: 8}`, and a resume must keep them.
+- **Why the loop is written here.** `agent.py` is a manual Messages API tool loop of about 50 lines, not the SDK
+  tool runner and not Managed Agents. So the search budget and the token count are exact, and the tests run it with
+  a fake client. Each reply goes back into the conversation unchanged. The request has two cache breakpoints: one on
+  the system prompt, so the tools and the system prompt are cached once and read by every later question, and the
+  automatic one at the end of the conversation, so a turn reads the earlier turns from the cache.
+- **Checks.**
+  - A cited id that none of the agent's own searches returned is dropped, as in the single-shot answer step.
+  - Refusals and API errors are handled as there. After an API failure, or at the turn limit, `stop_reason` is
+    null, as there.
+  - A call to a tool that does not exist gets an error result.
+  - A `submit_answer` whose input does not fit the schema gets one message that says what is wrong; a second bad one
+    gives a null answer.
+  - An empty reply ends the question with a null answer and `error: "empty reply"`. It is not sent back, because the
+    API rejects an empty assistant message, and that error would stop the whole run.
+- **What it writes.** `answers.jsonl` adds `search_queries`, `n_searches` and `n_turns`. `retrieved_chunk_ids` is
+  the union of all the searches, each id once, in the order it first came back, and there are no
+  `retrieved_scores`. `timing.jsonl` holds the seconds of the whole question, model turns included.
+- **hit@k and value@k differ from the single-search rows.** The scorer reads the first k of that union, as it reads
+  any row's ranking. But the union is not one ranking: the chunks of the first search come first, even when a later
+  search found better ones. So the agent's hit@10 says whether the gold chunk came back early, not whether the agent
+  found it at all. `--k` does not change the agent's searches; the scorer reads it as the depth of hit@k and
+  value@k, so keep the default 10.
+- It needs `--llm`, section chunks, no `--contexts` and the plain hybrid weight; other combinations are refused.
+
 ### API key and cost
 
 `--llm` needs `ANTHROPIC_API_KEY` in the environment, or a login with `ant auth login`. A wrong key stops the run
 at the first question.
 
-A 130-question dev row with Opus 5.5 at k=10 and effort low cost $3.78 to $4.16 in the first paid run (closed book:
-$0.55).
+`cost.json` of each run holds the tokens and the price estimate: input at $4, output at $20, cache writes at $5 and
+cache reads at $0.20 per million tokens.
 
-The agent row costs more, because each question takes several calls, and each call sends the conversation so far.
-An estimate from a token model, not a measured run: 3 searches per question, about 1,600 tokens per search result,
-about 300 output tokens per search turn and 800 for the answer (what the hybrid row's cost implies), with the prompt
-cache. That gives about $9 for the 130 dev questions, about 2.5 times a hybrid row. With 2 searches it is about $6,
-and with all 5 about $15 (4 times). Run it with `--limit 10` first and check its `cost.json`. `cost.json` of each run holds the tokens and the price estimate: input at $4, output at $20, cache writes
-at $5 and cache reads at $0.20 per million tokens.
+A 130-question dev row with Opus 5.5 at k=10 and effort low cost $3.78 to $4.16 in the first paid run (closed book:
+$0.55). The hybrid row read about 7,100 input tokens and wrote about 80 output tokens per question.
+
+The agent row costs more: each question takes several model calls, and each call sends the whole conversation so
+far. No agent run has been measured yet. A token model, calibrated on the hybrid row above (so a search result of 5
+chunks is about 3,400 tokens), gives with the prompt cache:
+- about $6 to $16 for the 130 dev questions: about $6 with 2 searches per question, $9 with 3, and $16 with all 5.
+  Each search result is written to the cache once ($5 per million tokens) and read again on every later turn;
+- up to about $21 when the model also writes a few hundred output tokens per turn, thinking included. The output
+  per turn is the other unknown.
+
+Start with `--limit 10` (about $0.40 to $1.60) and read its `cost.json`. Check that `cache_read_input_tokens` is much
+larger than `input_tokens`. If `input_tokens` dominates, the prompt cache is not working, and the full row will
+cost up to about twice as much.
