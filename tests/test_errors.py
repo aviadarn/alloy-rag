@@ -57,7 +57,20 @@ def long_table_paper() -> str:
     )
 
 
-PAPERS = {"gold_a": GOLD_A, "dist_x": DISTRACTOR, "gold_f": long_table_paper()}
+# Table 2 writes the diffusion coefficient as "2.26 × 10-5", in cm2/s.
+GOLD_D = """## Diffusion in CoCrFeNi
+
+The diffusion of Ni in CoCrFeNi was measured at 1100 °C.
+
+Table 2. Diffusion coefficient of Ni in CoCrFeNi.
+
+| Element | D (cm2/s) |
+| --- | --- |
+| Ni | 2.26 × 10-5 |
+"""
+DIFFUSION_TEXT, DIFFUSION_TABLE = "gold_d::0000", "gold_d::0001"
+
+PAPERS = {"gold_a": GOLD_A, "dist_x": DISTRACTOR, "gold_f": long_table_paper(), "gold_d": GOLD_D}
 
 HARDNESS = {
     "qid": "q1",
@@ -117,6 +130,17 @@ NO_SOURCE = YIELD | {
 HOURS = HARDNESS | {"qid": "q6", "gold_value": 72.0, "sibling_values": []}
 # The yield strength with no source pointer: the scorer locates no gold chunk, though the text chunk writes 512.
 UNLOCATED_YIELD = YIELD | {"source": "", "source_type": "none"}
+# The gold value is the coefficient of Table 2 in m2/s: 2.26e-9. The value check compares numbers without converting
+# units, so it does not find the gold value in the table, though the table is the located gold chunk.
+DIFFUSION = HARDNESS | {
+    "qid": "q8",
+    "paper_id": "gold_d",
+    "question": "What is the diffusion coefficient of Ni in CoCrFeNi at 1100 °C?",
+    "gold_value": 2.26e-9,
+    "gold_unit": "m**2/s",
+    "sibling_values": [],
+    "source": "Table 2",
+}
 # The table that fixed windows cut: row 20 holds the gold value 300 HV.
 CUT = HARDNESS | {
     "qid": "q7",
@@ -318,6 +342,22 @@ def test_a_number_in_a_chunk_that_is_not_the_located_gold_chunk_does_not_count_a
     kind, why = explain_one(HARDNESS, answer("q1", [GOLD_TABLE], not_found=True))
     assert kind == "gave_up_answer_retrieved"
     assert why == f'the gold value 350 is in retrieved chunk {GOLD_TABLE} (rank 1), but the model answered "not found"'
+
+
+def test_a_retrieved_gold_chunk_holds_the_gold_value_even_when_the_value_check_misses_it():
+    # Regression (re-review of 10223bf). The located gold chunk was retrieved, so the search did not miss. The model
+    # read "2.26 × 10-5" as 2.26 and dropped the power of ten: that is a reading failure.
+    kind, why = explain_one(DIFFUSION, answer("q8", [DIFFUSION_TABLE], 2.26, "cm2/s", [DIFFUSION_TABLE]))
+    assert kind == "read_wrong"
+    assert why == (
+        f"the gold value 2.26e-09 is in retrieved chunk {DIFFUSION_TABLE} (rank 1), but the model answered 2.26 cm2/s; "
+        "this located gold chunk does not write 2.26e-09 as a number, so it may give the value in another unit or form"
+    )
+    # Rule 3 reads the same check: "not found" with the gold chunk retrieved is giving up on a retrieved value.
+    assert classify_one(DIFFUSION, answer("q8", [DIFFUSION_TABLE], not_found=True)) == "gave_up_answer_retrieved"
+    # Without the gold chunk, it is still a search miss.
+    missed = answer("q8", [DIFFUSION_TEXT], 2.26, "cm2/s", [DIFFUSION_TEXT])
+    assert classify_one(DIFFUSION, missed) == "search_missed_located"
 
 
 def test_with_no_located_gold_chunk_any_retrieved_chunk_of_the_gold_paper_counts():

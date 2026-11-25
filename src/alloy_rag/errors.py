@@ -52,10 +52,10 @@ METHOD_NOTE = (
     "Each failed headline question gets exactly one type: the first rule below that matches it. A correct answer "
     'and a correct "not found" are successes. The types come from scores.jsonl and the retrieved chunks, with no '
     'LLM. A retrieved chunk "holds the gold value" when it is a located gold chunk (found by the scorer from the '
-    "source pointer) and writes the gold value as a number, by the scorer's value@k check. When the scorer located "
-    "no gold chunk, any retrieved chunk of the gold paper that writes the number counts. The check reads numbers, so "
-    "it misses a value written in another unit. A non-gold chunk that writes the same number is only noted, as "
-    "value_elsewhere_in_retrieved in errors.json."
+    "source pointer), even when it writes the value in another unit or form. When the scorer located no gold chunk, "
+    "any retrieved chunk of the gold paper that writes the gold value as a number counts, by the scorer's value@k "
+    "check. That check reads numbers, so it misses a value written in another unit. A non-gold chunk that writes the "
+    "same number is only noted, as value_elsewhere_in_retrieved in errors.json."
 )
 
 
@@ -90,16 +90,20 @@ class RunContext:
     def value_chunks(self, question: dict, answer_row: dict, score_row: dict) -> list[str]:
         """The retrieved chunks, in rank order, that hold the gold value. Rules 3, 9 and 10 and their opposites read it.
 
-        When the scorer located gold chunks (score_row's gold_chunk_ids), only those count: a located gold chunk that
-        was retrieved and writes the gold value. Any other chunk that writes the same number is not counted, because
-        on dev every such chunk wrote the number for something else, such as "about 1,200 MPa" for a serration
-        stress when the gold value was a yield strength of 1200 MPa. value_elsewhere lists those chunks.
+        When the scorer located gold chunks (score_row's gold_chunk_ids), these are the located gold chunks that were
+        retrieved, whatever numbers their text holds. The source pointer says the value is there, so a retrieved gold
+        chunk means the search did not miss. The chunk may write the value in another unit or form than the gold
+        value, such as "2.26 × 10-5" in cm2/s for a gold value of 2.26e-9 m2/s. Then a wrong answer is a reading or
+        unit failure, not a search miss. Any other chunk that writes the same number is not counted, because on dev
+        every such chunk wrote the number for something else, such as "about 1,200 MPa" for a serration stress when
+        the gold value was a yield strength of 1200 MPa. value_elsewhere lists those chunks.
         When the scorer located no gold chunk, there is nothing better to go by, so any retrieved chunk of the gold
         paper that writes the value counts.
         """
-        anywhere = self.value_chunks_anywhere(question, answer_row)
         gold_ids = score_row["gold_chunk_ids"]
-        return [chunk_id for chunk_id in anywhere if chunk_id in gold_ids] if gold_ids else anywhere
+        if gold_ids:
+            return [chunk_id for chunk_id in answer_row["retrieved_chunk_ids"] if chunk_id in gold_ids]
+        return self.value_chunks_anywhere(question, answer_row)
 
     def value_elsewhere(self, question: dict, answer_row: dict, score_row: dict) -> list[str]:
         """Retrieved chunks of the gold paper that write the gold value but are not located gold chunks.
@@ -248,8 +252,8 @@ def why_gave_up_answer_retrieved(question: dict, answer_row: dict, score_row: di
     holder = ctx.value_chunks(question, answer_row, score_row)[0]
     return (
         f"the gold value {show_number(question['gold_value'])} is in retrieved chunk {holder} "
-        f'(rank {rank(answer_row, holder)}), but the model answered "not found"{holder_note(score_row)}'
-    )
+        f'(rank {rank(answer_row, holder)}), but the model answered "not found"'
+    ) + holder_note(question, holder, score_row, ctx)
 
 
 def why_gave_up_answer_not_retrieved(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
@@ -298,19 +302,27 @@ def why_read_wrong(question: dict, answer_row: dict, score_row: dict, ctx: RunCo
     holder = ctx.value_chunks(question, answer_row, score_row)[0]
     return (
         f"the gold value {show_number(question['gold_value'])} is in retrieved chunk {holder} "
-        f"(rank {rank(answer_row, holder)}), but the model answered {show_answer(answer_row)}" + holder_note(score_row)
-    )
+        f"(rank {rank(answer_row, holder)}), but the model answered {show_answer(answer_row)}"
+    ) + holder_note(question, holder, score_row, ctx)
 
 
-def holder_note(score_row: dict) -> str:
-    """A warning to add when no gold chunk was located, so the chunk that holds the value is only a weak match.
+def holder_note(question: dict, holder: str, score_row: dict, ctx: RunContext) -> str:
+    """A note for the why of a rule that found the gold value in a retrieved chunk, when the match is not plain.
 
-    With no located gold chunk, any chunk of the gold paper that writes the number counts, and that number may stand
-    for something else. With a located gold chunk, the holder is that chunk, and there is nothing to add.
+    - No gold chunk was located. Then any chunk of the gold paper that writes the number counts, and that number may
+      stand for something else.
+    - The holder is a located gold chunk, but it does not write the gold value as a number. The paper may give the
+      value in another unit or form.
+    Otherwise there is nothing to add.
     """
-    if score_row["gold_chunk_ids"]:
-        return ""
-    return "; no gold chunk was located, so this is any chunk of the gold paper that writes the number"
+    if not score_row["gold_chunk_ids"]:
+        return "; no gold chunk was located, so this is any chunk of the gold paper that writes the number"
+    if not holds_gold_value(question, holder, ctx.chunks_by_id):
+        return (
+            f"; this located gold chunk does not write {show_number(question['gold_value'])} as a number, so it may "
+            "give the value in another unit or form"
+        )
+    return ""
 
 
 def why_search_missed(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
@@ -327,26 +339,19 @@ def why_other(question: dict, answer_row: dict, score_row: dict, ctx: RunContext
 
 
 def search_note(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
-    """Why no retrieved chunk holds the gold value: was a gold chunk located, and was it retrieved?
+    """Why no retrieved chunk holds the gold value: was a gold chunk located? If so, it was not retrieved.
 
     Example: "no retrieved chunk holds the gold value 17; the located gold chunk p::0014 is not in the top 10".
-    A gold chunk can be retrieved and still not write the value as a number, for example when the paper writes it
-    in another unit. The note says so, because then the search did not really miss. When a retrieved chunk that is
-    not a located gold chunk writes the same number, the note says that too, so the weak match stays visible.
+    When a retrieved chunk that is not a located gold chunk writes the same number, the note says that too, so the
+    weak match stays visible.
     """
     gold = show_number(question["gold_value"])
     retrieved = answer_row["retrieved_chunk_ids"]
     gold_ids = score_row["gold_chunk_ids"]
-    found = [chunk_id for chunk_id in gold_ids if chunk_id in retrieved]
     if not gold_ids:
         note = (
             f"no retrieved chunk writes the gold value {gold}; the scorer could not locate a gold chunk "
             f'(source type "{question["source_type"]}")'
-        )
-    elif found:
-        note = (
-            f"no located gold chunk writes the gold value {gold} as a number, though {found[0]} was retrieved "
-            f"(rank {rank(answer_row, found[0])})"
         )
     else:
         note = (
@@ -963,8 +968,8 @@ def excerpt_source(question: dict, answer_row: dict, score_row: dict, ctx: RunCo
 
     The choice is the same every time:
     1. The model gave a value and cited chunks: the first cited chunk, which shows where the answer came from.
-    2. Else, when a gold chunk was located: a located gold chunk. That is the retrieved one that holds the gold value
-       if there is one, else the first located gold chunk that writes the value, else the first located gold chunk.
+    2. Else, when a gold chunk was located: a located gold chunk. That is the first retrieved one if there is one,
+       else the first located gold chunk that writes the value, else the first located gold chunk.
        The label says whether it was retrieved, so a "not found" shows what the search missed.
     3. Else, a retrieved chunk of the gold paper that writes the gold value (no gold chunk was located).
     4. Else, the top retrieved chunk. 5. Else nothing: a closed-book run with no located gold chunk.

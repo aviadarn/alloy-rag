@@ -431,9 +431,12 @@ that moved between types. It writes nothing.
 
 - **No LLM.** Each rule is a plain check on the scorer's fields and on the run's own chunks (loaded with the run's
   chunking, as `score` loads them), so every type can be traced back to its cause.
-- **"Holds the gold value"** means a retrieved chunk is a located gold chunk and writes the gold value as a number
-  (the value@k check). When no gold chunk was located, any retrieved chunk of the gold paper that writes it counts.
-  A non-gold chunk that writes the same number does not count; `errors.json` only notes it as
+- **"Holds the gold value."** When the scorer located a gold chunk, a retrieved chunk holds the gold value when it
+  is a located gold chunk, even if it writes the value in another unit or form (say "2.26 × 10-5" in cm²/s for a
+  gold value of 2.26e-9 m²/s). The source points there, so a wrong answer is then a reading or unit failure, not a
+  search miss, and its "why" says that the chunk does not write the number. Only when no gold chunk was located are
+  numbers matched: any retrieved chunk of the gold paper that writes the gold value (the value@k check) counts. A
+  non-gold chunk that writes the same number never counts; `errors.json` only notes it as
   `value_elsewhere_in_retrieved`.
 - **Examples** are picked the same way every time: sorted by qid, then evenly spaced. Each one has an excerpt of at
   most 25 words: from the first cited chunk when the model gave a value, else from the located gold chunk (marked
