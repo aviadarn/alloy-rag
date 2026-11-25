@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from alloy_rag import errors, scoring
 from alloy_rag.chunking import Chunk, chunk_paper, chunk_paper_fixed
 from alloy_rag.errors import (
     RULES,
@@ -400,6 +401,11 @@ def test_read_number_reads_each_number_exactly_as_the_scorer_does():
         for number in numbers:
             row = score_answer(HARDNESS, answer("q1", [], number, "HV", ["p::0000"]), {"p::0000": chunk}, [])
             assert row["citation_ok"] is True, (text, number)
+
+
+def test_errors_reads_numbers_with_the_scorers_own_reader():
+    # errors.py had its own copy of the number reader, because scoring's was private. Now there is one.
+    assert errors.read_number is scoring.read_number
 
 
 def test_an_answer_with_a_value_is_excerpted_from_its_first_cited_chunk():

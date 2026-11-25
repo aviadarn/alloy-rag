@@ -41,10 +41,9 @@ from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
 from alloy_rag.retrieval import BM25Retriever, DenseRetriever, HybridRetriever, RerankRetriever, make_retriever
 from alloy_rag.run_slice import add_contexts, data_fingerprint
 
-# score._corpus_warning and scoring._numbers_in are private. They are imported anyway, so this tool reads the corpus
-# check and the numbers exactly as the scorer does.
-from alloy_rag.score import UNRANKED_RETRIEVERS, _corpus_warning, run_retriever
-from alloy_rag.scoring import LABEL, WRITTEN_NUMBER, _numbers_in, is_match, score_answer
+# The corpus check and the number reader are the scorer's own, so this tool reads them exactly as the scorer does.
+from alloy_rag.score import UNRANKED_RETRIEVERS, corpus_warning, run_retriever
+from alloy_rag.scoring import LABEL, WRITTEN_NUMBER, is_match, numbers_in, score_answer
 from alloy_rag.tokenize import tokenize
 
 # How deep --deep searches each list. The hybrid fuses only the top 100 of each list, so 200 shows what it missed.
@@ -171,9 +170,9 @@ def load_inspection(run_dir: Path, data_dir: Path, contexts: Path | None = None)
     if config.get("data_sha256") != data_fingerprint(data_dir):
         notes.append(f"the data files changed since run {run_dir.name}: chunks and gold chunks may not be the run's")
     chunks = load_corpus(data_dir, config["args"].get("chunking", "section"))
-    corpus_warning = _corpus_warning(run_dir.name, config.get("corpus", {}), chunks)
-    if corpus_warning:
-        notes.append(corpus_warning)
+    warning = corpus_warning(run_dir.name, config.get("corpus", {}), chunks)
+    if warning:
+        notes.append(warning)
     chunks, deep_blocked = _with_run_contexts(chunks, config, data_dir, contexts, notes)
     retriever = run_retriever(config)
     if retriever in UNRANKED_RETRIEVERS:
@@ -300,7 +299,7 @@ def gold_value_spans(question: dict, text: str) -> list[tuple[int, int]]:
     for match in WRITTEN_NUMBER.finditer(text):
         if any(start < match.end() and match.start() < end for start, end in labels):
             continue
-        if any(is_match(number, gold, question["qualifier"]) for number in _numbers_in(match.group())):
+        if any(is_match(number, gold, question["qualifier"]) for number in numbers_in(match.group())):
             spans.append(match.span())
     return spans
 

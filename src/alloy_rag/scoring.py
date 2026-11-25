@@ -153,7 +153,7 @@ def _answer_scores(question: dict, answer: dict, chunks_by_id: dict[str, Chunk])
 def _value_in_chunks(question: dict, chunk_ids: list[str], chunks_by_id: dict[str, Chunk]) -> bool:
     """value@k for one question: does one of these chunks come from the gold paper and write the gold value?
 
-    The chunk body is read with the same number reader as the citation check (_numbers_in), after the LABEL numbers
+    The chunk body is read with the same number reader as the citation check (numbers_in), after the LABEL numbers
     (citations, figure and table numbers, list numbers) are taken out. Each number is compared with the D10
     tolerance of the question. The sign is ignored, as in the citation check. The check is a proxy, with three known
     errors. It counts a hit when the gold paper writes the same number for something else.
@@ -165,7 +165,7 @@ def _value_in_chunks(question: dict, chunk_ids: list[str], chunks_by_id: dict[st
         chunk = chunks_by_id.get(chunk_id)
         if chunk is None or chunk.paper_id != question["paper_id"]:
             continue
-        numbers = _numbers_in(LABEL.sub(" ", chunk.body))
+        numbers = numbers_in(LABEL.sub(" ", chunk.body))
         if any(is_match(number, gold, question["qualifier"]) for number in numbers):
             return True
     return False
@@ -192,19 +192,20 @@ def _holds_number(text: str, value: float) -> bool:
     The numbers are compared as numbers, so "0.40" holds 0.4, "1,311" holds 1311 and "2.26 × 10-5" holds 2.26e-5,
     but "412" does not hold 41. The sign is ignored, because papers write minus signs in several ways ("-", "−", "–").
     """
-    return abs(value) in _numbers_in(text)
+    return abs(value) in numbers_in(text)
 
 
-def _numbers_in(text: str) -> set[float]:
+def numbers_in(text: str) -> set[float]:
     """Every number written in the text, read as WRITTEN_NUMBER describes."""
-    numbers = set()
-    for match in WRITTEN_NUMBER.finditer(text):
-        if match["mantissa"]:
-            # Parsing "2.26e-5" as one float gives exactly the float the answer holds; 2.26 * 10**-5 may not.
-            numbers.add(float(f"{match['mantissa']}e{match['power'].replace('−', '-')}"))
-        else:
-            numbers.add(float((match["e_form"] or match["grouped"] or match["plain"]).replace(",", "")))
-    return numbers
+    return {read_number(match) for match in WRITTEN_NUMBER.finditer(text)}
+
+
+def read_number(match: re.Match) -> float:
+    """The value of one WRITTEN_NUMBER match: "1,311" gives 1311.0, and "2.26 × 10-5" gives 2.26e-5."""
+    if match["mantissa"]:
+        # Parsing "2.26e-5" as one float gives exactly the float the answer holds; 2.26 * 10**-5 may not.
+        return float(f"{match['mantissa']}e{match['power'].replace('−', '-')}")
+    return float((match["e_form"] or match["grouped"] or match["plain"]).replace(",", ""))
 
 
 def _cites_only_other_papers(cited_ids: list[str], gold_paper_id: str) -> bool:

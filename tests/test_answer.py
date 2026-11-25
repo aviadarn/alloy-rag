@@ -4,7 +4,16 @@ import anthropic
 import httpx
 import pytest
 
-from alloy_rag.answer import MODEL, Answer, answer_question, build_prompt
+from alloy_rag.answer import (
+    MODEL,
+    Answer,
+    answer_fields,
+    answer_question,
+    build_prompt,
+    describe_error,
+    is_retryable,
+    null_record,
+)
 from alloy_rag.chunking import Chunk
 
 QUESTION = "What is the ultimate tensile strength of Al10Co25Cr8Fe15Ni36Ti6 after annealing at 900 °C for 50 h?"
@@ -293,3 +302,48 @@ def test_an_error_that_would_fail_every_question_stops_the_run(error):
     with pytest.raises(type(error)):
         answer_question(client, QUESTION, CHUNKS)
     assert len(client.messages.calls) == 1
+
+
+# --- the helpers that agent.py and contextualize.py share ---
+
+
+def test_a_null_record_has_no_answer_and_no_tokens():
+    record = null_record()
+    assert (record["value"], record["unit"], record["cited_chunk_ids"], record["not_found"]) == (None, None, [], None)
+    assert record["model"] == MODEL and record["input_tokens"] == 0 and record["error"] is None
+    record["cited_chunk_ids"].append("x")
+    assert null_record()["cited_chunk_ids"] == []  # each call gives a fresh record
+
+
+def test_answer_fields_keep_only_the_cited_ids_that_were_given():
+    cited = Answer(value=840.0, unit="MPa", cited_chunk_ids=["doi_x::0007", "doi_x::9999"], not_found=False)
+    assert answer_fields(cited, CHUNKS) == {
+        "value": 840.0,
+        "unit": "MPa",
+        "cited_chunk_ids": ["doi_x::0007"],
+        "not_found": False,
+        "dropped_cited_ids": ["doi_x::9999"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("error", "retryable"),
+    [
+        (anthropic.APIConnectionError(request=REQUEST), True),
+        (anthropic.APITimeoutError(request=REQUEST), True),
+        (status_error(anthropic.ConflictError, 409), True),
+        (status_error(anthropic.RateLimitError, 429), True),
+        (status_error(anthropic.InternalServerError, 500), True),
+        (status_error(anthropic.InternalServerError, 529), True),
+        (status_error(anthropic.BadRequestError, 400), False),
+        (status_error(anthropic.AuthenticationError, 401), False),
+        (status_error(anthropic.NotFoundError, 404), False),
+    ],
+)
+def test_is_retryable_says_which_errors_may_pass_on_a_second_try(error, retryable):
+    assert is_retryable(error) is retryable
+
+
+def test_describe_error_gives_the_error_class_and_its_text_on_one_short_line():
+    assert describe_error(ValueError("bad\n   input")) == "ValueError: bad input"
+    assert len(describe_error(ValueError("x" * 1000))) == 300

@@ -179,15 +179,15 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
     summary = run_summary(run_dir, config, scored, questions)
     if config.get("data_sha256") != data_fingerprint(data_dir):
         summary["warnings"].append(f"the data files changed since run {summary['run']}: scores may not match it")
-    corpus_warning = _corpus_warning(summary["run"], config.get("corpus", {}), chunks)
-    if corpus_warning:
-        summary["warnings"].append(corpus_warning)
+    warning = corpus_warning(summary["run"], config.get("corpus", {}), chunks)
+    if warning:
+        summary["warnings"].append(warning)
     _write_lines(scored, run_dir / "scores.jsonl")
     _write_json(summary, run_dir / "summary.json")
     return summary
 
 
-def _corpus_warning(run: str, run_corpus: dict, chunks: list) -> str | None:
+def corpus_warning(run: str, run_corpus: dict, chunks: list) -> str | None:
     """A warning when the corpus loaded now is not the one the run retrieved from, so its chunk ids may name other text.
 
     A run that recorded a corpus hash is checked by the hash. An older run recorded only the number of chunks.

@@ -49,10 +49,10 @@ from alloy_rag.answer import (
     MODEL,
     VALUE_RULES,
     Answer,
-    _answer_fields,
-    _describe,
-    _is_retryable,
-    _null_record,
+    answer_fields,
+    describe_error,
+    is_retryable,
+    null_record,
 )
 from alloy_rag.chunking import Chunk
 from alloy_rag.retrieval import Retriever
@@ -143,7 +143,7 @@ def run_agent(client, question: str, retriever: Retriever, effort: str = "low") 
     A cited id that none of the searches returned is dropped into dropped_cited_ids. A null answer has not_found as
     None, so it is never mistaken for the model saying "not found".
     """
-    record = _null_record() | {"retrieved_chunk_ids": [], "search_queries": [], "n_searches": 0, "n_turns": 0}
+    record = null_record() | {"retrieved_chunk_ids": [], "search_queries": [], "n_searches": 0, "n_turns": 0}
     returned: list[Chunk] = []  # the chunks the searches returned, each once, in first-seen order
     messages = [{"role": "user", "content": question}]
     bad_submits = 0
@@ -174,10 +174,10 @@ def run_agent(client, question: str, retriever: Retriever, effort: str = "low") 
             except ValidationError as invalid:
                 bad_submits += 1
                 if bad_submits == MAX_ATTEMPTS:
-                    return record | {"error": f"submit_answer input was invalid twice: {_describe(invalid)}"}
+                    return record | {"error": f"submit_answer input was invalid twice: {describe_error(invalid)}"}
                 results.append(_tool_result(call.id, _correction(invalid), is_error=True))
                 continue
-            return record | _answer_fields(answer, returned)
+            return record | answer_fields(answer, returned)
         messages.append({"role": "user", "content": results})
     return record | {"error": "turn limit"}
 
@@ -198,9 +198,9 @@ def _create(client, messages: list[dict], effort: str):
             )
             return response, None
         except anthropic.APIError as caught:
-            if not _is_retryable(caught):
+            if not is_retryable(caught):
                 raise
-            error = _describe(caught)
+            error = describe_error(caught)
     return None, error
 
 

@@ -35,6 +35,7 @@ from alloy_rag.scoring import (
     LABEL,
     WRITTEN_NUMBER,
     is_match,
+    read_number,
     score_answer,
 )
 from alloy_rag.units import to_gold_unit
@@ -616,16 +617,6 @@ def _numbers_with_places(body: str) -> list[tuple[int, float]]:
     """Each number in the text, read as the scorer reads it, with where it starts. Label numbers are blanked."""
     blanked = LABEL.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), body)
     return [(match.start(), read_number(match)) for match in WRITTEN_NUMBER.finditer(blanked)]
-
-
-def read_number(match: re.Match) -> float:
-    """The value of one WRITTEN_NUMBER match: the same reading as scoring._numbers_in, which is private.
-
-    A test checks that score_answer's citation check agrees with it on several ways of writing a number.
-    """
-    if match["mantissa"]:
-        return float(f"{match['mantissa']}e{match['power'].replace('−', '-')}")
-    return float((match["e_form"] or match["grouped"] or match["plain"]).replace(",", ""))
 
 
 # --- Loading and classifying a run ---

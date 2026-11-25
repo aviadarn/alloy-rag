@@ -1,7 +1,16 @@
 import pytest
 
 from alloy_rag.chunking import Chunk
-from alloy_rag.scoring import is_match, locate_gold_chunks, score_answer, summarize, summarize_by_source_type
+from alloy_rag.scoring import (
+    WRITTEN_NUMBER,
+    is_match,
+    locate_gold_chunks,
+    numbers_in,
+    read_number,
+    score_answer,
+    summarize,
+    summarize_by_source_type,
+)
 
 GOLD = "gold_p"
 OTHER = "other_p"
@@ -403,6 +412,14 @@ def test_the_citation_check_reads_no_part_of_a_number_or_a_formula_on_its_own():
     assert not cites("tested with HV0.2", 0.2)
     # Scientific notation is one number too, so its mantissa and power are not read alone.
     assert not cites("icorr of 2.26 × 10-5 A/cm2", 2.26)
+
+
+def test_numbers_in_reads_every_number_of_a_text_and_read_number_reads_one():
+    # numbers_in is public because inspect.py marks the same numbers, and read_number because errors.py needs where
+    # each number is. Label numbers such as [17] are read here; value@k takes them out before it calls numbers_in.
+    assert numbers_in("1,311 MPa, 0.40, 2.26 × 10-5 and [17]") == {1311.0, 0.4, 2.26e-5, 17.0}
+    assert numbers_in("the Al0.5CoCrFeNi alloy") == set()
+    assert [read_number(match) for match in WRITTEN_NUMBER.finditer("2.26×10^-5 and 1,311")] == [2.26e-5, 1311.0]
 
 
 def test_the_citation_check_fails_without_a_matching_citation_and_is_null_without_a_value():

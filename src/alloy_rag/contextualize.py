@@ -20,15 +20,14 @@ from pathlib import Path
 
 import anthropic
 
+from alloy_rag.answer import describe_error, is_retryable
 from alloy_rag.chunking import Chunk, corpus_hash, load_corpus
 
 MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 300
 # With thinking on, the model may spend tokens thinking before it writes, so it gets more room.
 MAX_TOKENS_WITH_THINKING = 1024
-MAX_ERROR_CHARS = 300
 PROGRESS_EVERY = 200
-RETRYABLE_STATUSES = {408, 409, 429}
 # Errors that a retry cannot fix, such as a wrong API key or a wrong model name. They stop the run, because they
 # would fail every later chunk too. (A BadRequestError gets one special try, see context_for_chunk.)
 FATAL_ERRORS = (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.NotFoundError)
@@ -114,9 +113,9 @@ def context_for_chunk(client, paper_markdown: str, chunk: Chunk, model: str, thi
         except FATAL_ERRORS:
             raise
         except anthropic.APIError as error:
-            if not _is_retryable(error):
+            if not is_retryable(error):
                 raise
-            record["error"] = _describe(error)
+            record["error"] = describe_error(error)
             if retried:
                 return record
             retried = True
@@ -278,19 +277,6 @@ def _is_json(line: str) -> bool:
     except json.JSONDecodeError:
         return False
     return True
-
-
-def _is_retryable(error: anthropic.APIError) -> bool:
-    """A dropped connection, a timeout, a rate limit or a server error may pass on a second try."""
-    if isinstance(error, anthropic.APIConnectionError):
-        return True
-    return isinstance(error, anthropic.APIStatusError) and (
-        error.status_code in RETRYABLE_STATUSES or error.status_code >= 500
-    )
-
-
-def _describe(error: Exception) -> str:
-    return f"{type(error).__name__}: {' '.join(str(error).split())}"[:MAX_ERROR_CHARS]
 
 
 def main() -> None:

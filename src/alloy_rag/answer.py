@@ -111,7 +111,7 @@ def answer_question(
     never mistaken for the model saying "not found". Any other API error, such as a bad key, a bad request or a
     wrong model name, would fail every question, so it is raised and stops the run.
     """
-    record = _null_record()
+    record = null_record()
     for _ in range(MAX_ATTEMPTS):
         try:
             response = client.messages.parse(
@@ -122,9 +122,9 @@ def answer_question(
                 messages=[{"role": "user", "content": _message_content(question, chunks, cache_excerpts)}],
             )
         except (ValidationError, anthropic.APIError) as error:
-            if isinstance(error, anthropic.APIError) and not _is_retryable(error):
+            if isinstance(error, anthropic.APIError) and not is_retryable(error):
                 raise
-            record.update(stop_reason=None, error=_describe(error))
+            record.update(stop_reason=None, error=describe_error(error))
             continue
         record["model"] = response.model
         record["input_tokens"] += response.usage.input_tokens
@@ -139,11 +139,12 @@ def answer_question(
             # With thinking on, a reply can hit max_tokens before it writes any text, so there is nothing to parse.
             record["error"] = f"the reply held no answer (stop_reason {response.stop_reason})"
             continue
-        return {**record, **_answer_fields(response.parsed_output, chunks), "error": None}
+        return {**record, **answer_fields(response.parsed_output, chunks), "error": None}
     return record
 
 
-def _null_record() -> dict:
+def null_record() -> dict:
+    """A record with no answer and no tokens yet. agent.py starts from it too, so both records have the same fields."""
     return {
         "value": None,
         "unit": None,
@@ -160,7 +161,7 @@ def _null_record() -> dict:
     }
 
 
-def _answer_fields(answer: Answer, chunks: list[Chunk]) -> dict:
+def answer_fields(answer: Answer, chunks: list[Chunk]) -> dict:
     """The model's answer, keeping only the cited ids that were really among the given chunks."""
     given = {chunk.chunk_id for chunk in chunks}
     return {
@@ -172,7 +173,7 @@ def _answer_fields(answer: Answer, chunks: list[Chunk]) -> dict:
     }
 
 
-def _is_retryable(error: anthropic.APIError) -> bool:
+def is_retryable(error: anthropic.APIError) -> bool:
     """A dropped connection, a timeout, a rate limit or a server error may pass on a second try."""
     if isinstance(error, anthropic.APIConnectionError):
         return True
@@ -181,5 +182,6 @@ def _is_retryable(error: anthropic.APIError) -> bool:
     )
 
 
-def _describe(error: Exception) -> str:
+def describe_error(error: Exception) -> str:
+    """The error's class and its text, on one line of at most MAX_ERROR_CHARS characters, for the record."""
     return f"{type(error).__name__}: {' '.join(str(error).split())}"[:MAX_ERROR_CHARS]

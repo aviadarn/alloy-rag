@@ -7,6 +7,7 @@ import anthropic
 import httpx
 import pytest
 
+from alloy_rag import answer, contextualize
 from alloy_rag.chunking import Chunk, corpus_hash, load_corpus
 from alloy_rag.contextualize import (
     body_sha,
@@ -149,6 +150,12 @@ def test_a_retryable_error_is_retried_once():
     result = context_for_chunk(client, PAPER, CHUNK, MODEL)
     assert result["context"] == "Fine."
     assert len(client.messages.calls) == 2
+
+
+def test_contextualize_uses_the_retry_rule_and_error_text_of_the_answer_step():
+    # contextualize.py had its own copies of these two helpers. The copies were identical, so they were replaced.
+    assert contextualize.is_retryable is answer.is_retryable
+    assert contextualize.describe_error is answer.describe_error
 
 
 def test_a_retryable_error_twice_is_recorded_not_raised():
