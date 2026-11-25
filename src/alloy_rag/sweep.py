@@ -7,25 +7,23 @@ Every row is exploratory and dev-only (analysis/EXPLORATORY-retrieval-v2.md), so
 is one V2Settings and a k (10, or 20 for S3-ctrl), over section chunks. The rows that index contexts get the chunks
 with the contexts of --contexts; the rows with context_in=none get the chunks without any context.
 
-The metrics use the scorer's own rules, so they mean what score.py means (scoring.py explains them):
+The rows' results come from sweep_metrics.py, which also explains every metric. In short: hit@k and value@k are
+the scorer's own (scoring.py), plus MRR@10, hit@ctx and value@ctx over the whole returned list, and the mean chunks
+and index tokens per headline question. Every row is compared with R1, and ALL-free also with R0: the questions whose
+hit@ctx is won and lost, and paired paper-level bootstraps (B = 2000, seed 0). Dev has only 6 papers, so these
+intervals are wide.
 
-- Every dev question is searched, but the metrics cover only the headline questions: figure-only questions are left
-  out. hit@k (and MRR, hit@ctx) need a located gold chunk, and value@k (and value@ctx) an answerable question.
-- hit@1, hit@5, hit@10 and value@1, value@5, value@10, from scoring.score_answer and scoring.summary_metrics.
-- MRR@10: 1 / the rank of the first gold chunk in the top 10, or 0 when none is there, averaged over the questions.
-  Example: gold first at rank 4 gives 0.25 for that question.
-- hit@ctx and value@ctx: the same checks over the whole returned list, which is longer than 10 only for S3 (k + 10),
-  S3-ctrl (k = 20) and the ALL rows.
-- The mean number of chunks returned, and the mean number of index tokens per question: the BM25 tokens
-  (tokenize.py) of each returned chunk's full text, header, context and body. They show how much text a row hands on.
-- Against R1, and for ALL-free also against R0: the questions whose hit@ctx is won and lost, and the paired
-  paper-level bootstrap of the difference (bootstrap.paired_bootstrap, B = 2000, seed 0) for hit@ctx, hit@10 and
-  value@ctx. Dev has only 6 papers, so these intervals are wide.
+--grid best has two rows, R1 and BEST. BEST keeps the switches that won on dev without losing a question, so it was
+picked from the dev sweep, and its dev numbers are optimistic.
 
 Writes into --out: sweep.json (settings, device, models, truncation counts, seconds, metrics, comparisons and the
 scores of every question), sweep.md (one table in grid order, never sorted best-first), and retrieved/<row>.jsonl
 (qid, chunk ids, scores). sweep.json is rewritten after each row, so a crash keeps the finished rows. A rerun skips a
 row only when its settings, k, device, contexts file, data hash and code hash all match what sweep.json recorded.
+A row of an earlier call that no longer fits (other data, code, device or contexts file, or other settings in the
+grid) is dropped from sweep.json, and its retrieved file is deleted. So a call on newer code empties a folder of
+older rows before it computes them again. One --out folder holds one grid: a call with another --grid is refused, so
+a run of the best grid can never drop the rows of a folder that holds the default grid.
 """
 
 import argparse
@@ -33,32 +31,23 @@ import hashlib
 import json
 import os
 import tempfile
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from alloy_rag.bootstrap import paired_bootstrap
-from alloy_rag.chunking import Chunk, load_corpus
-from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
-from alloy_rag.retrieval import RERANK_MODEL
-from alloy_rag.retrieval_v2 import DEV_ONLY, V2Retriever, V2Settings
-from alloy_rag.run_slice import add_contexts, data_fingerprint, load_questions
-from alloy_rag.scoring import _value_in_chunks, score_answer, summary_metrics
-from alloy_rag.tokenize import tokenize
+from alloy_rag.retrieval_v2 import DEV_ONLY, V2Settings
+from alloy_rag.run_slice import data_fingerprint
+from alloy_rag.sweep_metrics import BOOTSTRAP_B, BOOTSTRAP_SEED, COMPARED_METRICS, compare, load_inputs, run_row
 
 K = 10
-# MRR looks for the first gold chunk in the top 10 only, like hit@10.
-MRR_DEPTH = 10
 # Every row is compared with R1, today's hybrid row with contexts. ALL-free uses no paid context at all, so it is also
 # compared with R0, today's hybrid row without contexts.
 BASELINE = "R1"
 EXTRA_BASELINES = {"ALL-free": ("R0",)}
-# The paired comparisons: B = 2000 resamples of the papers, seed 0, as in score.py (D19).
-BOOTSTRAP_B = 2000
-BOOTSTRAP_SEED = 0
-COMPARED_METRICS = {"hit@ctx": "hit_ctx", "hit@10": "hit10", "value@ctx": "value_ctx"}
-# The modules whose code decides a row's stored results: its retrieved chunks and its metrics. When any of them
-# changes, a finished row is run again. Paths are relative to src/alloy_rag.
+# The modules whose code decides a row's stored results: its chunks and questions, its retrieved lists and its
+# metrics. When any of them changes, a finished row is run again. This file is not in the list: it only picks the rows,
+# writes the files and formats the report, and the report is written again on every call. run_slice.py is in it
+# because the sweep reads the contexts and the questions with its add_contexts and load_questions. Paths are relative
+# to src/alloy_rag.
 CODE_FILES = (
     "chunking.py",
     "contextualize.py",
@@ -69,7 +58,7 @@ CODE_FILES = (
     "tokenize.py",
     "scoring.py",
     "run_slice.py",
-    "sweep.py",
+    "sweep_metrics.py",
     "data/compositions.py",
     "data/aliases.py",
 )
@@ -107,6 +96,17 @@ GRIDS: dict[str, list[GridRow]] = {
         _row("ALL-base", "embedder=base," + ALL_SWITCHES),
         _row("ALL-free", "embedder=large," + ALL_SWITCHES.replace("context_in=bm25", "context_in=none")),
     ],
+    # BEST was picked from the dev sweep (runs/sweep-dev): it keeps the three switches that improved hit@ctx over R1
+    # without losing a single question (S1b, S3 and S6), and leaves every other switch at its default. Because it was
+    # chosen by looking at dev numbers, its dev numbers are optimistic ("tuned on dev, optimistic").
+    "best": [
+        _row("R1", ""),
+        _row("BEST", "embedder=large,neighbours=1,query_expansion=1"),
+    ],
+}
+# A note that sweep.md prints under its title, for the grids that need one.
+GRID_NOTES = {
+    "best": "BEST was picked from the dev sweep (runs/sweep-dev), so its dev numbers are tuned on dev, optimistic.",
 }
 
 
@@ -172,66 +172,71 @@ def run_sweep(
     needs_contexts = [row.name for row in rows if row.settings.context_in != "none"]
     if needs_contexts and contexts_path is None:
         raise SystemExit(f"rows {', '.join(needs_contexts)} index the chunk contexts; give them with --contexts PATH")
-
-    plain = load_corpus(data_dir, "section")
-    with_context, contexts_record = (None, None)
-    if needs_contexts:
-        with_context, contexts_record = add_contexts(plain, contexts_path)
-    questions = load_questions(data_dir / "questions.jsonl", split, None)
-    by_paper = chunks_by_paper(plain)
-    gold_ids = {question["qid"]: locate_gold_chunks(question, by_paper) for question in questions}
-    data_sha, code_sha = data_fingerprint(data_dir), code_fingerprint()
-
-    # The rows of an earlier call that still belong in this table: same data, same code, same device, and the same
-    # contexts file for a row that used one. The others are dropped, so one table never mixes two set-ups.
     sweep_path = out_dir / "sweep.json"
     old = json.loads(sweep_path.read_text(encoding="utf-8")) if sweep_path.exists() else {}
-    contexts_sha = None if contexts_record is None else contexts_record["sha256"]
+    if old and old.get("grid") != grid:
+        raise SystemExit(
+            f"{out_dir} holds the {old.get('grid')} grid; run the {grid} grid into another --out folder, so the "
+            "finished rows there are never dropped"
+        )
+
+    inputs = load_inputs(data_dir, contexts_path if needs_contexts else None, split)
+    data_sha, code_sha = data_fingerprint(data_dir), code_fingerprint()
+    # The rows of an earlier call that still belong in this table (see _belongs). The others are dropped, and their
+    # retrieved files deleted, so the folder never mixes two set-ups.
+    contexts_sha = None if inputs.contexts is None else inputs.contexts["sha256"]
     setup = {"data_sha256": data_sha, "code_sha256": code_sha, "device": device, "contexts_sha256": contexts_sha}
-    finished = {name: row for name, row in old.get("rows", {}).items() if _same_setup(row, setup)}
+    finished = {name: row for name, row in old.get("rows", {}).items() if _belongs(name, row, grid, setup)}
+    for name in old.get("rows", {}).keys() - finished.keys():
+        (out_dir / "retrieved" / f"{name}.jsonl").unlink(missing_ok=True)
+        print(f"{name}: made with another set-up, dropped")
     sweep = {
         "note": "Every row is exploratory and dev-only (analysis/EXPLORATORY-retrieval-v2.md).",
-        "papers_note": _papers_note(questions),
+        "papers_note": _papers_note(inputs.questions),
         "grid": grid,
         "split": split,
         "device": device,
         "data": str(data_dir),
         "data_sha256": data_sha,
         "code_sha256": code_sha,
-        "contexts": contexts_record,
+        "contexts": inputs.contexts,
         "cache_dir": None if cache_dir is None else str(cache_dir),
         "bootstrap": {"B": BOOTSTRAP_B, "seed": BOOTSTRAP_SEED, "cluster": "paper", "interval": "percentile 95%"},
         "rows": finished,
         "comparisons": [],
     }
+    _write_atomically(json.dumps(sweep, indent=2, ensure_ascii=False) + "\n", sweep_path)  # the drops are final
     models: dict[str, object] = {}
     for row in rows:
-        chunks = with_context if row.settings.context_in != "none" else plain
-        stamp = _stamp(row, device, contexts_record if chunks is with_context else None, data_sha, code_sha)
+        uses_contexts = row.settings.context_in != "none"
+        stamp = _stamp(row, device, inputs.contexts if uses_contexts else None, data_sha, code_sha)
         if _is_done(finished.get(row.name), stamp, out_dir / "retrieved" / f"{row.name}.jsonl"):
             print(f"{row.name}: done before, skipped")
             continue
-        result, lines = run_row(row, chunks, questions, gold_ids, cache_dir, device, models)
+        result, lines = run_row(row.settings, row.k, inputs, cache_dir, device, models)
         _write_atomically(_jsonl(lines), out_dir / "retrieved" / f"{row.name}.jsonl")
         sweep["rows"][row.name] = stamp | result
         sweep["rows"] = _in_grid_order(sweep["rows"], grid)
         _write_atomically(json.dumps(sweep, indent=2, ensure_ascii=False) + "\n", sweep_path)
         print(_progress(row.name, result))
 
-    sweep["rows"] = _in_grid_order(sweep["rows"], grid)
-    paper_of = {question["qid"]: question["paper_id"] for question in questions}
+    paper_of = {question["qid"]: question["paper_id"] for question in inputs.questions}
     sweep["comparisons"] = comparisons(sweep["rows"], paper_of)
     _write_atomically(json.dumps(sweep, indent=2, ensure_ascii=False) + "\n", sweep_path)
     _write_atomically(format_markdown(sweep) + "\n", out_dir / "sweep.md")
     return sweep
 
 
-def _same_setup(row: dict, setup: dict) -> bool:
+def _belongs(name: str, row: dict, grid: str, setup: dict) -> bool:
     """Does a row of an earlier call belong in the table of this call?
 
-    Its data, code and device must be the same. A row that used contexts must have used this contexts file, but
-    when this call loads none (say, only R0 runs), that cannot be checked, and the row is kept.
+    It must still be a row of the grid, with the same settings and k there. Its data, code and device must be the
+    same as now. A row that used contexts must have used this contexts file; when this call loads none (say, only
+    R0 runs), that cannot be checked, and the row is kept.
     """
+    grid_row = next((grid_row for grid_row in GRIDS[grid] if grid_row.name == name), None)
+    if grid_row is None or (row.get("settings"), row.get("k")) != (grid_row.settings.as_dict(), grid_row.k):
+        return False
     if any(row.get(key) != setup[key] for key in ("data_sha256", "code_sha256", "device")):
         return False
     used, now = row.get("contexts_sha256"), setup["contexts_sha256"]
@@ -261,127 +266,6 @@ def _in_grid_order(rows: dict[str, dict], grid: str) -> dict[str, dict]:
     return {row.name: rows[row.name] for row in GRIDS[grid] if row.name in rows}
 
 
-def run_row(
-    row: GridRow,
-    chunks: list[Chunk],
-    questions: list[dict],
-    gold_ids: dict[str, list[str]],
-    cache_dir: Path | None,
-    device: str,
-    models: dict[str, object],
-) -> tuple[dict, list[dict]]:
-    """Search every question with one row, and score it. Returns the row's result and its retrieved lines.
-
-    models holds the models loaded so far, by model name. The row takes its models from there, and puts back any it
-    had to load, so the next row that needs the same model does not load it again.
-    """
-    settings = row.settings
-    uses_reranker = settings.fusion.startswith("rerank")
-    started = time.perf_counter()
-    retriever = V2Retriever(
-        chunks,
-        settings,
-        cache_dir=cache_dir,
-        device=device,
-        encoder=models.get(settings.model_name),
-        scorer=models.get(RERANK_MODEL) if uses_reranker else None,
-    )
-    models[settings.model_name] = retriever.encoder
-    if uses_reranker:
-        models[RERANK_MODEL] = retriever.scorer
-    build_seconds = time.perf_counter() - started
-
-    chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
-    token_counts: dict[str, int] = {}
-    lines, scores = [], []
-    started = time.perf_counter()
-    for question in questions:
-        results = retriever.search(question["question"], row.k)
-        retrieved = [chunk.chunk_id for chunk, _ in results]
-        lines.append(
-            {
-                "qid": question["qid"],
-                "retrieved_chunk_ids": retrieved,
-                "retrieved_scores": [round(score, 6) for _, score in results],
-            }
-        )
-        scores.append(
-            question_scores(question, retrieved, chunks_by_id, gold_ids[question["qid"]], row.k, token_counts)
-        )
-    search_seconds = time.perf_counter() - started
-    result = {
-        "label": settings.label(),
-        "models": {"embedder": settings.model_name, "reranker": RERANK_MODEL if uses_reranker else None},
-        "truncated": {"chunks": retriever.truncated, "rows": retriever.truncated_rows, "row_entries": retriever.n_rows},
-        "seconds": {"build": round(build_seconds, 2), "search": round(search_seconds, 2)},
-        "metrics": row_metrics(scores),
-        "questions": scores,
-    }
-    return result, lines
-
-
-def question_scores(
-    question: dict,
-    retrieved: list[str],
-    chunks_by_id: dict[str, Chunk],
-    gold_ids: list[str],
-    k: int,
-    token_counts: dict[str, int] | None = None,
-) -> dict:
-    """The scores of one question: the scorer's own row (score_answer with run_k = k), plus the sweep's extras.
-
-    The extras are hit_ctx and value_ctx (the hit and value checks over the whole list), rr (1 / the rank of the
-    first gold chunk within the top MRR_DEPTH, or 0), first_gold_rank (in the whole list), n_chunks and
-    n_index_tokens. They are null where the scorer's own checks are null: hit_ctx and rr without a located gold
-    chunk, value_ctx for an unanswerable or figure-only question. token_counts caches the token count of each chunk.
-    """
-    token_counts = {} if token_counts is None else token_counts
-    row = score_answer(question, {"retrieved_chunk_ids": retrieved}, chunks_by_id, gold_ids, run_k=k)
-    found = bool(gold_ids)
-    first_gold = next((rank for rank, chunk_id in enumerate(retrieved, start=1) if chunk_id in gold_ids), None)
-    text_value = question["answerable"] and not question["figure_only"]
-    for chunk_id in retrieved:
-        if chunk_id not in token_counts:
-            token_counts[chunk_id] = len(tokenize(chunks_by_id[chunk_id].index_text))
-    return row | {
-        "paper_id": question["paper_id"],
-        "first_gold_rank": first_gold if found else None,
-        "hit_ctx": first_gold is not None if found else None,
-        "value_ctx": _value_in_chunks(question, retrieved, chunks_by_id) if text_value else None,
-        "rr": (1 / first_gold if first_gold is not None and first_gold <= MRR_DEPTH else 0.0) if found else None,
-        "n_chunks": len(retrieved),
-        "n_index_tokens": sum(token_counts[chunk_id] for chunk_id in retrieved),
-    }
-
-
-def row_metrics(scores: list[dict]) -> dict:
-    """The metrics of one row, over its headline questions (not figure-only), as the scorer counts them.
-
-    hit@k and value@k come from scoring.summary_metrics itself. The others are means over the questions where their
-    field is set (rate). n_hit and n_value are the numbers of questions behind hit@k and value@k.
-    """
-    headline = [row for row in scores if not row["figure_only"]]
-    summary = summary_metrics(headline)
-    return {
-        "n_questions": len(scores),
-        "n_headline": len(headline),
-        "n_hit": sum(row["hit_ctx"] is not None for row in headline),
-        "n_value": sum(row["value_ctx"] is not None for row in headline),
-        **{name: summary[name] for name in ("hit@1", "hit@5", "hit@10", "value@1", "value@5", "value@10")},
-        "mrr@10": rate(headline, "rr"),
-        "hit@ctx": rate(headline, "hit_ctx"),
-        "value@ctx": rate(headline, "value_ctx"),
-        "mean_chunks": rate(headline, "n_chunks"),
-        "mean_index_tokens": rate(headline, "n_index_tokens"),
-    }
-
-
-def rate(rows: list[dict], field: str) -> float | None:
-    """The mean of a field over the rows where it is set. For a true/false field, that is the share that is true."""
-    values = [row[field] for row in rows if row.get(field) is not None]
-    return sum(values) / len(values) if values else None
-
-
 def comparisons(rows: dict[str, dict], paper_of: dict[str, str]) -> list[dict]:
     """Each row against R1, and ALL-free also against R0, for the rows present. R1 is not compared with itself."""
     found = []
@@ -391,36 +275,6 @@ def comparisons(rows: dict[str, dict], paper_of: dict[str, str]) -> list[dict]:
             if baseline in rows and baseline != name:
                 found.append({"row": name, "baseline": baseline} | compare(rows[baseline], row, paper_of))
     return found
-
-
-def compare(baseline: dict, row: dict, paper_of: dict[str, str]) -> dict:
-    """The row minus the baseline, on the headline questions: hit@ctx wins and losses, and paired intervals.
-
-    A win is a question whose hit@ctx is false in the baseline and true in the row; a loss is the other way round.
-    Each COMPARED_METRICS metric gets bootstrap.paired_bootstrap, resampling papers (B = 2000, seed 0).
-    """
-    rows_a = [score for score in baseline["questions"] if not score["figure_only"]]
-    rows_b = [score for score in row["questions"] if not score["figure_only"]]
-    by_qid_a = {score["qid"]: score for score in rows_a}
-    wins, losses = [], []
-    for score in rows_b:
-        before, after = by_qid_a.get(score["qid"], {}).get("hit_ctx"), score["hit_ctx"]
-        if before is False and after is True:
-            wins.append(score["qid"])
-        elif before is True and after is False:
-            losses.append(score["qid"])
-    paired = {
-        name: paired_bootstrap(
-            rows_a,
-            rows_b,
-            lambda rows, field=field: rate(rows, field),
-            lambda score: paper_of[score["qid"]],
-            BOOTSTRAP_B,
-            BOOTSTRAP_SEED,
-        )
-        for name, field in COMPARED_METRICS.items()
-    }
-    return {"wins": wins, "losses": losses, "paired": paired}
 
 
 def code_fingerprint(package: Path | None = None) -> str:
@@ -468,6 +322,9 @@ def format_markdown(sweep: dict) -> str:
         "seconds",
     ]
     lines = ["# Retrieval v2 sweep (exploratory, dev only)", "", f"{sweep['note']} {sweep['papers_note']}.", ""]
+    lines += [f"Device: {sweep['device']}. R0 and R1 are recomputed on this device; the paid rows ran on CPU.", ""]
+    if sweep["grid"] in GRID_NOTES:
+        lines += [GRID_NOTES[sweep["grid"]], ""]
     lines += [_md_row(header), _md_row(["---"] * len(header))]
     for name, row in sweep["rows"].items():
         metrics = row["metrics"]
@@ -505,7 +362,7 @@ def format_markdown(sweep: dict) -> str:
         )
     lines += [
         "- MRR@10: 1 / rank of the first gold chunk in the top 10, else 0.",
-        "- chunks and tokens: means per question; tokens are the BM25 tokens of each chunk's full text.",
+        "- chunks and tokens: means per headline question; tokens are the BM25 tokens of each chunk's full text.",
         f"- Intervals: paired paper-level bootstrap, B = {BOOTSTRAP_B}, seed {BOOTSTRAP_SEED}, in percentage points.",
         f"- {sweep['papers_note']}.",
         "- Any best-of combination picked from this table is tuned on dev and optimistic.",

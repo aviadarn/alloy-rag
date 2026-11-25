@@ -1,4 +1,5 @@
 import json
+import shutil
 import zlib
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 import alloy_rag.retrieval
 import alloy_rag.sweep
+import alloy_rag.sweep_metrics
 from alloy_rag.bootstrap import paired_bootstrap
 from alloy_rag.chunking import load_corpus
 from alloy_rag.contextualize import body_sha
@@ -14,7 +16,8 @@ from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
 from alloy_rag.run_slice import data_fingerprint
 from alloy_rag.score import score_run
 from alloy_rag.scoring import score_answer, summary_metrics
-from alloy_rag.sweep import GRIDS, compare, main, parse_args, question_scores, row_metrics, run_sweep
+from alloy_rag.sweep import GRIDS, main, parse_args, run_sweep
+from alloy_rag.sweep_metrics import compare, question_scores, row_metrics
 from alloy_rag.tokenize import tokenize
 
 GOLD_A = """## Annealing of CoCrFeNiMo0.2
@@ -307,6 +310,44 @@ def test_sweep_md_keeps_the_grid_order(full_sweep, tmp_path):
     assert "2 dev papers: intervals are wide" in text
 
 
+def test_sweep_md_names_the_device_and_how_the_means_are_taken(full_sweep, tmp_path):
+    text = (tmp_path / "out" / "sweep.md").read_text(encoding="utf-8")
+    assert "Device: cpu. R0 and R1 are recomputed on this device; the paid rows ran on CPU." in text
+    assert "chunks and tokens: means per headline question" in text
+
+
+def test_the_best_grid_is_r1_and_best(data_dir, contexts, tmp_path, fake_models):
+    rows = {row.name: row.settings.as_dict() | {"k": row.k} for row in GRIDS["best"]}
+    assert rows == {
+        "R1": {
+            "embedder": "small",
+            "context_in": "both",
+            "neighbours": 0,
+            "fusion": "rrf",
+            "table_rows": 0,
+            "query_expansion": 0,
+            "k": 10,
+        },
+        "BEST": {
+            "embedder": "large",
+            "context_in": "both",
+            "neighbours": 1,
+            "fusion": "rrf",
+            "table_rows": 0,
+            "query_expansion": 1,
+            "k": 10,
+        },
+    }
+    main(sweep_args(data_dir, contexts, tmp_path / "best", "--grid", "best"))
+    sweep = json.loads((tmp_path / "best" / "sweep.json").read_text(encoding="utf-8"))
+    assert sweep["grid"] == "best" and list(sweep["rows"]) == ["R1", "BEST"]
+    assert [(item["row"], item["baseline"]) for item in sweep["comparisons"]] == [("BEST", "R1")]
+    text = (tmp_path / "best" / "sweep.md").read_text(encoding="utf-8")
+    assert (
+        "BEST was picked from the dev sweep (runs/sweep-dev), so its dev numbers are tuned on dev, optimistic." in text
+    )
+
+
 def test_the_sweep_prints_the_papers_note(data_dir, tmp_path, fake_models, capsys):
     main(sweep_args(data_dir, None, tmp_path / "out", "--rows", "R0"))
     assert capsys.readouterr().out.rstrip().splitlines()[-2:] == [
@@ -336,7 +377,7 @@ def test_a_rerun_skips_the_rows_already_done(data_dir, contexts, tmp_path, fake_
     def must_not_run(*args, **options):
         raise AssertionError("a finished row was run again")
 
-    monkeypatch.setattr(alloy_rag.sweep, "V2Retriever", must_not_run)
+    monkeypatch.setattr(alloy_rag.sweep_metrics, "V2Retriever", must_not_run)
     main(sweep_args(data_dir, contexts, tmp_path / "out", "--rows", "R0,R1"))
     after = json.loads((tmp_path / "out" / "sweep.json").read_text(encoding="utf-8"))
     assert after["rows"] == before["rows"]
@@ -370,7 +411,7 @@ def test_a_row_is_run_again_when_its_code_data_device_or_contexts_changed(
     def ran_again(*args, **options):
         raise RuntimeError("ran again")
 
-    monkeypatch.setattr(alloy_rag.sweep, "V2Retriever", ran_again)
+    monkeypatch.setattr(alloy_rag.sweep_metrics, "V2Retriever", ran_again)
     with pytest.raises(RuntimeError, match="ran again"):
         main(sweep_args(data_dir, contexts, tmp_path / "out", "--rows", "R1", *extra))
 
@@ -383,6 +424,28 @@ def test_rows_from_older_code_are_dropped_even_when_not_run_again(
     main(sweep_args(data_dir, contexts, tmp_path / "out", "--rows", "R0"))
     sweep = json.loads((tmp_path / "out" / "sweep.json").read_text(encoding="utf-8"))
     assert list(sweep["rows"]) == ["R0"]  # R1 came from other code, so it no longer belongs in this table
+    # Its retrieved file goes with it, so the folder holds no list that sweep.json does not describe.
+    assert sorted(path.name for path in (tmp_path / "out" / "retrieved").iterdir()) == ["R0.jsonl"]
+
+
+def test_a_row_whose_settings_left_the_grid_is_dropped_with_its_file(data_dir, contexts, tmp_path, fake_models):
+    main(sweep_args(data_dir, contexts, tmp_path / "out", "--rows", "R0,S6"))
+    path = tmp_path / "out" / "sweep.json"
+    sweep = json.loads(path.read_text(encoding="utf-8"))
+    sweep["rows"]["S6"]["settings"]["query_expansion"] = 0  # as if the grid had defined S6 another way
+    path.write_text(json.dumps(sweep), encoding="utf-8")
+    main(sweep_args(data_dir, contexts, tmp_path / "out", "--rows", "R0"))
+    assert list(json.loads(path.read_text(encoding="utf-8"))["rows"]) == ["R0"]
+    assert not (tmp_path / "out" / "retrieved" / "S6.jsonl").exists()
+
+
+def test_a_folder_with_another_grid_is_refused_and_left_as_it_was(data_dir, contexts, tmp_path, fake_models):
+    main(sweep_args(data_dir, contexts, tmp_path / "out", "--rows", "R0,R1"))
+    before = {path.name: path.read_bytes() for path in (tmp_path / "out").rglob("*") if path.is_file()}
+    with pytest.raises(SystemExit, match="holds the default grid"):
+        main(sweep_args(data_dir, contexts, tmp_path / "out", "--grid", "best"))
+    after = {path.name: path.read_bytes() for path in (tmp_path / "out").rglob("*") if path.is_file()}
+    assert after == before
 
 
 def test_rows_from_another_device_are_dropped_so_one_table_has_one_device(data_dir, contexts, tmp_path, fake_models):
@@ -401,11 +464,38 @@ def test_a_row_with_a_missing_retrieved_file_is_run_again(data_dir, contexts, tm
 
 
 def test_the_code_fingerprint_covers_the_retrieval_and_metric_modules():
-    assert {"retrieval.py", "retrieval_v2.py", "query_expansion.py", "scoring.py", "sweep.py"} <= set(
-        alloy_rag.sweep.CODE_FILES
-    )
+    must = {
+        "retrieval_v2.py",
+        "query_expansion.py",
+        "retrieval.py",
+        "scoring.py",
+        "gold_chunks.py",
+        "tokenize.py",
+        "data/aliases.py",
+        "sweep_metrics.py",
+    }
+    assert must <= set(alloy_rag.sweep.CODE_FILES)
+    assert "sweep.py" not in alloy_rag.sweep.CODE_FILES  # the report formatting
     package = Path(alloy_rag.sweep.__file__).parent
     assert all((package / name).is_file() for name in alloy_rag.sweep.CODE_FILES)
+
+
+@pytest.fixture
+def package_copy(tmp_path) -> Path:
+    """A copy of src/alloy_rag, so a test can edit modules without touching the real ones."""
+    copy = tmp_path / "alloy_rag_copy"
+    shutil.copytree(Path(alloy_rag.sweep.__file__).parent, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    return copy
+
+
+@pytest.mark.parametrize(
+    "module, changes", [("sweep_metrics.py", True), ("retrieval_v2.py", True), ("sweep.py", False)]
+)
+def test_only_the_code_behind_the_results_changes_the_fingerprint(package_copy, module, changes):
+    before = alloy_rag.sweep.code_fingerprint(package_copy)
+    with (package_copy / module).open("a", encoding="utf-8") as f:
+        f.write("\n# an edit\n")
+    assert (alloy_rag.sweep.code_fingerprint(package_copy) != before) == changes
 
 
 # --- the metrics agree with the scorer ---
@@ -508,7 +598,7 @@ def test_compare_lists_the_won_and_lost_questions_and_the_paired_bootstrap():
     expected = paired_bootstrap(
         baseline["questions"],
         row["questions"],
-        lambda rows: alloy_rag.sweep.rate(rows, "hit_ctx"),
+        lambda rows: alloy_rag.sweep_metrics.rate(rows, "hit_ctx"),
         lambda score: paper_of[score["qid"]],
         2000,
         0,
