@@ -38,7 +38,7 @@ from alloy_rag.bootstrap import (
     verdict,
     wilson_interval,
 )
-from alloy_rag.chunking import load_corpus
+from alloy_rag.chunking import corpus_hash, load_corpus
 from alloy_rag.gold_chunks import chunks_by_paper
 
 # The hash of questions.jsonl and the papers that run_slice records in config.json, to check a run's data.
@@ -178,15 +178,30 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
     summary = run_summary(run_dir, config, scored, {qid: question["paper_id"] for qid, question in questions.items()})
     if config.get("data_sha256") != data_fingerprint(data_dir):
         summary["warnings"].append(f"the data files changed since run {summary['run']}: scores may not match it")
-    run_chunks = config.get("corpus", {}).get("chunks")
-    if run_chunks is not None and run_chunks != len(chunks):
-        summary["warnings"].append(
-            f"run {summary['run']} retrieved from {run_chunks} chunks, but the corpus loaded now has {len(chunks)}: "
-            "chunk ids may name other text"
-        )
+    corpus_warning = _corpus_warning(summary["run"], config.get("corpus", {}), chunks)
+    if corpus_warning:
+        summary["warnings"].append(corpus_warning)
     _write_lines(scored, run_dir / "scores.jsonl")
     _write_json(summary, run_dir / "summary.json")
     return summary
+
+
+def _corpus_warning(run: str, run_corpus: dict, chunks: list) -> str | None:
+    """A warning when the corpus loaded now is not the one the run retrieved from, so its chunk ids may name other text.
+
+    A run that recorded a corpus hash is checked by the hash. An older run recorded only the number of chunks.
+    """
+    if "sha256" in run_corpus:
+        then, now = run_corpus["sha256"], corpus_hash(chunks)
+        if then == now:
+            return None
+        return f"run {run} retrieved from another corpus (hash {then}, now {now}): chunk ids may name other text"
+    if run_corpus.get("chunks") is not None and run_corpus["chunks"] != len(chunks):
+        return (
+            f"run {run} retrieved from {run_corpus['chunks']} chunks, but the corpus loaded now has {len(chunks)}: "
+            "chunk ids may name other text"
+        )
+    return None
 
 
 def run_summary(run_dir: Path, config: dict, scored: list[dict], paper_of: dict[str, str]) -> dict:

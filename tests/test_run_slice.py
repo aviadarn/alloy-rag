@@ -9,7 +9,8 @@ import pytest
 import alloy_rag.retrieval
 import alloy_rag.run_slice
 from alloy_rag.answer import Answer
-from alloy_rag.chunking import chunk_paper, chunk_paper_fixed
+from alloy_rag.chunking import chunk_paper, chunk_paper_fixed, corpus_hash, load_corpus
+from alloy_rag.contextualize import body_sha
 from alloy_rag.run_slice import cost_summary, main, parse_args, run
 
 GOLD_A = """## Hardness of CoCrFeNiMo0.2 after annealing
@@ -108,7 +109,12 @@ def test_a_dry_run_writes_the_config_and_the_retrieved_ids_of_each_dev_question(
 
     config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     assert config["args"]["split"] == "dev" and config["args"]["k"] == 2 and config["args"]["llm"] is False
-    assert config["corpus"] == {"papers": 2, "chunks": 4, "oversize_chunks": 0}
+    assert config["corpus"] == {
+        "papers": 2,
+        "chunks": 4,
+        "oversize_chunks": 0,
+        "sha256": corpus_hash(load_corpus(data_dir)),
+    }
     assert config["model"] is None
     assert config["git_commit"]
     assert config["args"]["retriever"] == "bm25"  # the default
@@ -528,10 +534,15 @@ def test_only_the_whole_paper_row_uses_the_cache(data_dir):
 ALL_CHUNK_IDS = ["gold_a::0000", "gold_a::0001", "gold_b::0000", "gold_b::0001"]
 
 
-def write_contexts(data_dir: Path, contexts: dict[str, str], name: str = "contexts.jsonl") -> Path:
-    """A contexts file as contextualize.py writes it: one JSON line per chunk."""
+def write_contexts(
+    data_dir: Path, contexts: dict[str, str], name: str = "contexts.jsonl", with_body_sha: bool = True
+) -> Path:
+    """A contexts file as contextualize.py writes it: one JSON line per chunk, with the hash of the chunk's body."""
     path = data_dir.parent / name
+    body_of = {chunk.chunk_id: chunk.body for chunk in load_corpus(data_dir)}
     rows = [{"chunk_id": chunk_id, "context": context} for chunk_id, context in contexts.items()]
+    if with_body_sha:
+        rows = [row | {"body_sha": body_sha(body_of[row["chunk_id"]])} for row in rows]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     return path
 
@@ -595,6 +606,21 @@ def test_a_contexts_file_that_covers_under_99_percent_of_the_chunks_stops_the_ru
     with pytest.raises(SystemExit, match="3 of 4 chunks"):
         run(parse_args(args_for(data_dir, "--run-id", "partial", "--contexts", str(empty))))
     assert not (data_dir.parent / "runs" / "partial").exists()
+
+
+def test_a_contexts_file_written_for_other_chunk_text_is_refused_by_the_coverage_stop(data_dir):
+    contexts = full_contexts(data_dir)
+    # The paper is edited after the contexts were written. gold_a::0000 keeps its id, but its body changed.
+    paper = data_dir / "papers" / "gold" / "gold_a.md"
+    paper.write_text(GOLD_A.replace("and then tested", "and then measured"), encoding="utf-8")
+    with pytest.raises(SystemExit, match="3 of 4 chunks"):
+        run(parse_args(args_for(data_dir, "--run-id", "stale", "--contexts", str(contexts))))
+
+
+def test_rows_without_a_body_hash_count_as_no_context(data_dir):
+    old = write_contexts(data_dir, dict.fromkeys(ALL_CHUNK_IDS, "A."), with_body_sha=False)
+    with pytest.raises(SystemExit, match="0 of 4 chunks"):
+        run(parse_args(args_for(data_dir, "--run-id", "old-rows", "--contexts", str(old))))
 
 
 def test_a_missing_contexts_file_stops_the_run(data_dir):

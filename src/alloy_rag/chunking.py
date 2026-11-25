@@ -12,6 +12,8 @@ chunk_paper_fixed is the comparison row (D16): fixed windows of about 300 tokens
 can cut a table in two.
 """
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +87,17 @@ def load_corpus(data_dir: Path, strategy: str = "section") -> list[Chunk]:
     paths = [*(papers / "gold").glob("*.md"), *(papers / "distractors").glob("*.md")]
     chunks = [chunk for path in paths for chunk in chunker(path.stem, path.read_text(encoding="utf-8"))]
     return sorted(chunks, key=lambda chunk: chunk.chunk_id)
+
+
+def corpus_hash(chunks: list[Chunk]) -> str:
+    """A short hash of every chunk id and body, in order. Chunks with the same ids but other text give another hash.
+
+    The context is left out, so a run with contexts and the scorer, which loads the corpus without them, agree.
+    """
+    digest = hashlib.sha256()
+    for chunk in chunks:
+        digest.update(json.dumps([chunk.chunk_id, chunk.body]).encode("utf-8"))
+    return digest.hexdigest()[:16]
 
 
 def chunk_paper(paper_id: str, markdown: str, max_tokens: int = MAX_TOKENS) -> list[Chunk]:

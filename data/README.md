@@ -289,8 +289,11 @@ uv run python -m alloy_rag.run_slice --data data --split dev --k 10 --retriever 
   chunk in its paper, and writes them to `data/cache/contexts/<model>-<hash>.jsonl` (about $1 for the corpus). The
   hash covers every chunk id and body, so a changed corpus gets a new file. `--contexts` puts each sentence between
   the chunk's header and its body, before the retriever indexes the chunks, so BM25 and dense both search it and the
-  answer model reads it. The run stops when under 99 % of the chunks get a non-empty context, and prints how many
-  do. `config.json` records the file's path, its hash and that count. Dense embeds the chunks again, into a cache
+  answer model reads it. Each line of the file holds a short hash of the chunk body it was written for
+  (`body_sha`). A context counts only when that hash matches the chunk's body now, so if the papers or the chunking
+  change after the contexts were written, a chunk that keeps its id but holds other text gets no context. The run
+  stops when under 99 % of the chunks get a non-empty matching context, and prints how many do. `config.json`
+  records the file's path, its hash and that count. Dense embeds the chunks again, into a cache
   file of their own, because the cache key hashes the indexed text. `--contexts` only works with section chunks:
   the contexts are keyed by chunk id, and fixed windows reuse the same ids for other text.
 
@@ -332,8 +335,9 @@ chunked the way the run chunked it (`--chunking` in its `config.json`).
   fixed-window run almost no table question has a located gold chunk, and its hit@k is over the quote and section
   questions only. The scorer prints a warning with the count. Compare the fixed row with the section rows by
   value@10 and by accuracy, not by hit@k.
-- **Corpus check.** The scorer warns when the corpus it loads has another number of chunks than the run recorded in
-  `config.json`: the chunk ids of the run may then name other text.
+- **Corpus check.** `run_slice` records a hash of every chunk id and body in `config.json` (`corpus.sha256`). The
+  scorer warns when the corpus it loads has another hash, because the chunk ids of the run may then name other text.
+  For a run made before the hash existed, it compares the number of chunks instead.
 
 ### Error bars and comparisons: `--ci`, `--paired`, `--aa`
 

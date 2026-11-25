@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from alloy_rag.chunking import Chunk, chunk_paper, chunk_paper_fixed, estimate_tokens, load_corpus
+from alloy_rag.chunking import Chunk, chunk_paper, chunk_paper_fixed, corpus_hash, estimate_tokens, load_corpus
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -287,6 +287,16 @@ def test_a_window_is_a_table_when_it_holds_a_pipe_line_and_a_table_can_be_cut():
     # The table's 40 rows do not fit in one window, so the cut falls inside the table.
     assert "| Al0 | 100 |" in chunks[1].body and "| Al39 | 139 |" not in chunks[1].body
     assert "| Al39 | 139 |" in chunks[2].body
+
+
+def test_the_corpus_hash_changes_with_any_chunk_id_or_body():
+    chunks = chunk_paper("doi_a", "## Results\n\nFirst text.\n\n## Discussion\n\nSecond text.")
+    assert len(corpus_hash(chunks)) == 16
+    assert corpus_hash(chunks) == corpus_hash(list(chunks))
+    assert corpus_hash([chunks[0], replace(chunks[1], body="Third text.")]) != corpus_hash(chunks)
+    assert corpus_hash([chunks[0], replace(chunks[1], chunk_id="doi_a::0009")]) != corpus_hash(chunks)
+    # A context is not part of the corpus: a run with contexts and its scorer, which loads none, agree.
+    assert corpus_hash([replace(chunks[0], context="About CoCrFeNi."), chunks[1]]) == corpus_hash(chunks)
 
 
 def test_load_corpus_can_cut_fixed_windows(tmp_path):

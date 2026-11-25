@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from alloy_rag.chunking import corpus_hash, load_corpus
 from alloy_rag.run_slice import data_fingerprint
 from alloy_rag.score import closed_book_warning, main
 
@@ -306,6 +307,24 @@ def test_scoring_warns_when_the_corpus_differs_from_the_one_the_run_used(bm25_ru
     assert json.loads((bm25_run / "summary.json").read_text(encoding="utf-8"))["warnings"] == [warning]
 
     config["corpus"]["chunks"] = 3
+    (bm25_run / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    score(bm25_run, data_dir)
+    assert json.loads((bm25_run / "summary.json").read_text(encoding="utf-8"))["warnings"] == []
+
+
+def test_scoring_compares_the_corpus_hash_when_the_run_recorded_one(bm25_run, data_dir):
+    config = json.loads((bm25_run / "config.json").read_text(encoding="utf-8"))
+    # The same number of chunks, but another text: only the hash can tell.
+    config["corpus"] = {"papers": 2, "chunks": 3, "oversize_chunks": 0, "sha256": "0123456789abcdef"}
+    (bm25_run / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    score(bm25_run, data_dir)
+    now = corpus_hash(load_corpus(data_dir))
+    warning = (
+        f"run bm25 retrieved from another corpus (hash 0123456789abcdef, now {now}): chunk ids may name other text"
+    )
+    assert json.loads((bm25_run / "summary.json").read_text(encoding="utf-8"))["warnings"] == [warning]
+
+    config["corpus"]["sha256"] = now
     (bm25_run / "config.json").write_text(json.dumps(config), encoding="utf-8")
     score(bm25_run, data_dir)
     assert json.loads((bm25_run / "summary.json").read_text(encoding="utf-8"))["warnings"] == []

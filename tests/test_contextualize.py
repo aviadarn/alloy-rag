@@ -1,3 +1,4 @@
+import hashlib
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -6,14 +7,16 @@ import anthropic
 import httpx
 import pytest
 
-from alloy_rag.chunking import Chunk
+from alloy_rag.chunking import Chunk, corpus_hash, load_corpus
 from alloy_rag.contextualize import (
+    body_sha,
     build_messages,
     context_for_chunk,
     contexts_path,
     cost_usd,
     generate_contexts,
     load_contexts,
+    matching_contexts,
     with_contexts,
 )
 
@@ -123,7 +126,15 @@ def test_the_result_holds_the_text_and_the_usage():
         "stop_reason": "end_turn",
         "error": None,
         "thinking": "disabled",
+        "body_sha": hashlib.sha256(CHUNK.body.encode("utf-8")).hexdigest()[:12],
     }
+
+
+def test_every_row_records_the_hash_of_the_body_it_was_written_for():
+    failed = context_for_chunk(FakeClient([status_error(anthropic.InternalServerError, 500)] * 2), PAPER, CHUNK, MODEL)
+    assert failed["body_sha"] == body_sha(CHUNK.body)
+    assert len(body_sha(CHUNK.body)) == 12
+    assert body_sha(CHUNK.body + " ") != body_sha(CHUNK.body)
 
 
 def test_a_refusal_gives_an_empty_context_and_records_the_reason():
@@ -336,8 +347,20 @@ def test_load_contexts_maps_chunk_id_to_context(tmp_path):
         + "\n",
         encoding="utf-8",
     )
-    assert load_contexts(out) == {"a::0000": "One.", "a::0001": ""}
+    # Rows written before body_sha existed have none.
+    assert load_contexts(out) == {"a::0000": ("One.", None), "a::0001": ("", None)}
     assert load_contexts(tmp_path / "missing.jsonl") == {}
+
+
+def test_matching_contexts_keeps_only_the_rows_written_for_the_current_body():
+    other = replace(CHUNK, chunk_id="doi_x::0001", body="Other text.")
+    third = replace(CHUNK, chunk_id="doi_x::0002", body="Third text.")
+    contexts = {
+        "doi_x::0000": ("Right.", body_sha(CHUNK.body)),
+        "doi_x::0001": ("Stale.", body_sha("Other text, before an edit.")),
+        "doi_x::0002": ("Old row.", None),
+    }
+    assert matching_contexts([CHUNK, other, third], contexts) == {"doi_x::0000": "Right."}
 
 
 # --- using the contexts ---
@@ -356,6 +379,11 @@ def test_cost_counts_input_output_and_both_cache_prices():
     # 1M of each token kind costs 0.10 + 0.50 + 0.125 + 0.01 dollars.
     assert cost_usd(1_000_000, 1_000_000, 1_000_000, 1_000_000) == pytest.approx(0.735)
     assert cost_usd(0, 0, 0, 0) == 0
+
+
+def test_contexts_path_is_named_by_the_corpus_hash(tmp_path):
+    write_corpus(tmp_path, {"doi_a": "## Paper A\n\nText one."})
+    assert contexts_path(tmp_path, MODEL).name == f"{MODEL}-{corpus_hash(load_corpus(tmp_path))}.jsonl"
 
 
 def test_contexts_path_changes_when_a_chunk_body_changes(tmp_path):

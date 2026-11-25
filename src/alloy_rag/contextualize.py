@@ -20,7 +20,7 @@ from pathlib import Path
 
 import anthropic
 
-from alloy_rag.chunking import Chunk, load_corpus
+from alloy_rag.chunking import Chunk, corpus_hash, load_corpus
 
 MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 300
@@ -78,6 +78,8 @@ def context_for_chunk(client, paper_markdown: str, chunk: Chunk, model: str, thi
     thinking={"type": "disabled"} for this model. The first one is therefore answered by one more call without the
     thinking setting (the model then thinks, with effort "low" and a larger max_tokens). "thinking" in the record
     says which mode answered. Any other BadRequestError, and a second one, is raised.
+    "body_sha" is a short hash of the chunk body the context was written for. If the papers or the chunking change
+    later, a chunk can keep its id but get another body, and run_slice then ignores the old context.
     """
     record = {
         "chunk_id": chunk.chunk_id,
@@ -90,6 +92,7 @@ def context_for_chunk(client, paper_markdown: str, chunk: Chunk, model: str, thi
         "stop_reason": None,
         "error": None,
         "thinking": "disabled" if thinking_disabled else "default",
+        "body_sha": body_sha(chunk.body),
     }
     retried = False
     while True:
@@ -204,9 +207,32 @@ def cost_usd(input_tokens: int, output_tokens: int, cache_write_tokens: int, cac
     ) / 1_000_000
 
 
-def load_contexts(path: Path) -> dict[str, str]:
-    """Map chunk_id to its context. When a chunk has several lines, the latest one wins. A missing file gives {}."""
-    return {row["chunk_id"]: row["context"] for row in _read_rows(path)}
+def load_contexts(path: Path) -> dict[str, tuple[str, str | None]]:
+    """Map chunk_id to (context, body_sha). When a chunk has several lines, the latest one wins.
+
+    A row written before body_sha existed has None. A missing file gives {}.
+    """
+    return {row["chunk_id"]: (row["context"], row.get("body_sha")) for row in _read_rows(path)}
+
+
+def matching_contexts(chunks: list[Chunk], contexts: dict[str, tuple[str, str | None]]) -> dict[str, str]:
+    """The contexts written for the current body of their chunk, as {chunk_id: context}.
+
+    A row whose body_sha is not the hash of the chunk's body now, or that has no body_sha, is left out, so that chunk
+    has no context. Example: a paper is edited after the contexts were written, and its chunk "<paper>::0003" now
+    holds the text that "<paper>::0004" held before. Its old context describes other text, so it is dropped.
+    """
+    current = {chunk.chunk_id: body_sha(chunk.body) for chunk in chunks}
+    return {
+        chunk_id: context
+        for chunk_id, (context, sha) in contexts.items()
+        if sha is not None and sha == current.get(chunk_id)
+    }
+
+
+def body_sha(body: str) -> str:
+    """The first 12 hex characters of the sha256 of a chunk body: enough to tell two bodies apart."""
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
 
 
 def with_contexts(chunks: list[Chunk], contexts: dict[str, str]) -> list[Chunk]:
@@ -217,13 +243,11 @@ def with_contexts(chunks: list[Chunk], contexts: dict[str, str]) -> list[Chunk]:
 
 
 def contexts_path(data_dir: Path, model: str) -> Path:
-    """data_dir/cache/contexts/<model>-<hash>.jsonl. The hash covers every chunk id and body, so a changed corpus
-    or a changed chunking gets a new file, and old contexts are never applied to chunks they were not written for.
+    """data_dir/cache/contexts/<model>-<corpus hash>.jsonl. The hash covers every chunk id and body, so a changed
+    corpus or a changed chunking gets a new file. (--contexts can still be given an older file; the body_sha of each
+    row catches that.)
     """
-    digest = hashlib.sha256()
-    for chunk in load_corpus(data_dir):
-        digest.update(json.dumps([chunk.chunk_id, chunk.body]).encode("utf-8"))
-    return data_dir / "cache" / "contexts" / f"{model}-{digest.hexdigest()[:16]}.jsonl"
+    return data_dir / "cache" / "contexts" / f"{model}-{corpus_hash(load_corpus(data_dir))}.jsonl"
 
 
 def _paper_text(data_dir: Path, paper_id: str) -> str:

@@ -32,8 +32,8 @@ from pathlib import Path
 import anthropic
 
 from alloy_rag.answer import MODEL, USD_PER_MILLION_TOKENS, answer_question
-from alloy_rag.chunking import CHUNKING_STRATEGIES, Chunk, load_corpus
-from alloy_rag.contextualize import load_contexts, with_contexts
+from alloy_rag.chunking import CHUNKING_STRATEGIES, Chunk, corpus_hash, load_corpus
+from alloy_rag.contextualize import load_contexts, matching_contexts, with_contexts
 from alloy_rag.retrieval import RETRIEVER_NAMES, QuestionAwareRetriever, Retriever, make_retriever, truncated_chunks
 
 # A rerun that resumes a run must keep these, the same data files and the same code, or answers.jsonl would mix
@@ -183,17 +183,20 @@ def run(args: argparse.Namespace, client=None) -> dict:
 def add_contexts(chunks: list[Chunk], path: Path) -> tuple[list[Chunk], dict]:
     """The chunks with their context from the contexts file, and the record of that file for config.json.
 
-    Stops when the file is missing, or when under 99 % of the chunks get a non-empty context. The record holds the
-    path, a hash of the file (the resume guard compares it) and how many chunks got a context.
+    A context counts only when it was written for the chunk's current body (its body_sha matches), so a file written
+    before the papers or the chunking changed does not attach old contexts to shifted text. Stops when the file is
+    missing, or when under 99 % of the chunks get a non-empty context. The record holds the path, a hash of the file
+    (the resume guard compares it) and how many chunks got a context.
     """
     if not path.exists():
         raise SystemExit(f"no contexts file {path}; write it with: uv run python -m alloy_rag.contextualize")
-    contexts = load_contexts(path)
+    contexts = matching_contexts(chunks, load_contexts(path))
     n_with_context = sum(1 for chunk in chunks if contexts.get(chunk.chunk_id))
     if n_with_context < MIN_CONTEXT_COVERAGE * len(chunks):
         raise SystemExit(
-            f"only {n_with_context} of {len(chunks)} chunks have a context in {path}; "
-            f"at least {MIN_CONTEXT_COVERAGE:.0%} must. Is the file for this corpus, and did its run finish?"
+            f"only {n_with_context} of {len(chunks)} chunks have a context in {path} that was written for their "
+            f"current text; at least {MIN_CONTEXT_COVERAGE:.0%} must. Is the file for this corpus, and did its run "
+            "finish?"
         )
     record = {"path": str(path), "sha256": _file_sha256(path), "n_with_context": n_with_context}
     return with_contexts(chunks, contexts), record
@@ -299,6 +302,8 @@ def _config(args: argparse.Namespace, chunks: list[Chunk], contexts: dict | None
             "papers": len({chunk.paper_id for chunk in chunks}),
             "chunks": len(chunks),
             "oversize_chunks": sum(chunk.oversize for chunk in chunks),
+            # The scorer compares this hash with the corpus it loads, so it can tell when chunk ids name other text.
+            "sha256": corpus_hash(chunks),
         },
         "model": MODEL if args.llm else None,
         "device": args.device,
