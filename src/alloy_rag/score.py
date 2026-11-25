@@ -10,7 +10,7 @@ scores.jsonl (one line per question) and summary.json into the run folder, and p
 also holds 95 % intervals for the headline metrics (D19): ci_paper resamples papers and is the one to report;
 ci_question resamples single questions and is kept only for comparison. bootstrap.py explains the method.
 --compare reads the summary.json of each run and prints one row per run. With --ci, each headline metric shows its
-paper-level interval, as in "74.8% [68.1, 80.9]".
+paper-level interval, as in "50.0% [31.2, 68.8]".
 --paired reads the scores.jsonl of two scored runs and prints, for each headline metric, the difference B minus A on
 the questions both runs answered, its paired 95 % interval and a verdict. --aa names two runs with identical configs
 (D20): on its own it prints how far apart they landed, the noise floor; with --paired, a difference must be larger
@@ -369,7 +369,7 @@ def _source_type_table(by_source_type: dict[str, dict]) -> list[str]:
 def format_comparison(summaries: list[dict], ci: bool = False) -> str:
     """One row per run with the headline metrics of the run's own split, then the warnings of every run.
 
-    With ci, each metric in CI_METRICS shows its paper-level 95 % interval after the value: "74.8% [68.1, 80.9]".
+    With ci, each metric in CI_METRICS shows its paper-level 95 % interval after the value: "50.0% [31.2, 68.8]".
     """
     header = ["run", "retriever", "k", *(column for column, _ in COMPARE_COLUMNS), "cost $"]
     rows = []
@@ -414,7 +414,7 @@ def _show(value) -> str:
 
 
 def _show_ci(value, interval: dict | None) -> str:
-    """A rate with its interval in percent, as "74.8% [68.1, 80.9]". Without an interval, the value alone."""
+    """A rate with its interval in percent, as "50.0% [31.2, 68.8]". Without an interval, the value alone."""
     if value is None or interval is None or interval["lo"] is None:
         return _show(value)
     return f"{_show(value)} [{100 * interval['lo']:.1f}, {100 * interval['hi']:.1f}]"

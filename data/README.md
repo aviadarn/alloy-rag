@@ -259,6 +259,32 @@ that run. `--compare` reads the `summary.json` of several scored runs and prints
   scorer prints a loud warning: the model may have memorized the papers, and then the retrieval rows prove little.
   If the run has no dev headline rows, it prints "closed-book gate: no dev headline rows" instead.
 
+### Error bars and comparisons: `--ci`, `--paired`, `--aa`
+
+```
+uv run python -m alloy_rag.score --compare runs/dev-bm25 runs/dev-hybrid --ci
+uv run python -m alloy_rag.score --paired runs/dev-bm25 runs/dev-hybrid --data data
+uv run python -m alloy_rag.score --aa runs/test-hybrid runs/test-hybrid-2 --data data
+uv run python -m alloy_rag.score --paired runs/test-bm25 runs/test-hybrid --aa runs/test-hybrid runs/test-hybrid-2 --data data
+```
+
+- **Intervals (D19).** `--run` also writes 95 % intervals for accuracy, hit@10, wrong_state_rate,
+  abstention_accuracy and citation_ok_rate into `summary.json`. `ci_paper` resamples whole papers (2000 resamples,
+  seed 0) and is the headline. `ci_question` resamples single questions and is only there for comparison: questions
+  from one paper are correlated, so it is too narrow. `--compare --ci` prints each metric as `50.0% [31.2, 68.8]`.
+  A run scored before these intervals existed must be scored again with `--run`.
+- **Two limits of these intervals.** A rate of 0 % or 100 % gets an interval of zero width, such as
+  `100.0% [100.0, 100.0]`: when every question went the same way, no resample can differ. Read it as "14 of 14",
+  not as certainty. And with few papers (6 on dev, 13 on test), resampling papers gives rough intervals that tend
+  to be too narrow, so a result near the edge needs care.
+- **Paired (D19).** `--paired A B` prints B minus A for each metric on the questions both runs answered, with an
+  interval that draws the same papers for both runs, and a verdict.
+- **A/A (D20).** `--aa X X2` takes two runs of one config and prints how far apart they landed: the noise floor. It
+  warns when the two configs differ. With `--paired`, a difference is a "clear difference" only when its interval
+  excludes 0 and it is larger than the A/A gap of that metric. Otherwise it is "no clear difference".
+- `--paired` and `--aa` read the paper of each question from `--data`. `src/alloy_rag/bootstrap.py` explains the
+  method in plain words.
+
 ### API key and cost
 
 `--llm` needs `ANTHROPIC_API_KEY` in the environment, or a login with `ant auth login`. A wrong key stops the run
