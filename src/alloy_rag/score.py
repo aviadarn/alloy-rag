@@ -3,8 +3,9 @@
     uv run python -m alloy_rag.score --run runs/<run_id> --data data
     uv run python -m alloy_rag.score --compare runs/a runs/b ...
 
---run reads the run's config.json, answers.jsonl and cost.json, the corpus and data/questions.jsonl. It writes
-scores.jsonl (one line per question) and summary.json into the run folder, and prints the run's table.
+--run reads the run's config.json, answers.jsonl and cost.json, the corpus (chunked as the run chunked it) and
+data/questions.jsonl. It writes scores.jsonl (one line per question) and summary.json into the run folder, and
+prints the run's table.
 --compare reads the summary.json of each run and prints one row per run.
 
 D12: a closed-book run (no retriever, or k = 0) that is right on more than 15 % of the answerable dev questions
@@ -84,7 +85,9 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
     if missing:
         raise SystemExit(f"{data_dir / 'questions.jsonl'} has no question {', '.join(missing)}; is it the run's data?")
 
-    chunks = load_corpus(data_dir)
+    # The run's own chunks: a fixed-window run numbers its windows like section chunks, so the wrong corpus would
+    # still give valid-looking ids. Runs made before --chunking existed all used section chunks.
+    chunks = load_corpus(data_dir, config["args"].get("chunking", "section"))
     chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
     by_paper = chunks_by_paper(chunks)
     # A closed-book run retrieves nothing, so none of its hit@k can be measured.

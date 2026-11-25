@@ -97,15 +97,22 @@ def answer(qid: str, retrieved: list[str], value=None, unit=None, cited=(), not_
 
 
 def make_run(
-    data_dir: Path, run_id: str, k: int, lines: list[dict], est_usd: float = 0.0, retriever: str | None = None
+    data_dir: Path,
+    run_id: str,
+    k: int,
+    lines: list[dict],
+    est_usd: float = 0.0,
+    retriever: str | None = None,
+    chunking: str | None = None,
 ) -> Path:
     """A run folder as run_slice writes it: config.json, answers.jsonl and cost.json.
 
-    With no retriever, the config has no "retriever" arg, like a run made before that flag existed.
+    With no retriever or no chunking, the config has no such arg, like a run made before that flag existed.
     """
     run_dir = data_dir.parent / "runs" / run_id
     run_dir.mkdir(parents=True)
     args = {"run_id": run_id, "split": "dev", "k": k} | ({"retriever": retriever} if retriever else {})
+    args |= {"chunking": chunking} if chunking else {}
     config = {"args": args, "data_sha256": data_fingerprint(data_dir)}
     (run_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (run_dir / "answers.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
@@ -201,6 +208,20 @@ def test_compare_prints_one_row_per_scored_run(bm25_run, closed_book_run, data_d
     assert "wrong_other_paper" in lines[0].split()
     rows = [line.split() for line in lines[1:] if line.split() and line.split()[0] in ("bm25", "closed")]
     assert [row[:4] for row in rows] == [["bm25", "bm25", "3", "3"], ["closed", "none", "0", "3"]]
+
+
+def test_a_fixed_chunking_run_is_scored_against_its_own_windows(data_dir):
+    # As fixed windows, gold_a is a single window, gold_a::0000, which holds both the quote and the table.
+    lines = [answer("q1", ["gold_a::0001"]), answer("q2", ["gold_a::0000"])]
+    run_dir = make_run(data_dir, "fixed", 10, lines, chunking="fixed")
+    main(["--run", str(run_dir), "--data", str(data_dir)])
+    scores = {line["qid"]: line for line in read_lines(run_dir / "scores.jsonl")}
+
+    assert scores["q2"]["gold_chunk_ids"] == ["gold_a::0000"] and scores["q2"]["hit1"] is True
+    # The table rule wants a chunk that starts with the caption "Table 1.", and this window starts with text. So the
+    # table is not located among fixed windows, and q1 is left out of hit@k. Scored against section chunks instead,
+    # gold_a::0001 would have counted as a hit, though no such window exists in this run.
+    assert scores["q1"]["gold_chunk_ids"] == [] and scores["q1"]["hit1"] is None
 
 
 def test_a_closed_book_run_above_15_percent_on_dev_prints_the_memorization_warning(closed_book_run, data_dir, capsys):
