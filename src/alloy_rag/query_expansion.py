@@ -5,8 +5,11 @@ a table that only writes "UTS", and the other way round. So when the question ho
 below, its full phrase is appended, and when it holds a full phrase, its abbreviation is appended. Dense search gets
 the original question, because an embedding model already knows that the two spellings mean the same thing.
 
-The list is fixed from general materials-science usage. It was NOT built from the questions or the papers of this
-evaluation, so it cannot leak what the gold answers look like.
+The abbreviation list (ABBREVIATIONS) is fixed from general materials-science usage. It was NOT built from the
+questions or the papers of this evaluation, so it cannot leak what the gold answers look like. The alloy spellings
+(ALIAS_SPELLINGS) are different: they come from the gold papers, through data/aliases.py, which lists the names that
+three gold papers write in words instead of a formula. The questions use those names too, so this part of the
+expansion knows the gold papers.
 
 Matching works on whole tokens: "TS" is not found inside "UTS", and "HV" is not found inside "HV0.2". An abbreviation
 written all in upper case, such as "UTS" or "RT", must match in upper case, because "rt" or "uts" in lower case is
@@ -58,6 +61,7 @@ ABBREVIATIONS: tuple[tuple[str, str], ...] = (
 )
 
 # The other spellings of each gold alloy that its paper names in words, keyed like ALIAS_PATTERNS (data/aliases.py).
+# Unlike ABBREVIATIONS, these come from the gold papers themselves (data/aliases.py copies the names from them).
 # When a pattern finds the alloy in the question, its spellings are appended. Example: "IN718" in the question adds
 # "Inconel 718 IN718 alloy 718", so a chunk that writes "alloy 718" also shares tokens with the question.
 ALIAS_SPELLINGS: dict[str, str] = {
