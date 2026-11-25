@@ -15,6 +15,9 @@ v2 is the exploratory retrieval v2 (retrieval_v2.py and analysis/EXPLORATORY-ret
 --v2 "embedder=large,neighbours=1" sets its switches; a switch left out keeps its default. It needs section chunks
 and takes no --dense-weight. It needs --contexts unless context_in=none, and then it refuses them. With
 neighbours=1, retrieved_chunk_ids holds up to k + 10 chunks; the scorer still reads only the first k for hit@k.
+v2 on the test split is refused, with one exception: --prereg PATH names a pre-registration that git tracks with no
+uncommitted change, that holds this run's --v2 settings in their fixed spelling and the line "k = 10", and the run's
+--k is 10. config.json then records the file's path, hash and commit, and a resume must keep them.
 
 Two reference rows are not real systems. oracle gives each question exactly its gold chunks and skips a question
 with none. whole_paper gives each question every chunk of its gold paper, and caches the paper in the prompt. Both
@@ -82,6 +85,9 @@ CODE_FILES_THAT_CHANGE_ANSWERS = (
     "data/compositions.py",
     "data/aliases.py",
 )
+# A v2 run on the test split must be pre-registered with this k, and its file must hold this line (see prereg_problem).
+PREREG_K = 10
+PREREG_K_LINE = f"k = {PREREG_K}"
 # --contexts stops the run when fewer chunks than this share have a non-empty context. A file written for another
 # corpus, or a context run that did not finish, would otherwise mix chunks with and without context.
 MIN_CONTEXT_COVERAGE = 0.99
@@ -106,6 +112,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--dense-weight", type=float, default=1.0, help="weight of dense in the hybrid's fusion")
     parser.add_argument("--contexts", type=Path, default=None, help="a contexts file from contextualize.py")
     parser.add_argument("--v2", default=None, help='with --retriever v2: its switches, such as "embedder=large"')
+    parser.add_argument(
+        "--prereg", type=Path, default=None, help="with --retriever v2 --split test: its pre-registration"
+    )
     parser.add_argument("--device", default="cpu", help="where the embedding and re-rank models run")
     parser.add_argument("--cache-dir", type=Path, default=None, help="default <data>/cache/embeddings")
     parser.add_argument("--llm", action="store_true", help="also ask the answer model")
@@ -144,6 +153,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         _check_v2_args(parser, args)
     elif args.v2 is not None:
         parser.error("--v2 goes with --retriever v2")
+    elif args.prereg is not None:
+        parser.error("--prereg goes with --retriever v2 --split test: no other run is opened by a pre-registration")
     if args.dense_weight != 1.0 and args.retriever not in ("hybrid", "hybrid_rerank"):
         # Only the hybrid fuses two lists (hybrid_rerank fuses them before it re-ranks), so the weight would do nothing.
         parser.error("--dense-weight goes with --retriever hybrid or hybrid_rerank: no other retriever fuses lists")
@@ -161,7 +172,13 @@ def _check_v2_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     except ValueError as error:
         parser.error(f"--v2: {error}")
     if args.split == "test":
-        parser.error(DEV_ONLY)
+        if args.prereg is None:
+            parser.error(f"{DEV_ONLY}. A test run needs --prereg PATH, a committed pre-registration of its settings")
+        problem = prereg_problem(args.prereg, settings.as_string(), args.k)
+        if problem:
+            parser.error(f"--prereg: {problem}")
+    elif args.prereg is not None:
+        parser.error("--prereg goes with --split test: a dev run is exploratory and needs no pre-registration")
     if args.chunking != "section":
         parser.error("--retriever v2 needs --chunking section: neighbours and table rows follow the section chunks")
     if args.dense_weight != 1.0:
@@ -175,6 +192,45 @@ def _check_v2_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     args.v2 = settings.as_string()
 
 
+def prereg_problem(path: Path, settings: str, k: int) -> str | None:
+    """Why this pre-registration does not open the test split for this v2 run, or None when it does.
+
+    It opens it only when all of these hold: the run's k is PREREG_K (10); git tracks the file, and the file has no
+    uncommitted change, staged or not; and the file holds the run's settings string, exactly in the fixed spelling
+    run_slice stores (V2Settings.as_string), and a line that reads "k = 10". So a test run can only use settings that
+    were committed before it, word for word.
+    Example: --v2 "neighbours=1" is stored as "embedder=small,context_in=both,neighbours=1,fusion=rrf,table_rows=0,
+    query_expansion=0", and that whole string must be in the file.
+    """
+    if k != PREREG_K:
+        return f"the test run is pre-registered with k = {PREREG_K}, but this run has --k {k}"
+    if not path.is_file():
+        return f"{path} is not a file"
+    folder, name = path.resolve().parent, path.name
+    try:
+        _git(["ls-files", "--error-unmatch", "--", name], folder)
+    except (OSError, subprocess.CalledProcessError):
+        return f"{path} is not tracked by git; commit it first"
+    try:
+        changes = _git(["status", "--porcelain", "--", name], folder)
+    except (OSError, subprocess.CalledProcessError):
+        return f"git cannot tell whether {path} has uncommitted changes"
+    if changes:
+        return f"{path} has uncommitted changes; the pre-registration must be committed as it is"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not any(settings in line for line in lines):
+        return f"{path} does not hold this run's settings {settings!r}, in that exact spelling"
+    if PREREG_K_LINE not in (line.strip() for line in lines):
+        return f'{path} has no line "{PREREG_K_LINE}"'
+    return None
+
+
+def prereg_record(path: Path) -> dict:
+    """The pre-registration for config.json: its path, a hash of the file, and the last commit that changed it."""
+    commit = _git(["log", "-1", "--format=%H", "--", path.name], path.resolve().parent)
+    return {"path": str(path), "sha256": _file_sha256(path), "commit": commit}
+
+
 def run(args: argparse.Namespace, client=None) -> dict:
     """Retrieve (and with --llm, answer) every question of the split that this run has not finished yet.
 
@@ -186,7 +242,12 @@ def run(args: argparse.Namespace, client=None) -> dict:
         # answer_question does not catch, so the run stops before it writes a line for that question.
         client = anthropic.Anthropic()
     if args.retriever == "v2" and args.split != "dev":
-        raise SystemExit(DEV_ONLY)  # parse_args stops this too; this guard also covers args built another way
+        # parse_args stops this too; this guard also covers args built another way, and a file changed since then.
+        if args.prereg is None:
+            raise SystemExit(DEV_ONLY)
+        problem = prereg_problem(args.prereg, V2Settings.parse(args.v2 or "").as_string(), args.k)
+        if problem:
+            raise SystemExit(f"--prereg: {problem}")
     run_dir = args.runs_dir / args.run_id
     chunks = load_corpus(args.data, args.chunking)
     contexts = None
@@ -425,6 +486,7 @@ def _config(args: argparse.Namespace, chunks: list[Chunk], contexts: dict | None
         "contexts": contexts,
         "agent": agent_settings() if args.retriever == "agent" else None,
         "v2": V2Settings.parse(args.v2 or "").as_dict() if args.retriever == "v2" else None,
+        "prereg": prereg_record(args.prereg) if args.prereg else None,
     }
 
 
@@ -459,6 +521,9 @@ def _check_same_settings(config_path: Path, config: dict) -> None:
     # The agent's limits. A run made before the agent row has none, like every row that is not the agent.
     if old.get("agent") != config["agent"]:
         changed.append("agent settings")
+    # The pre-registration of a test run: its path, hash and commit. A run made before --prereg existed has none.
+    if old.get("prereg") != config["prereg"]:
+        changed.append("pre-registration")
     if changed:
         raise SystemExit(f"run {config['args']['run_id']} exists with other {', '.join(changed)}; use a new --run-id")
 

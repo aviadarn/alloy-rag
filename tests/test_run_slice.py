@@ -1,5 +1,7 @@
+import hashlib
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -974,3 +976,148 @@ def test_a_v2_run_built_without_parse_args_reads_no_settings_as_the_defaults(dat
     args.contexts = full_contexts(data_dir)
     run(args)
     assert read_config(data_dir, "v2-none")["v2"]["context_in"] == "both"
+
+
+# --- the guarded test gate: a v2 test run needs a committed pre-registration (--prereg) ---
+
+PREREG_SETTINGS = "embedder=small,context_in=none,neighbours=0,fusion=rrf,table_rows=0,query_expansion=0"
+PREREG_TEXT = f'# Pre-registration\n\nrun_slice --retriever v2 --v2 "{PREREG_SETTINGS}"\nk = 10\n'
+
+
+def git(repo: Path, *command: str) -> str:
+    """Run git in a test repository, with no user hooks or signing."""
+    full = ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *command]
+    return subprocess.run(full, cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def committed_prereg(tmp_path: Path, text: str = PREREG_TEXT) -> Path:
+    """A pre-registration file committed in a fresh git repository."""
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    path = repo / "PREREG.md"
+    path.write_text(text, encoding="utf-8")
+    git(repo, "add", "PREREG.md")
+    git(repo, "commit", "-q", "-m", "prereg")
+    return path
+
+
+def gated_args(data_dir: Path, prereg: Path | None, *extra: str) -> list[str]:
+    args = v2_args(data_dir, "--split", "test", "--k", "10", "--v2", "context_in=none", *extra)
+    return args + (["--prereg", str(prereg)] if prereg else [])
+
+
+def refusal(capsys, argv: list[str]) -> str:
+    with pytest.raises(SystemExit):
+        parse_args(argv)
+    return capsys.readouterr().err
+
+
+def test_a_v2_test_run_without_a_prereg_is_refused(data_dir, capsys):
+    err = refusal(capsys, gated_args(data_dir, None))
+    assert DEV_ONLY in err and "--prereg" in err
+
+
+def test_a_committed_prereg_with_the_exact_settings_opens_the_test_split(data_dir, tmp_path, fake_encoder):
+    prereg = committed_prereg(tmp_path)
+    args = parse_args(gated_args(data_dir, prereg, "--run-id", "v2-test"))
+    assert args.v2 == PREREG_SETTINGS
+    run(args)
+    config = read_config(data_dir, "v2-test")
+    assert config["prereg"] == {
+        "path": str(prereg),
+        "sha256": hashlib.sha256(PREREG_TEXT.encode("utf-8")).hexdigest()[:16],
+        "commit": git(prereg.parent, "rev-parse", "HEAD"),
+    }
+    lines = read_lines(data_dir.parent / "runs" / "v2-test" / "answers.jsonl")
+    assert [line["qid"] for line in lines] == ["q3"]  # the one test question
+
+
+def test_a_prereg_that_git_does_not_track_is_refused(data_dir, tmp_path, capsys):
+    prereg = committed_prereg(tmp_path)
+    untracked = prereg.parent / "OTHER.md"
+    untracked.write_text(PREREG_TEXT, encoding="utf-8")
+    assert "is not tracked by git" in refusal(capsys, gated_args(data_dir, untracked))
+
+
+def test_a_prereg_outside_any_git_repository_is_refused(data_dir, tmp_path, capsys):
+    loose = tmp_path / "loose" / "PREREG.md"
+    loose.parent.mkdir()
+    loose.write_text(PREREG_TEXT, encoding="utf-8")
+    assert "is not tracked by git" in refusal(capsys, gated_args(data_dir, loose))
+
+
+def test_a_prereg_with_uncommitted_changes_is_refused(data_dir, tmp_path, capsys):
+    prereg = committed_prereg(tmp_path)
+    prereg.write_text(PREREG_TEXT + "\nAn edit after the commit.\n", encoding="utf-8")
+    assert "has uncommitted changes" in refusal(capsys, gated_args(data_dir, prereg))
+
+
+def test_a_prereg_with_a_staged_but_uncommitted_change_is_refused(data_dir, tmp_path, capsys):
+    prereg = committed_prereg(tmp_path)
+    prereg.write_text(PREREG_TEXT + "\nA staged edit.\n", encoding="utf-8")
+    git(prereg.parent, "add", "PREREG.md")
+    assert "has uncommitted changes" in refusal(capsys, gated_args(data_dir, prereg))
+
+
+def test_a_missing_prereg_file_is_refused(data_dir, tmp_path, capsys):
+    assert "is not a file" in refusal(capsys, gated_args(data_dir, tmp_path / "nowhere.md"))
+
+
+def test_a_prereg_of_other_settings_is_refused(data_dir, tmp_path, capsys):
+    prereg = committed_prereg(tmp_path, PREREG_TEXT.replace("neighbours=0", "neighbours=1"))
+    assert "does not hold this run's settings" in refusal(capsys, gated_args(data_dir, prereg))
+
+
+def test_a_prereg_that_spells_the_settings_another_way_is_refused(data_dir, tmp_path, capsys):
+    # The file must hold the fixed spelling that run_slice stores, not a shorter one with the same meaning.
+    prereg = committed_prereg(tmp_path, PREREG_TEXT.replace(PREREG_SETTINGS, "context_in=none"))
+    assert "in that exact spelling" in refusal(capsys, gated_args(data_dir, prereg))
+
+
+def test_a_prereg_without_the_line_k_10_is_refused(data_dir, tmp_path, capsys):
+    prereg = committed_prereg(tmp_path, PREREG_TEXT.replace("k = 10\n", "k is ten\n"))
+    assert 'has no line "k = 10"' in refusal(capsys, gated_args(data_dir, prereg))
+
+
+def test_a_test_run_with_another_k_is_refused(data_dir, tmp_path, capsys):
+    prereg = committed_prereg(tmp_path)
+    assert "--k 5" in refusal(capsys, gated_args(data_dir, prereg, "--k", "5"))
+
+
+def test_a_prereg_on_a_dev_run_is_refused(data_dir, tmp_path, capsys):
+    prereg = committed_prereg(tmp_path)
+    argv = v2_args(data_dir, "--k", "10", "--v2", "context_in=none", "--prereg", str(prereg))
+    assert "--prereg goes with --split test" in refusal(capsys, argv)
+
+
+@pytest.mark.parametrize("retriever", ["hybrid", "bm25", "agent"])
+def test_a_prereg_with_another_retriever_is_refused(data_dir, tmp_path, capsys, retriever):
+    prereg = committed_prereg(tmp_path)
+    argv = args_for(data_dir, "--retriever", retriever, "--llm", "--split", "test", "--prereg", str(prereg))
+    assert "--prereg goes with --retriever v2" in refusal(capsys, argv)
+
+
+def test_the_gate_is_checked_again_when_the_run_starts(data_dir, tmp_path, fake_encoder):
+    prereg = committed_prereg(tmp_path)
+    args = parse_args(gated_args(data_dir, prereg, "--run-id", "v2-late"))
+    prereg.write_text(PREREG_TEXT + "\nChanged after the arguments were checked.\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="uncommitted changes"):
+        run(args)
+    assert not (data_dir.parent / "runs" / "v2-late").exists()
+
+
+def test_a_resume_with_a_changed_prereg_is_refused(data_dir, tmp_path, fake_encoder):
+    prereg = committed_prereg(tmp_path)
+    run(parse_args(gated_args(data_dir, prereg, "--run-id", "v2-resume")))
+    prereg.write_text(PREREG_TEXT + "\nA later, committed change.\n", encoding="utf-8")
+    git(prereg.parent, "commit", "-q", "-am", "change the prereg")
+    with pytest.raises(SystemExit, match="pre-registration"):
+        run(parse_args(gated_args(data_dir, prereg, "--run-id", "v2-resume")))
+
+
+def test_other_runs_record_no_prereg(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "no-prereg")))
+    assert read_config(data_dir, "no-prereg")["prereg"] is None
