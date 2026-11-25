@@ -187,6 +187,39 @@ def test_two_searches_in_one_turn_are_answered_in_one_message_in_order():
     assert (result["n_searches"], result["n_turns"]) == (2, 2)
 
 
+def test_a_call_to_a_tool_that_does_not_exist_gets_an_error_result():
+    unknown = SimpleNamespace(type="tool_use", id="t1", name="fetch_paper", input={"doi": "10.1/x"})
+    client = FakeClient([reply(unknown), reply(submit(cited=()))])
+    result = run_agent(client, QUESTION, FakeRetriever())
+    [tool_result] = last_message(client.messages.calls[1])["content"]
+    assert tool_result == {
+        "type": "tool_result",
+        "tool_use_id": "t1",
+        "content": "There is no tool called fetch_paper.",
+        "is_error": True,
+    }
+    assert (result["value"], result["n_searches"], result["n_turns"]) == (12.5, 0, 2)
+
+
+def test_more_than_5_searches_in_one_turn_run_the_first_5_and_the_rest_get_the_budget_result():
+    queries = [f"query {n}" for n in range(1, 8)]
+    seven = reply(*[search(query, call_id=f"t{n}") for n, query in enumerate(queries, start=1)])
+    client = FakeClient([seven, reply(submit(cited=()))])
+    retriever = FakeRetriever()
+    result = run_agent(client, QUESTION, retriever)
+
+    assert [query for query, _k in retriever.searches] == queries[:5]
+    results = last_message(client.messages.calls[1])["content"]
+    # One result for each call, in the order of the calls. The 6th and the 7th are not run.
+    assert [block["tool_use_id"] for block in results] == [f"t{n}" for n in range(1, 8)]
+    assert all("is_error" not in block for block in results[:5])
+    assert results[5:] == [
+        {"type": "tool_result", "tool_use_id": "t6", "content": BUDGET_USED_UP, "is_error": True},
+        {"type": "tool_result", "tool_use_id": "t7", "content": BUDGET_USED_UP, "is_error": True},
+    ]
+    assert (result["n_searches"], result["search_queries"], result["n_turns"]) == (5, queries[:5], 2)
+
+
 def test_a_reply_without_a_tool_call_is_asked_to_finish_with_submit_answer():
     client = FakeClient([reply(text("The value is probably 12.5 %."), stop_reason="end_turn"), reply(submit())])
     result = run_agent(client, QUESTION, FakeRetriever())
@@ -231,6 +264,32 @@ def test_a_reply_cut_off_at_max_tokens_gives_a_null_answer_and_says_why():
     assert len(client.messages.calls) == 1
     assert result["stop_reason"] == "max_tokens" and "max_tokens" in result["error"]
     assert result["value"] is None and result["not_found"] is None
+
+
+def test_an_empty_reply_ends_the_question_with_a_null_answer_and_is_not_sent_back():
+    # The API rejects an empty assistant message. Sending this reply back would fail with a bad request, and a bad
+    # request stops the whole run.
+    client = FakeClient([reply(search(FIRST_QUERY, call_id="t1")), reply(stop_reason="end_turn"), reply(submit())])
+    result = run_agent(client, QUESTION, FakeRetriever())
+    assert len(client.messages.calls) == 2
+    assert all(message["content"] for call in client.messages.calls for message in call["messages"])
+    assert result["error"] == "empty reply"
+    assert (result["value"], result["unit"], result["cited_chunk_ids"], result["not_found"]) == (None, None, [], None)
+    # The empty reply is a reply: it counts as a turn, its tokens are added, and its stop_reason is kept.
+    assert (result["n_turns"], result["input_tokens"], result["stop_reason"]) == (2, 2000, "end_turn")
+
+
+def test_the_stop_reason_is_none_after_an_api_failure_or_at_the_turn_limit():
+    # As in answer.py. The stop_reason of the last good turn would look like a normal end of the question.
+    failure = status_error(anthropic.RateLimitError, 429)
+    client = FakeClient([reply(search(FIRST_QUERY, call_id="t1")), failure, failure])
+    result = run_agent(client, QUESTION, FakeRetriever())
+    assert result["error"].startswith("RateLimitError")
+    assert (result["stop_reason"], result["n_turns"]) == (None, 1)
+
+    looping = FakeClient([reply(search(f"query {n}", call_id=f"t{n}")) for n in range(MAX_TURNS)])
+    result = run_agent(looping, QUESTION, FakeRetriever())
+    assert (result["error"], result["stop_reason"]) == ("turn limit", None)
 
 
 # --- validation ---
@@ -339,7 +398,9 @@ def test_the_call_uses_the_fixed_model_low_effort_strict_tools_and_no_forced_too
         assert call["model"] == MODEL == "claude-opus-5-5"
         assert call["output_config"] == {"effort": "low"}
         assert call["max_tokens"] == 4000
-        assert call["system"] == SYSTEM_PROMPT
+        # The system prompt is one text block with a cache breakpoint. The tools come before it in the prompt, so the
+        # tools and the system prompt, the same for every question, are cached together and read by later questions.
+        assert call["system"] == [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
         assert [tool["name"] for tool in call["tools"]] == ["search", "submit_answer"]
         assert all(tool["strict"] is True for tool in call["tools"])
         assert all(tool["input_schema"]["additionalProperties"] is False for tool in call["tools"])

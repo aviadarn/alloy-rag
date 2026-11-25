@@ -27,9 +27,13 @@ exact control of the loop and cheap reruns. Writing the loop ourselves, instead 
 
 The messages are append-only. Each reply goes back exactly as the API returned it (response.content), thinking
 blocks included, and an earlier turn is never edited. Opus 5.5 can only read back its earlier thinking when
-everything before it is unchanged, and the prompt cache also needs an unchanged start. The request turns on prompt
-caching (cache_control at the top level). Each turn sends the whole conversation again, so the cache lets a turn
-read the earlier turns at the cache-read price ($0.20 per million tokens) instead of the input price ($4).
+everything before it is unchanged, and the prompt cache also needs an unchanged start. The request has two cache
+breakpoints:
+- one on the system prompt (SYSTEM). It caches the tools and the system prompt, which are the same for every
+  question, so a new question reads them from the cache;
+- the automatic one (cache_control at the top level), which moves to the end of the conversation as it grows. Each
+  turn sends the whole conversation again, so this lets a turn read the earlier turns from the cache.
+A cache read costs $0.20 per million tokens, instead of the input price of $4.
 
 Errors are handled as in answer.py:
 - A retryable API error (a dropped connection, a rate limit, a server error) is tried once more. If it fails again,
@@ -37,6 +41,10 @@ Errors are handled as in answer.py:
   is raised and stops the run.
 - A refusal gives a null answer with stop_reason "refusal". A reply cut off at max_tokens gives a null answer too,
   because a cut-off tool call cannot be run.
+- An empty reply (no content at all) gives a null answer with error "empty reply". It is not sent back, because the
+  API rejects an empty assistant message, and that error would stop the whole run.
+- After an API failure, or at the turn limit, stop_reason is None, as in answer.py. The stop_reason of the last good
+  turn would make the question look as if it had ended normally.
 - A submit_answer whose input does not fit the schema gets one tool_result that says what is wrong. A second bad one
   gives a null answer.
 """
@@ -122,6 +130,10 @@ SUBMIT_ANSWER_TOOL = {
     },
 }
 TOOLS = [SEARCH_TOOL, SUBMIT_ANSWER_TOOL]
+# The system prompt as one text block with a cache breakpoint. The prompt is read in the order tools, system,
+# messages, so this breakpoint caches the tools and the system prompt together. They are the same for every question,
+# so every question after the first reads them from the cache.
+SYSTEM = [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
 
 BUDGET_USED_UP = f"The search budget is used up ({MAX_SEARCHES} searches). Submit your answer now with submit_answer."
 NO_TOOL_CALL = "Please finish by calling submit_answer. You may search first if you still have searches left."
@@ -150,12 +162,16 @@ def run_agent(client, question: str, retriever: Retriever, effort: str = "low") 
     while record["n_turns"] < MAX_TURNS:
         response, error = _create(client, messages, effort)
         if response is None:
-            return record | {"error": error}
+            return record | {"stop_reason": None, "error": error}
         _add_turn(record, response)
         if response.stop_reason == "refusal":
             return record
         if response.stop_reason == "max_tokens":
             return record | {"error": "the reply stopped at max_tokens, so its tool calls could not be run"}
+        if not response.content:
+            # The API rejects an empty assistant message. Sending this reply back would fail with a bad request,
+            # which stops the whole run, so the question ends here.
+            return record | {"error": "empty reply"}
         messages.append({"role": "assistant", "content": response.content})
         calls = [block for block in response.content if block.type == "tool_use"]
         if not calls:
@@ -179,7 +195,7 @@ def run_agent(client, question: str, retriever: Retriever, effort: str = "low") 
                 continue
             return record | answer_fields(answer, returned)
         messages.append({"role": "user", "content": results})
-    return record | {"error": "turn limit"}
+    return record | {"stop_reason": None, "error": "turn limit"}
 
 
 def _create(client, messages: list[dict], effort: str):
@@ -191,7 +207,7 @@ def _create(client, messages: list[dict], effort: str):
                 model=MODEL,
                 max_tokens=MAX_TOKENS,
                 output_config={"effort": effort},
-                system=SYSTEM_PROMPT,
+                system=SYSTEM,
                 tools=TOOLS,
                 messages=messages,
                 cache_control={"type": "ephemeral"},
