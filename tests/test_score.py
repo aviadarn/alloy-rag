@@ -282,6 +282,24 @@ def test_the_reference_rows_have_no_hit_at_k_and_no_value_at_k(data_dir, retriev
     assert dev["accuracy"] == 1.0 and dev["gold_chunk_found_rate"] == 1.0
 
 
+def test_an_agent_run_is_scored_from_the_first_k_of_the_union_of_its_searches(data_dir):
+    # The agent's retrieved_chunk_ids is the union of its searches, in the order they first came back. The scorer
+    # needs no change for it: it reads the first k like the ranking of any other row.
+    agent_fields = {"search_queries": ["hardness", "HV annealed"], "n_searches": 2, "n_turns": 3}
+    lines = [
+        answer("q1", [DISTRACTOR_TEXT, GOLD_TEXT, GOLD_TABLE], 350.0, "HV", [GOLD_TABLE]) | agent_fields,
+        answer("q2", [GOLD_TEXT], 512.0, "MPa", [GOLD_TEXT]) | agent_fields,
+    ]
+    run_dir = make_run(data_dir, "agent", 10, lines, retriever="agent")
+    score(run_dir, data_dir)
+    scores = {line["qid"]: line for line in read_lines(run_dir / "scores.jsonl")}
+    assert (scores["q1"]["hit1"], scores["q1"]["hit5"], scores["q1"]["hit10"]) == (False, True, True)
+    assert scores["q2"]["hit1"] is True
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert (summary["retriever"], summary["closed_book"]) == ("agent", False)
+    assert summary["by_split"]["dev"]["accuracy"] == 1.0
+
+
 def test_an_oracle_run_warns_that_its_accuracy_covers_only_the_located_questions(data_dir, capsys):
     # The dev split has 2 answerable headline questions, q1 and q2. The oracle located only q1, and skipped q2 and
     # the unanswerable q3.

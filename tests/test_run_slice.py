@@ -6,12 +6,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+import alloy_rag.agent
 import alloy_rag.retrieval
 import alloy_rag.run_slice
 from alloy_rag.answer import Answer
 from alloy_rag.chunking import chunk_paper, chunk_paper_fixed, corpus_hash, load_corpus
 from alloy_rag.contextualize import body_sha
-from alloy_rag.run_slice import cost_summary, main, parse_args, run
+from alloy_rag.run_slice import cost_summary, format_summary, main, parse_args, run
 
 GOLD_A = """## Hardness of CoCrFeNiMo0.2 after annealing
 
@@ -717,3 +718,120 @@ def test_the_gold_value_never_reaches_the_prompt_on_the_run_path(data_dir):
     q2_prompt = next(p for p in prompts if "corrosion rate" in p)
     assert "gold_b::0000" in q2_prompt
     assert str(SECRET_GOLD) not in q2_prompt and "987.65" not in q2_prompt and "987" not in q2_prompt
+
+
+# --- the agent row (exploratory) ---
+
+
+class AgentMessages:
+    """Plays the agent: one search with the question's own words, then 350 HV citing gold_a::0001."""
+
+    def __init__(self):
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        usage = SimpleNamespace(
+            input_tokens=1000, output_tokens=100, cache_creation_input_tokens=500, cache_read_input_tokens=200
+        )
+        if len(kwargs["messages"]) == 1:
+            query = kwargs["messages"][0]["content"]
+            call = SimpleNamespace(type="tool_use", id="t1", name="search", input={"query": query})
+        else:
+            answer = {"value": 350.0, "unit": "HV", "cited_chunk_ids": ["gold_a::0001"], "not_found": False}
+            call = SimpleNamespace(type="tool_use", id="t2", name="submit_answer", input=answer)
+        return SimpleNamespace(model="claude-opus-5-5", stop_reason="tool_use", content=[call], usage=usage)
+
+
+class AgentClient:
+    def __init__(self):
+        self.messages = AgentMessages()
+
+
+def test_the_agent_row_without_llm_is_refused(data_dir, capsys):
+    with pytest.raises(SystemExit):
+        parse_args(args_for(data_dir, "--retriever", "agent"))
+    assert "--retriever agent needs --llm" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "extra, reason",
+    [
+        (["--chunking", "fixed"], "--retriever agent needs --chunking section"),
+        (["--contexts", "contexts.jsonl"], "--retriever agent does not take --contexts"),
+    ],
+)
+def test_the_agent_row_with_fixed_chunks_or_contexts_is_refused(data_dir, capsys, extra, reason):
+    with pytest.raises(SystemExit):
+        parse_args(args_for(data_dir, "--retriever", "agent", "--llm", *extra))
+    assert reason in capsys.readouterr().err
+
+
+def test_an_agent_run_writes_the_agent_fields_and_records_its_settings(data_dir, fake_encoder):
+    client = AgentClient()
+    summary = run(parse_args(args_for(data_dir, "--run-id", "agent", "--retriever", "agent", "--llm")), client)
+    run_dir = data_dir.parent / "runs" / "agent"
+
+    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    assert config["agent"] == {"max_searches": 5, "search_k": 5, "max_turns": 8}
+    assert config["args"]["retriever"] == "agent" and config["model"] == "claude-opus-5-5"
+
+    q1, q2 = read_lines(run_dir / "answers.jsonl")
+    assert q1["qid"] == "q1" and q1["paper_id"] == "gold_a"
+    # The search asked for 5 chunks, and the test corpus has 4, so the union holds all of them.
+    assert sorted(q1["retrieved_chunk_ids"]) == ALL_CHUNK_IDS
+    assert q1["search_queries"] == ["What is the Vickers hardness of CoCrFeNiMo0.2 after annealing at 700 °C for 72 h?"]
+    assert (q1["n_searches"], q1["n_turns"]) == (1, 2)
+    assert (q1["value"], q1["unit"], q1["cited_chunk_ids"], q1["error"]) == (350.0, "HV", ["gold_a::0001"], None)
+    assert "retrieved_scores" not in q1  # the scores of different searches cannot be compared
+    # gold_paper_chunks counts the first k (2) of the union, the same chunks the scorer's hit@k reads.
+    top_2 = q1["retrieved_chunk_ids"][:2]
+    assert q1["gold_paper_chunks"] == sum(chunk_id.startswith("gold_a::") for chunk_id in top_2)
+    assert q2["qid"] == "q2" and q2["n_searches"] == 1
+
+    cost = json.loads((run_dir / "cost.json").read_text(encoding="utf-8"))
+    # 2 questions, 2 turns each.
+    assert (cost["input_tokens"], cost["output_tokens"]) == (4000, 400)
+    assert (cost["cache_creation_input_tokens"], cost["cache_read_input_tokens"]) == (2000, 800)
+    assert len(client.messages.calls) == 4
+    assert [row["qid"] for row in read_lines(run_dir / "timing.jsonl")] == ["q1", "q2"]
+    assert summary["mean_searches"] == 1.0
+
+
+def test_the_agent_searches_with_the_plain_hybrid_retriever(data_dir, monkeypatch):
+    seen = []
+    real = alloy_rag.run_slice.make_retriever
+
+    def spy(name, chunks, **options):
+        seen.append((name, options["dense_weight"]))
+        return real("bm25", chunks, cache_dir=None)
+
+    monkeypatch.setattr(alloy_rag.run_slice, "make_retriever", spy)
+    run(parse_args(args_for(data_dir, "--run-id", "agent-spied", "--retriever", "agent", "--llm")), AgentClient())
+    assert seen == [("hybrid", 1.0)]
+
+
+def test_a_rerun_with_other_agent_settings_is_refused(data_dir, fake_encoder, monkeypatch):
+    base = args_for(data_dir, "--run-id", "agent-guard", "--retriever", "agent", "--llm")
+    run(parse_args(base + ["--limit", "1"]), AgentClient())
+    monkeypatch.setattr(alloy_rag.agent, "MAX_SEARCHES", 3)
+    with pytest.raises(SystemExit, match="agent settings"):
+        run(parse_args(base), AgentClient())
+
+
+def test_other_rows_record_no_agent_settings(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "no-agent")))
+    config = json.loads((data_dir.parent / "runs" / "no-agent" / "config.json").read_text(encoding="utf-8"))
+    assert config["agent"] is None
+
+
+def test_the_agent_code_is_one_of_the_modules_that_change_answers():
+    assert "agent.py" in alloy_rag.run_slice.CODE_FILES_THAT_CHANGE_ANSWERS
+
+
+def test_the_summary_of_an_agent_run_gives_the_searches_per_question(data_dir, fake_encoder):
+    args = parse_args(args_for(data_dir, "--run-id", "agent-printed", "--retriever", "agent", "--llm"))
+    summary = run(args, AgentClient())
+    assert "searches per question: 1.00 on average" in format_summary(summary, args)
+    plain = parse_args(args_for(data_dir, "--run-id", "plain-printed"))
+    assert "searches per question" not in format_summary(run(plain), plain)
