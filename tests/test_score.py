@@ -283,19 +283,26 @@ def test_the_reference_rows_have_no_hit_at_k_and_no_value_at_k(data_dir, retriev
 
 
 def test_an_oracle_run_warns_that_its_accuracy_covers_only_the_located_questions(data_dir, capsys):
-    lines = [answer("q1", [GOLD_TABLE], 350.0, "HV", [GOLD_TABLE]), answer("q2", [GOLD_TEXT], 512.0, "MPa")]
-    run_dir = make_run(data_dir, "oracle", 10, lines, retriever="oracle")
-    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
-    (run_dir / "config.json").write_text(json.dumps(config | {"oracle_skipped": 1}), encoding="utf-8")
+    # The dev split has 2 answerable headline questions, q1 and q2. The oracle located only q1, and skipped q2 and
+    # the unanswerable q3.
+    run_dir = make_run(
+        data_dir, "oracle", 10, [answer("q1", [GOLD_TABLE], 350.0, "HV", [GOLD_TABLE])], retriever="oracle"
+    )
+    skipped = [{"qid": "q2", "reason": "no located gold chunk"}, {"qid": "q3", "reason": "no located gold chunk"}]
+    (run_dir / "skipped.jsonl").write_text("".join(json.dumps(row) + "\n" for row in skipped), encoding="utf-8")
     score(run_dir, data_dir)
 
-    warning = (
-        "oracle accuracy covers 2 located questions, not all answerable (skipped: 1, listed in skipped.jsonl); "
-        "compare with --paired"
-    )
+    warning = "oracle accuracy covers 1 of 2 answerable questions; 2 skipped (1 unanswerable); compare with --paired"
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["warnings"] == [warning]
     assert warning in capsys.readouterr().out
+
+    # Without the list of skipped questions, the warning still gives the denominator.
+    (run_dir / "skipped.jsonl").unlink()
+    score(run_dir, data_dir)
+    assert json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))["warnings"] == [
+        "oracle accuracy covers 1 of 2 answerable questions; compare with --paired"
+    ]
 
 
 def test_scoring_warns_when_the_corpus_differs_from_the_one_the_run_used(bm25_run, data_dir, capsys):
@@ -611,6 +618,30 @@ def test_aa_warns_when_the_two_runs_do_not_have_identical_configs(two_papers, ca
 
     main(["--aa", str(strong), str(other_k), "--data", str(two_papers)])
     assert "the A/A runs differ in k" in capsys.readouterr().out
+
+
+def set_contexts(run_dir: Path, path: str, sha256: str) -> None:
+    """Record in a run's config that it read the contexts file at path, whose hash is sha256."""
+    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    config["args"]["contexts"] = path
+    config["contexts"] = {"path": path, "sha256": sha256, "n_with_context": 3}
+    (run_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+
+def test_aa_warns_when_the_contexts_differ_but_not_when_only_their_path_differs(two_papers, capsys):
+    x = scored_run(two_papers, "ctx", strong_lines())
+    x2 = scored_run(two_papers, "ctx-again", strong_lines())
+    # The same file, copied to another folder for the second run.
+    set_contexts(x, "/one/contexts.jsonl", "aaaaaaaaaaaaaaaa")
+    set_contexts(x2, "/two/contexts.jsonl", "aaaaaaaaaaaaaaaa")
+    capsys.readouterr()
+    main(["--aa", str(x), str(x2), "--data", str(two_papers)])
+    assert "WARNING" not in capsys.readouterr().out
+
+    # Another contexts file: the gap is not pure noise.
+    set_contexts(x2, "/two/contexts.jsonl", "bbbbbbbbbbbbbbbb")
+    main(["--aa", str(x), str(x2), "--data", str(two_papers)])
+    assert "the A/A runs differ in contexts_sha256" in capsys.readouterr().out
 
 
 def test_aa_warns_when_one_folder_is_given_twice(two_papers, capsys):

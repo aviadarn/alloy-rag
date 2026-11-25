@@ -464,11 +464,17 @@ def test_the_oracle_lists_its_skipped_questions_and_counts_them_in_the_config(da
 # --- flag combinations that would measure nothing or mislead ---
 
 
-@pytest.mark.parametrize("retriever", ["oracle", "whole_paper"])
-def test_a_reference_row_with_fixed_chunks_is_refused(data_dir, capsys, retriever):
+@pytest.mark.parametrize(
+    "retriever, reason",
+    [
+        ("oracle", "fixed windows locate almost no table chunks"),
+        ("whole_paper", "the windows hold the same text, with their overlaps repeated"),
+    ],
+)
+def test_a_reference_row_with_fixed_chunks_is_refused(data_dir, capsys, retriever, reason):
     with pytest.raises(SystemExit):
         parse_args(args_for(data_dir, "--retriever", retriever, "--chunking", "fixed"))
-    assert f"--retriever {retriever} needs --chunking section" in capsys.readouterr().err
+    assert f"--retriever {retriever} needs --chunking section: {reason}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("retriever", ["bm25", "dense", "none", "oracle", "whole_paper"])
@@ -632,17 +638,17 @@ def test_a_rerun_with_another_contexts_file_is_refused(data_dir):
     contexts = full_contexts(data_dir)
     run(parse_args(args_for(data_dir, "--run-id", "ctx-guard", "--contexts", str(contexts))))
     full_contexts(data_dir, word="OTHER")  # the same path, with other contexts in it
-    with pytest.raises(SystemExit, match="contexts"):
+    with pytest.raises(SystemExit, match="exists with other contexts;"):
         run(parse_args(args_for(data_dir, "--run-id", "ctx-guard", "--contexts", str(contexts))))
 
 
 def test_adding_or_dropping_contexts_on_a_rerun_is_refused(data_dir):
     contexts = full_contexts(data_dir)
     run(parse_args(args_for(data_dir, "--run-id", "plain-first")))
-    with pytest.raises(SystemExit, match="contexts"):
+    with pytest.raises(SystemExit, match="exists with other contexts;"):
         run(parse_args(args_for(data_dir, "--run-id", "plain-first", "--contexts", str(contexts))))
     run(parse_args(args_for(data_dir, "--run-id", "ctx-first", "--contexts", str(contexts))))
-    with pytest.raises(SystemExit, match="contexts"):
+    with pytest.raises(SystemExit, match="exists with other contexts;"):
         run(parse_args(args_for(data_dir, "--run-id", "ctx-first")))
 
 

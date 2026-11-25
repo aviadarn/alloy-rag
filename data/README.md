@@ -328,8 +328,9 @@ chunked the way the run chunked it (`--chunking` in its `config.json`).
   whole-paper rows do not rank. The oracle's hit@k would be 100 % by construction, and the whole paper holds every
   value the paper writes. So both are null for these rows, as for the closed-book row. Read their accuracy instead.
 - **The oracle's denominator.** The oracle answers only the questions with a located gold chunk, so its accuracy
-  covers fewer questions than the other rows. The scorer prints a warning that says how many, and the number of
-  skipped questions from `config.json`. Compare the oracle with another row by `--paired`.
+  covers fewer questions than the other rows. The scorer prints a warning such as "oracle accuracy covers 99 of 111
+  answerable questions; 26 skipped (14 unanswerable)", from `questions.jsonl` and the run's `skipped.jsonl`.
+  Compare the oracle with another row by `--paired`.
 - **Gold chunks among fixed windows.** The gold chunks are located with the same rules for both chunkings. The
   table rule needs a chunk that starts with its caption (`Table 2.`), and a fixed window almost never does. So in a
   fixed-window run almost no table question has a located gold chunk, and its hit@k is over the quote and section
@@ -373,7 +374,8 @@ uv run python -m alloy_rag.score --paired runs/test-bm25 runs/test-hybrid --aa r
   - A verdict made without an A/A gap, because no A/A pair was given or its gap is missing for that metric, says
     "(no A/A gap)".
   - The A/A runs must be on the split of A and B, or the scorer stops. It warns when the two configs differ, and
-    when the A/A pair contains under 90 % of the questions that A and B share.
+    when the A/A pair contains under 90 % of the questions that A and B share. Contexts files are compared by their
+    hash, so the same file under another path is no difference.
 - `--paired` and `--aa` read the paper of each question from `--data`. `src/alloy_rag/bootstrap.py` explains the
   method in plain words.
 

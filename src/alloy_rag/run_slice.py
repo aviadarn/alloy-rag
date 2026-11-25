@@ -51,9 +51,10 @@ SETTINGS_THAT_CHANGE_ANSWERS = (
     "dense_weight",
 )
 # Only these modules decide what a question's answer line contains: the chunks, the retrievers, the gold chunk
-# locator (the oracle row's retriever), the tokenizer (and data/compositions.py, which the tokenizer uses), the prompt,
-# the code that reads and applies the contexts, and this file. The scorer, the unit code and the wording code run after the answers are saved. Editing them must not
-# block resuming a paid run, which would pay again. Paths are relative to src/alloy_rag.
+# locator (the oracle row's retriever), the tokenizer (and data/compositions.py, which the tokenizer uses), the
+# prompt, the code that reads and applies the contexts, and this file. The scorer, the unit code and the wording code
+# run after the answers are saved. Editing them must not block resuming a paid run, which would pay again. Paths are
+# relative to src/alloy_rag.
 CODE_FILES_THAT_CHANGE_ANSWERS = (
     "answer.py",
     "retrieval.py",
@@ -96,11 +97,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         # The contexts are keyed by section chunk id. Fixed windows reuse the same id format ("<paper>::0003"), so
         # the contexts would silently attach to the wrong windows.
         parser.error("--contexts needs --chunking section: the contexts belong to section chunks")
-    if args.retriever in ("oracle", "whole_paper") and args.chunking != "section":
+    if args.retriever == "oracle" and args.chunking != "section":
         # The gold chunks are located with section rules: a table chunk must start with its caption, which a window
-        # almost never does, so the oracle would skip almost every table question. The whole paper is the same text
-        # in either chunking, only with the window overlaps repeated.
-        parser.error(f"--retriever {args.retriever} needs --chunking section: it measures nothing new with windows")
+        # almost never does.
+        parser.error(
+            "--retriever oracle needs --chunking section: fixed windows locate almost no table chunks, "
+            "so the oracle would skip most table questions"
+        )
+    if args.retriever == "whole_paper" and args.chunking != "section":
+        parser.error(
+            "--retriever whole_paper needs --chunking section: the windows hold the same text, with their overlaps "
+            "repeated"
+        )
     if args.dense_weight != 1.0 and args.retriever not in ("hybrid", "hybrid_rerank"):
         # Only the hybrid fuses two lists (hybrid_rerank fuses them before it re-ranks), so the weight would do nothing.
         parser.error("--dense-weight goes with --retriever hybrid or hybrid_rerank: no other retriever fuses lists")

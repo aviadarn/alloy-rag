@@ -105,8 +105,9 @@ CI_NOTE_PAIRED = (
     f"95% intervals: paired paper-level bootstrap, B = {BOOTSTRAP_B}, seed {BOOTSTRAP_SEED}, drawing the same papers "
     "for both runs. Differences are in percentage points (pp)."
 )
-# The config.json args that may differ between the two runs of an A/A pair: the run's name and the folders.
-AA_FREE_ARGS = {"run_id", "runs_dir", "data", "cache_dir"}
+# The config.json args that may differ between the two runs of an A/A pair: the run's name, the folders, and the path
+# of the contexts file. The contexts are compared by the hash of the file instead, so a copy of it elsewhere is fine.
+AA_FREE_ARGS = {"run_id", "runs_dir", "data", "cache_dir", "contexts"}
 # The A/A pair should contain at least this share of the questions that A and B share, or its gaps may not fit them.
 AA_MIN_SHARED = 0.9
 # The primary metric. --paired describes leave-one-paper-out for it alone.
@@ -175,7 +176,7 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
         gold_chunk_ids = locate_gold_chunks(question, by_paper)
         scored.append(score_answer(question, line, chunks_by_id, gold_chunk_ids, run_k))
 
-    summary = run_summary(run_dir, config, scored, {qid: question["paper_id"] for qid, question in questions.items()})
+    summary = run_summary(run_dir, config, scored, questions)
     if config.get("data_sha256") != data_fingerprint(data_dir):
         summary["warnings"].append(f"the data files changed since run {summary['run']}: scores may not match it")
     corpus_warning = _corpus_warning(summary["run"], config.get("corpus", {}), chunks)
@@ -204,15 +205,16 @@ def _corpus_warning(run: str, run_corpus: dict, chunks: list) -> str | None:
     return None
 
 
-def run_summary(run_dir: Path, config: dict, scored: list[dict], paper_of: dict[str, str]) -> dict:
+def run_summary(run_dir: Path, config: dict, scored: list[dict], questions: dict[str, dict]) -> dict:
     """The summary.json of one run: what the run was, its metrics, their intervals, and any warnings.
 
     by_split holds the headline numbers. Spec §7.2: a value that only a plot shows can't be read by a text-only
     system, so figure-only questions are never in the headline. They get their own block, figure_only, by split.
     by_source_type keeps every question, so figure-only questions also show there as "figure".
     ci_paper and ci_question hold the 95 % intervals of the headline metrics, from the headline rows only.
-    paper_of gives the paper of each qid, from questions.jsonl.
+    questions holds every question of questions.jsonl, by qid.
     """
+    paper_of = {qid: question["paper_id"] for qid, question in questions.items()}
     retriever = run_retriever(config)
     cost_path = run_dir / "cost.json"
     headline = [row for row in scored if not row["figure_only"]]
@@ -232,7 +234,7 @@ def run_summary(run_dir: Path, config: dict, scored: list[dict], paper_of: dict[
         "by_source_type": summarize_by_source_type(scored),
     }
     warning = closed_book_warning(summary)
-    summary["warnings"] = ([warning] if warning else []) + comparison_row_warnings(config, retriever, headline)
+    summary["warnings"] = ([warning] if warning else []) + comparison_row_warnings(run_dir, config, headline, questions)
     return summary
 
 
@@ -261,7 +263,7 @@ def closed_book_warning(summary: dict) -> str | None:
     return f"closed-book accuracy {accuracy:.1%} > {CLOSED_BOOK_GATE:.0%}: check memorization before trusting retrieval rows"
 
 
-def comparison_row_warnings(config: dict, retriever: str, headline: list[dict]) -> list[str]:
+def comparison_row_warnings(run_dir: Path, config: dict, headline: list[dict], questions: dict[str, dict]) -> list[str]:
     """Warnings for two comparison rows whose numbers do not cover the same questions as the other rows.
 
     The oracle answers only the questions with a located gold chunk, so its accuracy has a smaller denominator. In a
@@ -270,13 +272,8 @@ def comparison_row_warnings(config: dict, retriever: str, headline: list[dict]) 
     """
     answerable = [row for row in headline if row["answerable"]]
     warnings = []
-    if retriever == "oracle":
-        skipped = config.get("oracle_skipped")
-        note = "" if skipped is None else f" (skipped: {skipped}, listed in skipped.jsonl)"
-        warnings.append(
-            f"oracle accuracy covers {len(answerable)} located questions, not all answerable{note}; "
-            "compare with --paired"
-        )
+    if run_retriever(config) == "oracle":
+        warnings.append(oracle_warning(run_dir, config["args"]["split"], len(answerable), questions))
     if config["args"].get("chunking") == "fixed":
         located = sum(row["gold_chunk_found"] for row in answerable)
         warnings.append(
@@ -284,6 +281,27 @@ def comparison_row_warnings(config: dict, retriever: str, headline: list[dict]) 
             "questions; compare chunkings with value@10"
         )
     return warnings
+
+
+def oracle_warning(run_dir: Path, split: str, covered: int, questions: dict[str, dict]) -> str:
+    """How many answerable questions the oracle's accuracy covers, out of all those of its split.
+
+    The total counts the answerable, not figure-only questions of the split in questions.jsonl. skipped.jsonl, which
+    run_slice writes, gives how many questions were skipped and how many of those are unanswerable.
+    Example: "oracle accuracy covers 99 of 111 answerable questions; 26 skipped (14 unanswerable)".
+    """
+    total = sum(
+        1
+        for question in questions.values()
+        if question["split"] == split and question["answerable"] and not question["figure_only"]
+    )
+    warning = f"oracle accuracy covers {covered} of {total} answerable questions"
+    skipped_path = run_dir / "skipped.jsonl"
+    if skipped_path.exists():
+        skipped = [questions[line["qid"]] for line in _read_lines(skipped_path) if line["qid"] in questions]
+        unanswerable = sum(not question["answerable"] for question in skipped)
+        warning += f"; {len(skipped)} skipped ({unanswerable} unanswerable)"
+    return warning + "; compare with --paired"
 
 
 # --- Intervals, paired comparisons and the A/A noise floor (D19, D20) ---
@@ -473,15 +491,17 @@ def load_scored(run_dir: Path, paper_of: dict[str, str]) -> dict:
 def _aa_warning(x: dict, x2: dict) -> str | None:
     """A warning when the two runs of an A/A pair are not two runs of one config, so their gap is not pure noise.
 
-    The runs must differ only in AA_FREE_ARGS: the same run_slice args, model, data and answer code. One folder
-    given twice is no A/A pair at all: its gap is 0 by construction.
+    The runs must differ only in AA_FREE_ARGS: the same run_slice args, model, data, answer code and contexts file
+    hash. One folder given twice is no A/A pair at all: its gap is 0 by construction.
     """
     if x["dir"] == x2["dir"]:
         return f"the A/A runs are one folder, {x['dir']}: rerun the config to measure the noise"
 
     def fields(config: dict) -> dict:
-        args = {key: value for key, value in config["args"].items() if key not in AA_FREE_ARGS}
-        return args | {key: config.get(key) for key in ("model", "data_sha256", "code_sha256")}
+        compared = {key: value for key, value in config["args"].items() if key not in AA_FREE_ARGS}
+        compared |= {key: config.get(key) for key in ("model", "data_sha256", "code_sha256")}
+        compared["contexts_sha256"] = (config.get("contexts") or {}).get("sha256")
+        return compared
 
     fields_x, fields_x2 = fields(x["config"]), fields(x2["config"])
     differ = sorted(key for key in fields_x.keys() | fields_x2.keys() if fields_x.get(key) != fields_x2.get(key))
