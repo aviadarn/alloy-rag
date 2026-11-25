@@ -46,13 +46,15 @@ EXCERPT_WORDS = 25
 DEFAULT_EXAMPLES = 3
 # The two kinds of success. They are not failures, so no rule is asked about them.
 SUCCESS_TYPES = ("correct", "correct_abstention")
-# The paragraph under the title of errors.md: how the types are given, and the limits of the value check.
+# The paragraph under the title of errors.md: how the types are given, and what "holds the gold value" means.
 METHOD_NOTE = (
     "Each failed headline question gets exactly one type: the first rule below that matches it. A correct answer "
     'and a correct "not found" are successes. The types come from scores.jsonl and the retrieved chunks, with no '
-    'LLM. "Writes the gold value" is the scorer\'s value@k check, run on each retrieved chunk: a proxy that reads '
-    "numbers, so it can count the same number written for something else, and it misses a value written in "
-    "another unit."
+    'LLM. A retrieved chunk "holds the gold value" when it is a located gold chunk (found by the scorer from the '
+    "source pointer) and writes the gold value as a number, by the scorer's value@k check. When the scorer located "
+    "no gold chunk, any retrieved chunk of the gold paper that writes the number counts. The check reads numbers, so "
+    "it misses a value written in another unit. A non-gold chunk that writes the same number is only noted, as "
+    "value_elsewhere_in_retrieved in errors.json."
 )
 
 
@@ -84,7 +86,31 @@ class RunContext:
     def closed_book(self) -> bool:
         return self.retriever == "none"
 
-    def value_chunks(self, question: dict, answer_row: dict) -> list[str]:
+    def value_chunks(self, question: dict, answer_row: dict, score_row: dict) -> list[str]:
+        """The retrieved chunks, in rank order, that hold the gold value. Rules 3, 9 and 10 and their opposites read it.
+
+        When the scorer located gold chunks (score_row's gold_chunk_ids), only those count: a located gold chunk that
+        was retrieved and writes the gold value. Any other chunk that writes the same number is not counted, because
+        on dev every such chunk wrote the number for something else, such as "about 1,200 MPa" for a serration
+        stress when the gold value was a yield strength of 1200 MPa. value_elsewhere lists those chunks.
+        When the scorer located no gold chunk, there is nothing better to go by, so any retrieved chunk of the gold
+        paper that writes the value counts.
+        """
+        anywhere = self.value_chunks_anywhere(question, answer_row)
+        gold_ids = score_row["gold_chunk_ids"]
+        return [chunk_id for chunk_id in anywhere if chunk_id in gold_ids] if gold_ids else anywhere
+
+    def value_elsewhere(self, question: dict, answer_row: dict, score_row: dict) -> list[str]:
+        """Retrieved chunks of the gold paper that write the gold value but are not located gold chunks.
+
+        It is always empty when no gold chunk was located, because then every such chunk counts in value_chunks.
+        """
+        gold_ids = score_row["gold_chunk_ids"]
+        if not gold_ids:
+            return []
+        return [chunk_id for chunk_id in self.value_chunks_anywhere(question, answer_row) if chunk_id not in gold_ids]
+
+    def value_chunks_anywhere(self, question: dict, answer_row: dict) -> list[str]:
         """The retrieved chunks, in rank order, that come from the gold paper and write the gold value.
 
         This is the scorer's value@k check, run on each retrieved chunk alone, so it covers every chunk the run
@@ -127,13 +153,13 @@ def made_up_answer(question: dict, answer_row: dict, score_row: dict, ctx: RunCo
 
 
 def gave_up_answer_retrieved(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> bool:
-    """The model said "not found", but a retrieved chunk of the gold paper writes the gold value."""
-    return question["answerable"] and score_row["abstained"] and bool(ctx.value_chunks(question, answer_row))
+    """The model said "not found", but a retrieved chunk holds the gold value."""
+    return question["answerable"] and score_row["abstained"] and bool(ctx.value_chunks(question, answer_row, score_row))
 
 
 def gave_up_answer_not_retrieved(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> bool:
-    """The model said "not found", and no retrieved chunk of the gold paper writes the gold value."""
-    return question["answerable"] and score_row["abstained"] and not ctx.value_chunks(question, answer_row)
+    """The model said "not found", and no retrieved chunk holds the gold value."""
+    return question["answerable"] and score_row["abstained"] and not ctx.value_chunks(question, answer_row, score_row)
 
 
 def wrong_state(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> bool:
@@ -162,35 +188,39 @@ def near_miss(question: dict, answer_row: dict, score_row: dict, ctx: RunContext
 
 
 def table_cut(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> bool:
-    """Fixed windows only: the gold value is in a retrieved window that lacks the table's "Table N." caption line.
+    """Fixed windows only: a retrieved window holds the gold value, but lacks the table's "Table N." caption line.
 
-    When several retrieved windows write the value, all of them must lack the caption. If one of them holds the
+    When several retrieved windows hold the value, all of them must lack the caption. If one of them holds the
     caption, the cut did not hide which table the value is from, and the question goes on to read_wrong.
     """
     if ctx.chunking != "fixed" or question["source_type"] != "table":
         return False
     number = first_number(question["source"])
-    windows = ctx.value_chunks(question, answer_row)
+    windows = ctx.value_chunks(question, answer_row, score_row)
     if number is None or not windows:
         return False
     return not any(holds_caption(ctx.chunks_by_id[chunk_id].body, number) for chunk_id in windows)
 
 
 def read_wrong(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> bool:
-    """A retrieved chunk of the gold paper writes the gold value, but the answer is wrong."""
-    return question["answerable"] and bool(ctx.value_chunks(question, answer_row))
+    """A retrieved chunk holds the gold value, but the answer is wrong."""
+    return question["answerable"] and bool(ctx.value_chunks(question, answer_row, score_row))
 
 
 def search_missed_located(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> bool:
-    """No retrieved chunk writes the gold value, and the scorer located a gold chunk in the corpus."""
-    missed = question["answerable"] and not ctx.value_chunks(question, answer_row)
-    return missed and score_row["gold_chunk_found"]
+    """No retrieved chunk holds the gold value, and the scorer located a gold chunk in the corpus."""
+    missed = question["answerable"] and not ctx.value_chunks(question, answer_row, score_row)
+    return missed and score_row["gold_chunk_found"] and not ctx.closed_book
 
 
 def search_missed_unlocated(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> bool:
-    """No retrieved chunk writes the gold value, and the scorer could not locate a gold chunk."""
-    missed = question["answerable"] and not ctx.value_chunks(question, answer_row)
-    return missed and not score_row["gold_chunk_found"]
+    """No retrieved chunk holds the gold value, and the scorer located no gold chunk, or the run is closed-book.
+
+    A closed-book run retrieved nothing to locate the value in, so the brief puts all its search misses here, even
+    when the scorer can locate a gold chunk in the corpus.
+    """
+    missed = question["answerable"] and not ctx.value_chunks(question, answer_row, score_row)
+    return missed and (not score_row["gold_chunk_found"] or ctx.closed_book)
 
 
 def other(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> bool:
@@ -214,17 +244,17 @@ def why_made_up_answer(question: dict, answer_row: dict, score_row: dict, ctx: R
 
 
 def why_gave_up_answer_retrieved(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
-    holder = ctx.value_chunks(question, answer_row)[0]
+    holder = ctx.value_chunks(question, answer_row, score_row)[0]
     return (
         f"the gold value {show_number(question['gold_value'])} is in retrieved chunk {holder} "
-        f'(rank {rank(answer_row, holder)}), but the model answered "not found"{holder_note(holder, answer_row, score_row)}'
+        f'(rank {rank(answer_row, holder)}), but the model answered "not found"{holder_note(score_row)}'
     )
 
 
 def why_gave_up_answer_not_retrieved(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
     if ctx.closed_book:
         return 'a closed-book run shows the model no chunks, and the model answered "not found"'
-    return f'the model answered "not found", and {search_note(question, answer_row, score_row)}'
+    return f'the model answered "not found", and {search_note(question, answer_row, score_row, ctx)}'
 
 
 def why_wrong_state(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
@@ -255,7 +285,7 @@ def why_near_miss(question: dict, answer_row: dict, score_row: dict, ctx: RunCon
 
 
 def why_table_cut(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
-    window = ctx.value_chunks(question, answer_row)[0]
+    window = ctx.value_chunks(question, answer_row, score_row)[0]
     return (
         f"the gold value {show_number(question['gold_value'])} is in window {window} (rank {rank(answer_row, window)}), "
         f'which does not hold the "Table {first_number(question["source"])}." caption line, so it does not show '
@@ -264,38 +294,28 @@ def why_table_cut(question: dict, answer_row: dict, score_row: dict, ctx: RunCon
 
 
 def why_read_wrong(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
-    holder = ctx.value_chunks(question, answer_row)[0]
+    holder = ctx.value_chunks(question, answer_row, score_row)[0]
     return (
         f"the gold value {show_number(question['gold_value'])} is in retrieved chunk {holder} "
-        f"(rank {rank(answer_row, holder)}), but the model answered {show_answer(answer_row)}"
-        + holder_note(holder, answer_row, score_row)
+        f"(rank {rank(answer_row, holder)}), but the model answered {show_answer(answer_row)}" + holder_note(score_row)
     )
 
 
-def holder_note(holder: str, answer_row: dict, score_row: dict) -> str:
-    """A warning to add when the chunk that writes the gold value is not the located gold chunk.
+def holder_note(score_row: dict) -> str:
+    """A warning to add when no gold chunk was located, so the chunk that holds the value is only a weak match.
 
-    The value check reads numbers, so a "9" in another chunk of the gold paper counts, even when it is a time or a
-    sample number. When the scorer located a gold chunk and it is a different one, the reader should know.
-    Example: "; it is not the located gold chunk p::0014, which was not retrieved, so the number may stand for
-    something else". It is "" when the holder is a located gold chunk, or when no gold chunk was located.
+    With no located gold chunk, any chunk of the gold paper that writes the number counts, and that number may stand
+    for something else. With a located gold chunk, the holder is that chunk, and there is nothing to add.
     """
-    gold_ids = score_row["gold_chunk_ids"]
-    if not gold_ids or holder in gold_ids:
+    if score_row["gold_chunk_ids"]:
         return ""
-    retrieved = [chunk_id for chunk_id in gold_ids if chunk_id in answer_row["retrieved_chunk_ids"]]
-    if retrieved:
-        return f"; the located gold chunk {retrieved[0]} was retrieved too (rank {rank(answer_row, retrieved[0])})"
-    return (
-        f"; it is not the located gold chunk {show_ids(gold_ids)}, which was not retrieved, so the number may stand "
-        "for something else"
-    )
+    return "; no gold chunk was located, so this is any chunk of the gold paper that writes the number"
 
 
 def why_search_missed(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
     if ctx.closed_book:
         return f"a closed-book run shows the model no chunks; the model answered {show_answer(answer_row)}"
-    return f"the model answered {show_answer(answer_row)}, and {search_note(question, answer_row, score_row)}"
+    return f"the model answered {show_answer(answer_row)}, and {search_note(question, answer_row, score_row, ctx)}"
 
 
 def why_other(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
@@ -305,26 +325,40 @@ def why_other(question: dict, answer_row: dict, score_row: dict, ctx: RunContext
     )
 
 
-def search_note(question: dict, answer_row: dict, score_row: dict) -> str:
-    """Why no retrieved chunk writes the gold value: was a gold chunk located, and was it retrieved?
+def search_note(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
+    """Why no retrieved chunk holds the gold value: was a gold chunk located, and was it retrieved?
 
-    Example: "no retrieved chunk writes the gold value 17; the located gold chunk p::0014 is not in the top 10".
+    Example: "no retrieved chunk holds the gold value 17; the located gold chunk p::0014 is not in the top 10".
     A gold chunk can be retrieved and still not write the value as a number, for example when the paper writes it
-    in another unit. The note says so, because then the search did not really miss.
+    in another unit. The note says so, because then the search did not really miss. When a retrieved chunk that is
+    not a located gold chunk writes the same number, the note says that too, so the weak match stays visible.
     """
     gold = show_number(question["gold_value"])
     retrieved = answer_row["retrieved_chunk_ids"]
     gold_ids = score_row["gold_chunk_ids"]
     found = [chunk_id for chunk_id in gold_ids if chunk_id in retrieved]
-    note = f"no retrieved chunk writes the gold value {gold}"
     if not gold_ids:
-        return f'{note}; the scorer could not locate a gold chunk (source type "{question["source_type"]}")'
-    if found:
-        return (
-            f"{note} as a number, though the located gold chunk {found[0]} was retrieved "
+        note = (
+            f"no retrieved chunk writes the gold value {gold}; the scorer could not locate a gold chunk "
+            f'(source type "{question["source_type"]}")'
+        )
+    elif found:
+        note = (
+            f"no located gold chunk writes the gold value {gold} as a number, though {found[0]} was retrieved "
             f"(rank {rank(answer_row, found[0])})"
         )
-    return f"{note}; the located gold chunk {show_ids(gold_ids)} is not in the top {len(retrieved)}"
+    else:
+        note = (
+            f"no retrieved chunk holds the gold value {gold}; the located gold chunk {show_ids(gold_ids)} is not "
+            f"in the top {len(retrieved)}"
+        )
+    elsewhere = ctx.value_elsewhere(question, answer_row, score_row)
+    if elsewhere:
+        note += (
+            f"; retrieved chunk {elsewhere[0]} (rank {rank(answer_row, elsewhere[0])}) writes the same number, but it "
+            "is not a located gold chunk"
+        )
+    return note
 
 
 # --- The ordered list ---
@@ -510,10 +544,17 @@ def excerpt(body: str, question: dict, max_words: int = EXCERPT_WORDS) -> str:
     Example: in the table chunk of "| as cast | 300 |" and "| annealed | 350 |", the excerpt for 350 is
     "…| annealed | 350 |".
     """
+    return excerpt_at(body, gold_position(body, question), max_words)
+
+
+def excerpt_at(body: str, position: int | None, max_words: int = EXCERPT_WORDS) -> str:
+    """At most max_words words of a chunk around a place in it, or from its start when the place is None.
+
+    When the place is in a table row, the excerpt keeps to that row.
+    """
     words = _words(body)
     if not words:
         return ""
-    position = gold_position(body, question)
     if position is None:
         pool, first = words, 0
     else:
@@ -555,15 +596,33 @@ def gold_position(body: str, question: dict) -> int | None:
     gold = question.get("gold_value")
     if gold is None:
         return None
-    blanked = LABEL.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), body)
-    numbers = [(match.start(), _read_number(match)) for match in WRITTEN_NUMBER.finditer(blanked)]
+    numbers = _numbers_with_places(body)
     exact = [start for start, number in numbers if number == abs(gold)]
     close = [start for start, number in numbers if is_match(number, abs(gold), question["qualifier"])]
     return (exact or close or [None])[0]
 
 
-def _read_number(match: re.Match) -> float:
-    """The value of one WRITTEN_NUMBER match. The same reading as scoring._numbers_in, which is private."""
+def answer_position(body: str, value: float | None) -> int | None:
+    """Where the answer's value is first written in the text, exactly as answered, or None.
+
+    This is the scorer's citation check: the number must equal the value, sign ignored, before any unit conversion.
+    """
+    if value is None:
+        return None
+    return next((start for start, number in _numbers_with_places(body) if number == abs(value)), None)
+
+
+def _numbers_with_places(body: str) -> list[tuple[int, float]]:
+    """Each number in the text, read as the scorer reads it, with where it starts. Label numbers are blanked."""
+    blanked = LABEL.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), body)
+    return [(match.start(), read_number(match)) for match in WRITTEN_NUMBER.finditer(blanked)]
+
+
+def read_number(match: re.Match) -> float:
+    """The value of one WRITTEN_NUMBER match: the same reading as scoring._numbers_in, which is private.
+
+    A test checks that score_answer's citation check agrees with it on several ways of writing a number.
+    """
     if match["mantissa"]:
         return float(f"{match['mantissa']}e{match['power'].replace('−', '-')}")
     return float((match["e_form"] or match["grouped"] or match["plain"]).replace(",", ""))
@@ -581,6 +640,8 @@ class Row:
     score: dict
     type: str
     why: str | None
+    # Failures only: a retrieved chunk that is not a located gold chunk writes the gold value (value_elsewhere).
+    value_elsewhere: bool = False
 
     @property
     def qid(self) -> str:
@@ -653,7 +714,9 @@ def analyse(run_dir: Path, data_dir: Path) -> RunErrors:
             continue
         question, answer_row = questions[score_row["qid"]], answers[score_row["qid"]]
         kind = classify(question, answer_row, score_row, ctx)
-        rows.append(Row(question, answer_row, score_row, kind, explain(kind, question, answer_row, score_row, ctx)))
+        why = explain(kind, question, answer_row, score_row, ctx)
+        elsewhere = kind not in SUCCESS_TYPES and bool(ctx.value_elsewhere(question, answer_row, score_row))
+        rows.append(Row(question, answer_row, score_row, kind, why, elsewhere))
     name = run_dir.name
     warnings = _run_warnings(name, config, data_dir, chunks, scores)
     return RunErrors(name, config, ctx, rows, warnings)
@@ -728,7 +791,9 @@ def _by_source_type(rows: list[Row]) -> dict[str, dict[str, int]]:
 
 def _entry(row: Row) -> dict:
     entry = {"type": row.type, "source_type": row.source_type}
-    return entry | ({"why": row.why} if row.failed else {})
+    if row.failed:
+        entry |= {"why": row.why, "value_elsewhere_in_retrieved": row.value_elsewhere}
+    return entry
 
 
 # --- errors.md ---
@@ -783,8 +848,9 @@ def _closed_book_note() -> str:
     return (
         f"**Closed-book run.** Nothing was retrieved, so the rules that need the gold value in a retrieved chunk "
         f'({rules}) cannot apply. A "not found" is gave_up_answer_not_retrieved, and a wrong value that no earlier '
-        "rule explains is search_missed_located or search_missed_unlocated, split by whether the scorer can locate "
-        "a gold chunk in the corpus (not by anything this run retrieved)."
+        "rule explains is search_missed_unlocated: the run retrieved nothing to locate the value in, even where the "
+        "scorer can locate a gold chunk in the corpus. The excerpts still show the located gold chunk, marked "
+        '"not retrieved".'
     )
 
 
@@ -842,7 +908,7 @@ def _example(row: Row, ctx: RunContext) -> list[str]:
             lines.append(f"- Sibling it matched: {_show_sibling(question, sibling)}")
     lines += [
         f"- Cited chunks: {show_ids(answer_row['cited_chunk_ids'])}",
-        _excerpt_line(row, ctx),
+        excerpt_line(question, answer_row, row.score, ctx),
         f"- Why: {row.why}.",
     ]
     return lines
@@ -879,22 +945,55 @@ def _show_sibling(question: dict, sibling: dict) -> str:
     return f'{value}, with "{theirs}" where the question has "{ours}"'
 
 
-def _excerpt_line(row: Row, ctx: RunContext) -> str:
-    """The excerpt from the most useful retrieved chunk: the first one that writes the gold value, else the top one."""
-    holders = ctx.value_chunks(row.question, row.answer)
-    retrieved = row.answer["retrieved_chunk_ids"]
-    if holders:
-        chunk_id, label = holders[0], "writes the gold value"
-    elif retrieved:
-        chunk_id, label = retrieved[0], "the top chunk; no retrieved chunk writes the gold value"
-    else:
-        return "- Excerpt: none, nothing was retrieved"
+def excerpt_line(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> str:
+    """The "- Excerpt" line of an example: which chunk it is from, why that chunk, where in it, and the words.
+
+    Example: '- Excerpt from p::0014 (first cited chunk, rank 4, around the answer value): "…| 700 °C | 560 ± 27 |…"'.
+    excerpt_source says which chunk. The excerpt centres on the answer value when it is from the cited chunk and
+    that chunk writes the value, else on the gold value, else it starts at the start of the chunk.
+    """
+    source = excerpt_source(question, answer_row, score_row, ctx)
+    if source is None:
+        return "- Excerpt: none, nothing was retrieved and no gold chunk was located"
+    chunk_id, label, answer_value = source
     chunk = ctx.chunks_by_id.get(chunk_id)
     if chunk is None:
         return f"- Excerpt: none, {chunk_id} is not in the corpus loaded now"
-    return (
-        f'- Excerpt from {chunk_id} (rank {rank(row.answer, chunk_id)}, {label}): "{excerpt(chunk.body, row.question)}"'
-    )
+    position, centre = answer_position(chunk.body, answer_value), "around the answer value"
+    if position is None:
+        position, centre = gold_position(chunk.body, question), "around the gold value"
+    if position is None:
+        centre = "from the start"
+    return f'- Excerpt from {chunk_id} ({label}, {centre}): "{excerpt_at(chunk.body, position)}"'
+
+
+def excerpt_source(question: dict, answer_row: dict, score_row: dict, ctx: RunContext) -> tuple | None:
+    """The chunk an example's excerpt comes from, its label, and the answer value to centre on (or None).
+
+    The choice is the same every time:
+    1. The model gave a value and cited chunks: the first cited chunk, which shows where the answer came from.
+    2. Else, when a gold chunk was located: a located gold chunk. That is the retrieved one that holds the gold value
+       if there is one, else the first located gold chunk that writes the value, else the first located gold chunk.
+       The label says whether it was retrieved, so a "not found" shows what the search missed.
+    3. Else, a retrieved chunk of the gold paper that writes the gold value (no gold chunk was located).
+    4. Else, the top retrieved chunk. 5. Else nothing: a closed-book run with no located gold chunk.
+    """
+    retrieved, cited = answer_row["retrieved_chunk_ids"], answer_row["cited_chunk_ids"]
+    if answer_row["value"] is not None and not score_row["abstained"] and cited:
+        where = f"rank {rank(answer_row, cited[0])}" if cited[0] in retrieved else "not retrieved"
+        return cited[0], f"first cited chunk, {where}", answer_row["value"]
+    holders = ctx.value_chunks(question, answer_row, score_row)
+    gold_ids = score_row["gold_chunk_ids"]
+    if gold_ids:
+        writers = [chunk_id for chunk_id in gold_ids if holds_gold_value(question, chunk_id, ctx.chunks_by_id)]
+        chunk_id = (holders or writers or gold_ids)[0]
+        where = f"retrieved at rank {rank(answer_row, chunk_id)}" if chunk_id in retrieved else "not retrieved"
+        return chunk_id, f"located gold chunk, {where}", None
+    if holders:
+        return holders[0], f"gold-paper chunk at rank {rank(answer_row, holders[0])}, no gold chunk was located", None
+    if retrieved:
+        return retrieved[0], "top retrieved chunk, no gold chunk was located", None
+    return None
 
 
 def _figure_only_section(rows: list[Row]) -> list[str]:

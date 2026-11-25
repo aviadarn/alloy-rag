@@ -5,12 +5,22 @@ from pathlib import Path
 
 import pytest
 
-from alloy_rag.chunking import chunk_paper, chunk_paper_fixed
-from alloy_rag.errors import RULES, RunContext, classify, excerpt, explain, main, pick_examples
+from alloy_rag.chunking import Chunk, chunk_paper, chunk_paper_fixed
+from alloy_rag.errors import (
+    RULES,
+    RunContext,
+    classify,
+    excerpt,
+    excerpt_line,
+    explain,
+    main,
+    pick_examples,
+    read_number,
+)
 from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
 from alloy_rag.run_slice import data_fingerprint
 from alloy_rag.score import main as score_main
-from alloy_rag.scoring import score_answer
+from alloy_rag.scoring import WRITTEN_NUMBER, score_answer
 
 GOLD_A = """## Annealing of CoCrFeNiMo0.2
 
@@ -101,6 +111,11 @@ NO_SOURCE = YIELD | {
     "source": "",
     "source_type": "none",
 }
+# The located gold chunk is the table, which does not write 72. The text chunk does ("for 72 h"), but there 72 is a
+# time, not a hardness: a number that only looks like the gold value.
+HOURS = HARDNESS | {"qid": "q6", "gold_value": 72.0, "sibling_values": []}
+# The yield strength with no source pointer: the scorer locates no gold chunk, though the text chunk writes 512.
+UNLOCATED_YIELD = YIELD | {"source": "", "source_type": "none"}
 # The table that fixed windows cut: row 20 holds the gold value 300 HV.
 CUT = HARDNESS | {
     "qid": "q7",
@@ -124,10 +139,10 @@ def answer(qid: str, retrieved: list[str], value=None, unit=None, cited=(), not_
     } | extra
 
 
-def explain_one(
+def scored(
     question: dict, answer_row: dict, chunking: str = "section", retriever: str = "bm25"
-) -> tuple[str, str | None]:
-    """The type of one answer and its "why", scored exactly as score.py scores it, against the run's own chunks."""
+) -> tuple[dict, RunContext]:
+    """The score row of one answer, scored exactly as score.py scores it, and the context of its run."""
     chunker = chunk_paper if chunking == "section" else chunk_paper_fixed
     chunks = [chunk for paper_id, markdown in PAPERS.items() for chunk in chunker(paper_id, markdown)]
     chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
@@ -135,9 +150,22 @@ def explain_one(
     run_k = 0 if retriever in ("none", "oracle", "whole_paper") else 10
     score_row = score_answer(question, answer_row, chunks_by_id, gold_chunk_ids, run_k)
     config = {"args": {"retriever": retriever, "chunking": chunking, "k": 0 if retriever == "none" else 10}}
-    ctx = RunContext(config, chunks_by_id)
+    return score_row, RunContext(config, chunks_by_id)
+
+
+def explain_one(
+    question: dict, answer_row: dict, chunking: str = "section", retriever: str = "bm25"
+) -> tuple[str, str | None]:
+    """The type of one answer and its "why"."""
+    score_row, ctx = scored(question, answer_row, chunking, retriever)
     kind = classify(question, answer_row, score_row, ctx)
     return kind, explain(kind, question, answer_row, score_row, ctx)
+
+
+def excerpt_of(question: dict, answer_row: dict, retriever: str = "bm25") -> str:
+    """The "- Excerpt" line that errors.md prints for one answer."""
+    score_row, ctx = scored(question, answer_row, retriever=retriever)
+    return excerpt_line(question, answer_row, score_row, ctx)
 
 
 def classify_one(question: dict, answer_row: dict, chunking: str = "section", retriever: str = "bm25") -> str:
@@ -270,21 +298,32 @@ def test_a_closed_book_run_never_has_the_value_in_its_chunks():
     assert classify_one(HARDNESS, closed, retriever="none") == "gave_up_answer_not_retrieved"
     wrong = answer("q5", [], 700.0, "MPa")
     assert classify_one(NO_SOURCE, wrong, retriever="none") == "search_missed_unlocated"
+    # The brief: a wrong closed-book answer that no earlier rule explains is search_missed_unlocated, even when the
+    # scorer can locate a gold chunk in the corpus (here the table). A closed-book run retrieved nothing to locate.
+    assert classify_one(HARDNESS, answer("q1", [], 200.0, "HV"), retriever="none") == "search_missed_unlocated"
+    # The earlier rules still come first.
+    assert classify_one(HARDNESS, answer("q1", [], 300.0, "HV"), retriever="none") == "wrong_state"
 
 
-def test_the_why_says_when_the_value_holder_is_not_the_located_gold_chunk():
-    # The gold value 72 is written in the text chunk ("for 72 h"), but the located gold chunk is the table. The
-    # value check is a proxy: the 72 there is a time, not a hardness. The why line must not hide that.
-    hours = HARDNESS | {"gold_value": 72.0, "sibling_values": []}
-    kind, why = explain_one(hours, answer("q1", [GOLD_TEXT], not_found=True))
-    assert kind == "gave_up_answer_retrieved"
-    assert f"not the located gold chunk {GOLD_TABLE}, which was not retrieved" in why
-    kind, why = explain_one(hours, answer("q1", [GOLD_TEXT, GOLD_TABLE], 1.0, "HV"))
-    assert kind == "read_wrong"
-    assert f"the located gold chunk {GOLD_TABLE} was retrieved too (rank 2)" in why
-    # When the value holder is the located gold chunk, the why line adds nothing.
+def test_a_number_in_a_chunk_that_is_not_the_located_gold_chunk_does_not_count_as_retrieved():
+    # Regression (review of 9be54a2): all 11 gave_up_answer_retrieved rows on dev were of this kind. The located
+    # gold chunk (the table) was not retrieved, and another chunk of the same paper wrote the same number.
+    kind, why = explain_one(HOURS, answer("q6", [GOLD_TEXT], not_found=True))
+    assert kind == "gave_up_answer_not_retrieved"
+    assert f"retrieved chunk {GOLD_TEXT} (rank 1) writes the same number, but it is not a located gold chunk" in why
+    # The same holds for a wrong value: not read_wrong, but a search miss.
+    assert classify_one(HOURS, answer("q6", [GOLD_TEXT], 1.0, "HV", [GOLD_TEXT])) == "search_missed_located"
+    # When the located gold chunk is retrieved and writes the value, it counts, and the why adds nothing.
     kind, why = explain_one(HARDNESS, answer("q1", [GOLD_TABLE], not_found=True))
+    assert kind == "gave_up_answer_retrieved"
     assert why == f'the gold value 350 is in retrieved chunk {GOLD_TABLE} (rank 1), but the model answered "not found"'
+
+
+def test_with_no_located_gold_chunk_any_retrieved_chunk_of_the_gold_paper_counts():
+    kind, why = explain_one(UNLOCATED_YIELD, answer("q2", [DISTRACTOR_TEXT, GOLD_TEXT], not_found=True))
+    assert kind == "gave_up_answer_retrieved"
+    assert why.endswith("no gold chunk was located, so this is any chunk of the gold paper that writes the number")
+    assert classify_one(UNLOCATED_YIELD, answer("q2", [GOLD_TEXT], 400.0, "MPa", [GOLD_TEXT])) == "read_wrong"
 
 
 def test_the_why_of_wrong_state_names_the_state_that_differs():
@@ -343,6 +382,72 @@ def test_an_excerpt_centres_on_the_exact_gold_value_before_a_value_within_the_to
     assert excerpt(table, HARDNESS | {"gold_value": 561.5}) == "| 600 °C | 561 |…"
 
 
+def test_read_number_reads_each_number_exactly_as_the_scorer_does():
+    # The citation check of score_answer is true only when the answered value equals a number it reads in the cited
+    # chunk, so each number read_number gives must pass it, down to the last bit of the float.
+    texts = {
+        "1,311": [1311.0],
+        "2.26 × 10-5": [2.26e-5],
+        "2.26 × 10−5": [2.26e-5],
+        "2.26×10^-5": [2.26e-5],
+        "2.26E-5": [2.26e-5],
+        "0.40 and 840 ± 27": [0.4, 840.0, 27.0],
+    }
+    for text, expected in texts.items():
+        chunk = Chunk("p::0000", "p", "s", "text", "", text)
+        numbers = [read_number(match) for match in WRITTEN_NUMBER.finditer(text)]
+        assert numbers == expected
+        for number in numbers:
+            row = score_answer(HARDNESS, answer("q1", [], number, "HV", ["p::0000"]), {"p::0000": chunk}, [])
+            assert row["citation_ok"] is True, (text, number)
+
+
+def test_an_answer_with_a_value_is_excerpted_from_its_first_cited_chunk():
+    # The answer 300 is written in the cited table, so the excerpt centres on the answer.
+    line = excerpt_of(HARDNESS, answer("q1", [GOLD_TEXT, GOLD_TABLE], 300.0, "HV", [GOLD_TABLE, GOLD_TEXT]))
+    assert (
+        line
+        == f'- Excerpt from {GOLD_TABLE} (first cited chunk, rank 2, around the answer value): "…| as cast | 300 |…"'
+    )
+    # The answer 200 is not written there, so the excerpt centres on the gold value.
+    line = excerpt_of(HARDNESS, answer("q1", [GOLD_TABLE], 200.0, "HV", [GOLD_TABLE]))
+    assert (
+        line == f'- Excerpt from {GOLD_TABLE} (first cited chunk, rank 1, around the gold value): "…| annealed | 350 |"'
+    )
+    # A cited chunk of another paper is shown too: it is where the wrong answer came from.
+    line = excerpt_of(HARDNESS, answer("q1", [DISTRACTOR_TEXT], 160.0, "HV", [DISTRACTOR_TEXT]))
+    assert line == (
+        f"- Excerpt from {DISTRACTOR_TEXT} (first cited chunk, rank 1, around the answer value): "
+        '"The laser-clad CoCrFeNi coating reached 160 HV."'
+    )
+
+
+def test_a_not_found_answer_is_excerpted_from_the_located_gold_chunk():
+    line = excerpt_of(HARDNESS, answer("q1", [DISTRACTOR_TEXT], not_found=True))
+    assert line == (
+        f'- Excerpt from {GOLD_TABLE} (located gold chunk, not retrieved, around the gold value): "…| annealed | 350 |"'
+    )
+    line = excerpt_of(HARDNESS, answer("q1", [DISTRACTOR_TEXT, GOLD_TABLE], not_found=True))
+    assert line.startswith(f"- Excerpt from {GOLD_TABLE} (located gold chunk, retrieved at rank 2, around the gold")
+    # An answer with no citation, as in a closed-book run, gets the same excerpt.
+    line = excerpt_of(HARDNESS, answer("q1", [], 200.0, "HV"), retriever="none")
+    assert line.startswith(f"- Excerpt from {GOLD_TABLE} (located gold chunk, not retrieved, around the gold value)")
+
+
+def test_with_no_located_gold_chunk_the_excerpt_is_the_value_chunk_or_else_the_top_chunk():
+    line = excerpt_of(UNLOCATED_YIELD, answer("q2", [DISTRACTOR_TEXT, GOLD_TEXT], not_found=True))
+    assert line.startswith(
+        f"- Excerpt from {GOLD_TEXT} (gold-paper chunk at rank 2, no gold chunk was located, around the gold value)"
+    )
+    line = excerpt_of(NO_SOURCE, answer("q5", [GOLD_TEXT], not_found=True))
+    assert line.startswith(
+        f'- Excerpt from {GOLD_TEXT} (top retrieved chunk, no gold chunk was located, from the start): "CoCrFeNiMo0.2'
+    )
+    assert excerpt_of(NO_SOURCE, answer("q5", [], not_found=True), retriever="none") == (
+        "- Excerpt: none, nothing was retrieved and no gold chunk was located"
+    )
+
+
 def test_an_excerpt_without_the_gold_value_is_the_start_of_the_chunk():
     words = " ".join(f"word{i}" for i in range(40))
     assert excerpt(words, SWAPPED) == " ".join(f"word{i}" for i in range(25)) + "…"
@@ -359,7 +464,7 @@ def data_dir(tmp_path: Path) -> Path:
     (data / "papers" / "distractors").mkdir(parents=True)
     (data / "papers" / "gold" / "gold_a.md").write_text(GOLD_A, encoding="utf-8")
     (data / "papers" / "distractors" / "dist_x.md").write_text(DISTRACTOR, encoding="utf-8")
-    questions = [HARDNESS, YIELD, SWAPPED, FROM_A_PLOT, NO_SOURCE, *MANY_QUESTIONS]
+    questions = [HARDNESS, YIELD, SWAPPED, FROM_A_PLOT, NO_SOURCE, HOURS, *MANY_QUESTIONS]
     (data / "questions.jsonl").write_text("".join(json.dumps(q) + "\n" for q in questions), encoding="utf-8")
     return data
 
@@ -517,6 +622,17 @@ def test_a_closed_book_report_says_the_value_rules_cannot_apply(data_dir):
     assert report["questions"]["q1"]["type"] == "wrong_state"
     assert "Closed-book run" in markdown and "cannot apply" in markdown
     assert markdown.splitlines()[0] == "# Errors of closed: closed book (no retrieval), claude-opus-5-5"
+
+
+def test_a_failure_records_when_a_non_gold_chunk_writes_the_same_number(data_dir):
+    lines = [answer("q6", [GOLD_TEXT], not_found=True), answer("q5", [GOLD_TEXT], not_found=True)]
+    report, _ = run_errors(make_run(data_dir, "elsewhere", lines), data_dir)
+    assert report["questions"]["q6"] == report["questions"]["q6"] | {
+        "type": "gave_up_answer_not_retrieved",
+        "value_elsewhere_in_retrieved": True,
+    }
+    # q5 has no located gold chunk, so "elsewhere" has no meaning for it.
+    assert report["questions"]["q5"]["value_elsewhere_in_retrieved"] is False
 
 
 def test_an_unscored_run_is_refused(data_dir, tmp_path):
