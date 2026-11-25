@@ -3,8 +3,9 @@
     uv run python -m alloy_rag.score --run runs/<run_id> --data data
     uv run python -m alloy_rag.score --compare runs/a runs/b ...
 
---run reads the run's config.json, answers.jsonl and cost.json, the corpus and data/questions.jsonl. It writes
-scores.jsonl (one line per question) and summary.json into the run folder, and prints the run's table.
+--run reads the run's config.json, answers.jsonl and cost.json, the corpus (chunked as the run chunked it) and
+data/questions.jsonl. It writes scores.jsonl (one line per question) and summary.json into the run folder, and
+prints the run's table.
 --compare reads the summary.json of each run and prints one row per run.
 
 D12: a closed-book run (no retriever, or k = 0) that is right on more than 15 % of the answerable dev questions
@@ -13,10 +14,10 @@ prints a loud warning. The model may have memorized these papers, and then the r
 
 import argparse
 import json
-from collections import defaultdict
 from pathlib import Path
 
-from alloy_rag.chunking import Chunk, load_corpus
+from alloy_rag.chunking import load_corpus
+from alloy_rag.gold_chunks import chunks_by_paper
 
 # The hash of questions.jsonl and the papers that run_slice records in config.json, to check a run's data.
 from alloy_rag.run_slice import data_fingerprint
@@ -84,15 +85,17 @@ def score_run(run_dir: Path, data_dir: Path) -> dict:
     if missing:
         raise SystemExit(f"{data_dir / 'questions.jsonl'} has no question {', '.join(missing)}; is it the run's data?")
 
-    chunks = load_corpus(data_dir)
+    # The run's own chunks: a fixed-window run numbers its windows like section chunks, so the wrong corpus would
+    # still give valid-looking ids. Runs made before --chunking existed all used section chunks.
+    chunks = load_corpus(data_dir, config["args"].get("chunking", "section"))
     chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
-    chunks_by_paper = _by_paper(chunks)
+    by_paper = chunks_by_paper(chunks)
     # A closed-book run retrieves nothing, so none of its hit@k can be measured.
     run_k = 0 if run_retriever(config) == "none" else config["args"]["k"]
     scored = []
     for line in answers:
         question = questions[line["qid"]]
-        gold_chunk_ids = locate_gold_chunks(question, chunks_by_paper)
+        gold_chunk_ids = locate_gold_chunks(question, by_paper)
         scored.append(score_answer(question, line, chunks_by_id, gold_chunk_ids, run_k))
 
     summary = run_summary(run_dir, config, scored)
@@ -214,14 +217,6 @@ def _loud(warnings: list[str]) -> list[str]:
 
 
 # --- Files ---
-
-
-def _by_paper(chunks: list[Chunk]) -> dict[str, list[Chunk]]:
-    """Each paper's chunks. load_corpus sorts them by chunk_id, so each list is in document order."""
-    by_paper: dict[str, list[Chunk]] = defaultdict(list)
-    for chunk in chunks:
-        by_paper[chunk.paper_id].append(chunk)
-    return by_paper
 
 
 def _load_summary(run_dir: Path) -> dict:

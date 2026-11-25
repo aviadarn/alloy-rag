@@ -1,8 +1,11 @@
 """Retrievers find the chunks most likely to hold an answer.
 
 BM25 is the keyword baseline. DenseRetriever searches by meaning with an embedding model, HybridRetriever merges
-BM25 and dense with reciprocal rank fusion, and RerankRetriever re-scores the hybrid's best chunks with a
-cross-encoder. NullRetriever finds nothing, for the closed-book row. make_retriever builds any of them by name.
+BM25 and dense with (weighted) reciprocal rank fusion, and RerankRetriever re-scores the hybrid's best chunks with a
+cross-encoder. NullRetriever finds nothing, for the closed-book row.
+
+OracleRetriever and WholePaperRetriever are reference rows, not systems: they pick chunks from what is known about
+the question (see QuestionAwareRetriever). make_retriever builds any of them by name.
 """
 
 import hashlib
@@ -17,19 +20,36 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 
 from alloy_rag.chunking import Chunk
+from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
 from alloy_rag.tokenize import tokenize
 
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 RERANK_MODEL = "BAAI/bge-reranker-base"
 # BGE models were trained with this instruction in front of each query. Chunks get no prefix.
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
-RETRIEVER_NAMES = ("bm25", "dense", "hybrid", "hybrid_rerank", "none")
+RETRIEVER_NAMES = ("bm25", "dense", "hybrid", "hybrid_rerank", "none", "oracle", "whole_paper")
 
 
 @runtime_checkable
 class Retriever(Protocol):
     def search(self, query: str, k: int) -> list[tuple[Chunk, float]]:
         """Return up to k (chunk, score) pairs, best first."""
+        ...
+
+
+@runtime_checkable
+class QuestionAwareRetriever(Protocol):
+    """A reference row that picks chunks from what is known about the question, instead of searching with its text.
+
+    The oracle needs the question's gold paper and source pointer, and the whole-paper row needs its gold paper. A
+    real retriever must never see those fields. So the reference rows get their own method, search_for(question, k),
+    which takes the whole question record, and they have no search(query, k). run_slice gives the whole record only
+    to a retriever that has search_for, and every real retriever still gets the question text alone. The gold fields
+    cannot reach a real row by accident, and each call site shows which kind of row it runs.
+    """
+
+    def search_for(self, question: dict, k: int) -> list[tuple[Chunk, float]]:
+        """Return the (chunk, score) pairs picked for this question record."""
         ...
 
 
@@ -143,30 +163,40 @@ class DenseRetriever:
 
 
 class HybridRetriever:
-    """Merge several ranked lists with reciprocal rank fusion (RRF). Only ranks are used, never the raw scores.
+    """Merge several ranked lists with weighted reciprocal rank fusion (RRF). Only ranks are used, never raw scores.
 
     Each retriever returns its top `depth` chunks for the query. A chunk d then scores
 
-        RRF(d) = sum over the lists that contain d of  1 / (k_rrf + rank of d in that list)
+        RRF(d) = sum over the lists i that contain d of  w_i / (k_rrf + rank of d in list i)
 
-    where the rank starts at 1. A list that does not contain d adds nothing, so a chunk found by one retriever
-    still scores. k_rrf = 60 is the value from the original RRF paper (Cormack et al., 2009). It keeps one first
-    place from outweighing several good places. BM25 and dense scores are on different scales, and fusing ranks
-    avoids having to calibrate them against each other.
+    where the rank starts at 1 and w_i is the weight of list i (1 for every list unless weights are given, which is
+    plain RRF). A list that does not contain d adds nothing, so a chunk found by one retriever still scores.
+    k_rrf = 60 is the value from the original RRF paper (Cormack et al., 2009). It keeps one first place from
+    outweighing several good places. BM25 and dense scores are on different scales, and fusing ranks avoids having
+    to calibrate them against each other.
+
+    Why weights: with equal weights, a chunk that only one list finds scores at most 1/61, while a chunk that both
+    lists rank lower can beat it. On dev, dense alone found the e16020870 Table 3 chunk for 12 of 17 questions and
+    BM25 never did, so plain RRF lost it every time. A dense weight above 1 lets a strong dense-only find survive.
     """
 
-    def __init__(self, retrievers: list[Retriever], depth: int = 100, k_rrf: int = 60):
+    def __init__(
+        self, retrievers: list[Retriever], depth: int = 100, k_rrf: int = 60, weights: list[float] | None = None
+    ):
         self.retrievers = list(retrievers)
         self.depth = depth
         self.k_rrf = k_rrf
+        self.weights = [1.0] * len(self.retrievers) if weights is None else [float(w) for w in weights]
+        if len(self.weights) != len(self.retrievers):
+            raise ValueError(f"{len(self.retrievers)} retrievers and {len(self.weights)} weights; give one each")
 
     def search(self, query: str, k: int) -> list[tuple[Chunk, float]]:
         """The k chunks with the highest fused score, best first. Equal scores are ordered by chunk_id."""
         scores: dict[str, float] = defaultdict(float)
         chunks: dict[str, Chunk] = {}
-        for retriever in self.retrievers:
+        for retriever, weight in zip(self.retrievers, self.weights):
             for rank, (chunk, _score) in enumerate(retriever.search(query, self.depth), start=1):
-                scores[chunk.chunk_id] += 1 / (self.k_rrf + rank)
+                scores[chunk.chunk_id] += weight / (self.k_rrf + rank)
                 chunks[chunk.chunk_id] = chunk
         ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
         return [(chunks[chunk_id], scores[chunk_id]) for chunk_id in ranked[:k]]
@@ -210,22 +240,64 @@ class NullRetriever:
         return []
 
 
-def make_retriever(name: str, chunks: list[Chunk], *, cache_dir: Path | None, device: str = "cpu") -> Retriever:
+class OracleRetriever:
+    """The ceiling of the answer step: each question gets exactly its gold chunks. It is not a real system.
+
+    The gold chunks are located from the question's source pointer by locate_gold_chunks, the same function the
+    scorer uses. A question with no located gold chunk gets nothing, and run_slice skips it: every unanswerable
+    question, and an answerable one whose source matches no chunk. k is not applied, because a section source can
+    locate more than k chunks, and the ceiling should see all of them. Every chunk gets the score 1.
+    """
+
+    def __init__(self, chunks: list[Chunk]):
+        self.chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
+        self.chunks_by_paper = chunks_by_paper(chunks)
+
+    def search_for(self, question: dict, k: int) -> list[tuple[Chunk, float]]:
+        gold_ids = locate_gold_chunks(question, self.chunks_by_paper)
+        return [(self.chunks_by_id[chunk_id], 1.0) for chunk_id in gold_ids]
+
+
+class WholePaperRetriever:
+    """The whole-paper reference row (D17): each question gets every chunk of its own gold paper, in document order.
+
+    Retrieval cannot miss here, but the answer model has to find the value in a whole paper instead of in 10
+    chunks. k is not applied, and every chunk gets the score 1. The answer step caches the paper in the prompt, so
+    the later questions about the same paper read it from the cache, at $0.20 instead of $4 per million tokens.
+    """
+
+    def __init__(self, chunks: list[Chunk]):
+        self.chunks_by_paper = chunks_by_paper(chunks)
+
+    def search_for(self, question: dict, k: int) -> list[tuple[Chunk, float]]:
+        return [(chunk, 1.0) for chunk in self.chunks_by_paper.get(question["paper_id"], [])]
+
+
+def make_retriever(
+    name: str, chunks: list[Chunk], *, cache_dir: Path | None, device: str = "cpu", dense_weight: float = 1.0
+) -> Retriever | QuestionAwareRetriever:
     """Build the retriever called `name`, one of RETRIEVER_NAMES, over the chunks.
 
-    hybrid fuses BM25 and dense (top 100 of each, k_rrf = 60). hybrid_rerank re-ranks the hybrid's top 30.
-    cache_dir holds the chunk embeddings of the dense models.
+    hybrid fuses BM25 (weight 1) and dense (weight dense_weight), top 100 of each, k_rrf = 60. A dense_weight of 1
+    is plain RRF. hybrid_rerank re-ranks the hybrid's top 30. cache_dir holds the chunk embeddings of the dense
+    models. oracle and whole_paper are the reference rows, and they are QuestionAwareRetrievers.
     """
     if name == "bm25":
         return BM25Retriever(chunks)
     if name == "dense":
         return DenseRetriever(chunks, cache_dir=cache_dir, device=device)
     if name == "hybrid":
-        return HybridRetriever([BM25Retriever(chunks), DenseRetriever(chunks, cache_dir=cache_dir, device=device)])
+        dense = DenseRetriever(chunks, cache_dir=cache_dir, device=device)
+        return HybridRetriever([BM25Retriever(chunks), dense], weights=[1.0, dense_weight])
     if name == "hybrid_rerank":
-        return RerankRetriever(make_retriever("hybrid", chunks, cache_dir=cache_dir, device=device), device=device)
+        hybrid = make_retriever("hybrid", chunks, cache_dir=cache_dir, device=device, dense_weight=dense_weight)
+        return RerankRetriever(hybrid, device=device)
     if name == "none":
         return NullRetriever()
+    if name == "oracle":
+        return OracleRetriever(chunks)
+    if name == "whole_paper":
+        return WholePaperRetriever(chunks)
     raise ValueError(f"unknown retriever {name!r}; choose one of {', '.join(RETRIEVER_NAMES)}")
 
 

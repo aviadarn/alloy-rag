@@ -6,6 +6,7 @@ import pytest
 
 import alloy_rag.retrieval
 from alloy_rag.chunking import Chunk
+from alloy_rag.gold_chunks import locate_gold_chunks
 from alloy_rag.retrieval import (
     QUERY_PREFIX,
     RETRIEVER_NAMES,
@@ -13,8 +14,11 @@ from alloy_rag.retrieval import (
     DenseRetriever,
     HybridRetriever,
     NullRetriever,
+    OracleRetriever,
+    QuestionAwareRetriever,
     RerankRetriever,
     Retriever,
+    WholePaperRetriever,
     make_retriever,
     truncated_chunks,
 )
@@ -282,6 +286,54 @@ def test_rrf_ties_are_ordered_by_chunk_id_whatever_the_input_order():
     assert forward == backward
 
 
+def old_rrf(retrievers: list, query: str, k: int, depth: int = 100, k_rrf: int = 60) -> list[tuple[Chunk, float]]:
+    """HybridRetriever.search as it was before weights (commit eb806a0), kept here to pin the plain hybrid."""
+    scores: dict[str, float] = {}
+    chunks: dict[str, Chunk] = {}
+    for retriever in retrievers:
+        for rank, (found, _score) in enumerate(retriever.search(query, depth), start=1):
+            scores[found.chunk_id] = scores.get(found.chunk_id, 0.0) + 1 / (k_rrf + rank)
+            chunks[found.chunk_id] = found
+    ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
+    return [(chunks[chunk_id], scores[chunk_id]) for chunk_id in ranked[:k]]
+
+
+def test_weighted_rrf_scores_match_the_formula_worked_by_hand():
+    # List 1 (weight 1) ranks a, b. List 2 (weight 2) ranks d, b. With k_rrf = 60:
+    # a = 1/61        = 0.016393442622951  (in list 1 only)
+    # b = 1/62 + 2/62 = 0.048387096774194
+    # d = 2/61        = 0.032786885245902  (in list 2 only)
+    # With equal weights a and d would tie at 1/61, and a would come first by chunk_id. Weight 2 puts d ahead.
+    hybrid = HybridRetriever([FixedRetriever([A, B]), FixedRetriever([D, B])], weights=[1, 2])
+    results = hybrid.search("any", k=10)
+
+    assert [c.chunk_id for c, _ in results] == ["b::0000", "d::0000", "a::0000"]
+    expected = [0.048387096774194, 0.032786885245902, 0.016393442622951]
+    for (_, score), value in zip(results, expected):
+        assert score == pytest.approx(value, abs=1e-12)
+
+
+def test_weights_of_one_give_exactly_the_old_hybrid():
+    # A real BM25 and a fake dense retriever over the same chunks, so the two lists disagree on many ranks.
+    chunks = [chunk(f"p{n}::0000", f"alloy sample {n} hardness {n % 3}") for n in range(30)]
+    retrievers = [BM25Retriever(chunks), DenseRetriever(chunks, encoder=FakeEncoder())]
+    for query in ("alloy hardness 2", "sample 7", "hardness"):
+        expected = old_rrf(retrievers, query, k=20)
+        assert HybridRetriever(retrievers, weights=[1.0, 1.0]).search(query, k=20) == expected
+        assert HybridRetriever(retrievers).search(query, k=20) == expected  # no weights means 1 each
+
+
+def test_hybrid_needs_one_weight_per_retriever():
+    with pytest.raises(ValueError, match="2 retrievers and 1 weights"):
+        HybridRetriever([FixedRetriever([A]), FixedRetriever([B])], weights=[1.0])
+
+
+def test_make_retriever_gives_bm25_weight_1_and_dense_the_dense_weight(fake_models, tmp_path):
+    assert make_retriever("hybrid", NUMBERED, cache_dir=tmp_path).weights == [1.0, 1.0]
+    assert make_retriever("hybrid", NUMBERED, cache_dir=tmp_path, dense_weight=2.0).weights == [1.0, 2.0]
+    assert make_retriever("hybrid_rerank", NUMBERED, cache_dir=tmp_path, dense_weight=3.0).base.weights == [1.0, 3.0]
+
+
 # --- re-ranking ---
 
 
@@ -361,7 +413,7 @@ def test_make_retriever_builds_every_name(fake_models, tmp_path, name, kind, mod
 
 
 def test_every_retriever_name_is_covered():
-    assert RETRIEVER_NAMES == ("bm25", "dense", "hybrid", "hybrid_rerank", "none")
+    assert RETRIEVER_NAMES == ("bm25", "dense", "hybrid", "hybrid_rerank", "none", "oracle", "whole_paper")
 
 
 def test_hybrid_rerank_reranks_the_top_30_of_bm25_fused_with_dense(fake_models, tmp_path):
@@ -379,6 +431,72 @@ def test_make_retriever_refuses_an_unknown_name(tmp_path):
 
 def test_the_null_retriever_returns_nothing():
     assert NullRetriever().search("What is the hardness of CoCrFeNi?", k=10) == []
+
+
+# --- the reference rows: oracle and whole paper ---
+
+
+def paper_chunk(chunk_id: str, section: str, body: str, kind: str = "text") -> Chunk:
+    return Chunk(chunk_id, chunk_id.split("::")[0], section, kind, "", body)
+
+
+# Two papers, given out of order, as a retriever must not rely on the input order.
+GOLD_PAPER = [
+    paper_chunk("gold::0000", "1. Introduction", "Alloys are studied."),
+    paper_chunk("gold::0001", "3.1. Phases", "Table 2. Hardness.\n\n| Al0 | 121 |", kind="table"),
+    paper_chunk("gold::0002", "3.1. Phases", "The hardness rises with Al. Table 2 lists it."),
+    paper_chunk("gold::0003", "3.2. Strength", "The yield strength is 300 MPa."),
+]
+OTHER_PAPER = [paper_chunk("other::0000", "3.1. Phases", "Table 2. Hardness.\n\n| Al9 | 999 |", kind="table")]
+SHUFFLED = [GOLD_PAPER[2], OTHER_PAPER[0], GOLD_PAPER[0], GOLD_PAPER[3], GOLD_PAPER[1]]
+
+
+def gold_question(source_type: str, source: str) -> dict:
+    return {
+        "qid": "q1",
+        "paper_id": "gold",
+        "question": "What is the hardness?",
+        "source_type": source_type,
+        "source": source,
+    }
+
+
+def test_the_oracle_returns_exactly_the_located_gold_chunks():
+    oracle = OracleRetriever(SHUFFLED)
+    table = gold_question("table", "Table 2")
+    assert [c.chunk_id for c, _ in oracle.search_for(table, k=10)] == ["gold::0001"]
+    assert [c.chunk_id for c, _ in oracle.search_for(table, k=10)] == locate_gold_chunks(table, {"gold": GOLD_PAPER})
+
+
+def test_the_oracle_gives_every_located_chunk_even_beyond_k():
+    # A section source locates every chunk of section 3 and its subsections: three chunks here, though k is 1.
+    results = OracleRetriever(SHUFFLED).search_for(gold_question("section", "3. Results"), k=1)
+    assert [c.chunk_id for c, _ in results] == ["gold::0001", "gold::0002", "gold::0003"]
+
+
+def test_the_oracle_gives_nothing_when_no_gold_chunk_is_located():
+    oracle = OracleRetriever(SHUFFLED)
+    assert oracle.search_for(gold_question("", ""), k=10) == []  # an unanswerable question
+    assert oracle.search_for(gold_question("table", "Table 7"), k=10) == []  # a source that matches no chunk
+
+
+def test_the_whole_paper_row_returns_every_chunk_of_the_gold_paper_in_order():
+    results = WholePaperRetriever(SHUFFLED).search_for(gold_question("table", "Table 2"), k=2)
+    assert [c.chunk_id for c, _ in results] == ["gold::0000", "gold::0001", "gold::0002", "gold::0003"]
+
+
+def test_the_reference_rows_only_take_the_whole_question_never_the_text_alone():
+    # So run_slice cannot hand them a bare query, and a real retriever never sees the gold fields.
+    for reference in (OracleRetriever(SHUFFLED), WholePaperRetriever(SHUFFLED)):
+        assert isinstance(reference, QuestionAwareRetriever)
+        assert not isinstance(reference, Retriever)
+    assert not isinstance(BM25Retriever(SHUFFLED), QuestionAwareRetriever)
+
+
+@pytest.mark.parametrize("name, kind", [("oracle", OracleRetriever), ("whole_paper", WholePaperRetriever)])
+def test_make_retriever_builds_the_reference_rows_without_any_model(fake_models, tmp_path, name, kind):
+    assert isinstance(make_retriever(name, SHUFFLED, cache_dir=tmp_path), kind)
+    assert fake_models == []
 
 
 # --- the real embedding model (slow: run with `uv run pytest -m slow`) ---

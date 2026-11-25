@@ -9,7 +9,8 @@ import pytest
 import alloy_rag.retrieval
 import alloy_rag.run_slice
 from alloy_rag.answer import Answer
-from alloy_rag.run_slice import main, parse_args, run
+from alloy_rag.chunking import chunk_paper, chunk_paper_fixed
+from alloy_rag.run_slice import cost_summary, main, parse_args, run
 
 GOLD_A = """## Hardness of CoCrFeNiMo0.2 after annealing
 
@@ -35,8 +36,13 @@ TRUNCATED_BY_SHORT_ENCODER = 3
 SECRET_GOLD = 987.654
 
 
-def question(qid: str, paper_id: str, text: str, split: str = "dev", gold_value: float = 350.0) -> dict:
-    return {"qid": qid, "paper_id": paper_id, "question": text, "split": split, "gold_value": gold_value}
+def question(
+    qid: str, paper_id: str, text: str, split: str = "dev", gold_value: float = 350.0, source: str = ""
+) -> dict:
+    """A question record. The source pointer is only read by the oracle row: "Table 1", or "" for no source."""
+    source_type = "table" if source else ""
+    record = {"qid": qid, "paper_id": paper_id, "question": text, "split": split, "gold_value": gold_value}
+    return record | {"source": source, "source_type": source_type}
 
 
 @pytest.fixture
@@ -47,7 +53,12 @@ def data_dir(tmp_path: Path) -> Path:
     (data / "papers" / "gold" / "gold_a.md").write_text(GOLD_A, encoding="utf-8")
     (data / "papers" / "gold" / "gold_b.md").write_text(GOLD_B, encoding="utf-8")
     records = [
-        question("q1", "gold_a", "What is the Vickers hardness of CoCrFeNiMo0.2 after annealing at 700 °C for 72 h?"),
+        question(
+            "q1",
+            "gold_a",
+            "What is the Vickers hardness of CoCrFeNiMo0.2 after annealing at 700 °C for 72 h?",
+            source="Table 1",
+        ),
         question(
             "q2",
             "gold_b",
@@ -77,7 +88,9 @@ class FakeMessages:
     def parse(self, **kwargs):
         self.calls.append(kwargs)
         answer = Answer(value=350.0, unit="HV", cited_chunk_ids=["gold_a::0001"], not_found=False)
-        usage = SimpleNamespace(input_tokens=1000, output_tokens=100)
+        usage = SimpleNamespace(
+            input_tokens=1000, output_tokens=100, cache_creation_input_tokens=0, cache_read_input_tokens=0
+        )
         return SimpleNamespace(model="claude-opus-5-5", stop_reason="end_turn", parsed_output=answer, usage=usage)
 
 
@@ -145,7 +158,7 @@ def test_main_prints_a_short_summary(data_dir, capsys):
     assert "2 dev questions" in out
     assert "mean chunks from the gold paper in the top 2" in out
     assert "cost: $0.0000" in out
-    assert "retriever bm25: built in" in out and "s per query" in out
+    assert "retriever bm25, chunking section: built in" in out and "s per query" in out
 
 
 # --- resume ---
@@ -186,6 +199,25 @@ def test_a_rerun_with_another_retriever_is_refused(data_dir):
     run(parse_args(args_for(data_dir, "--run-id", "switch")))
     with pytest.raises(SystemExit, match="retriever"):
         run(parse_args(args_for(data_dir, "--run-id", "switch", "--retriever", "none")))
+
+
+@pytest.mark.parametrize(
+    "setting, first, second",
+    [
+        ("chunking", ["--chunking", "section"], ["--chunking", "fixed"]),
+        ("dense_weight", ["--dense-weight", "1"], ["--dense-weight", "2"]),
+        ("retriever", ["--retriever", "bm25"], ["--retriever", "oracle"]),
+        ("retriever", ["--retriever", "oracle"], ["--retriever", "whole_paper"]),
+    ],
+)
+def test_a_rerun_with_another_chunking_dense_weight_or_retriever_is_refused(data_dir, setting, first, second):
+    run(parse_args(args_for(data_dir, "--run-id", "guarded", *first)))
+    with pytest.raises(SystemExit, match=setting):
+        run(parse_args(args_for(data_dir, "--run-id", "guarded", *second)))
+
+
+def test_the_oracle_code_is_one_of_the_modules_that_change_answers():
+    assert "gold_chunks.py" in alloy_rag.run_slice.CODE_FILES_THAT_CHANGE_ANSWERS
 
 
 def test_a_rerun_after_a_code_change_is_refused(data_dir, monkeypatch):
@@ -317,7 +349,7 @@ def test_a_closed_book_dry_run_retrieves_nothing(data_dir):
 def test_a_closed_book_llm_run_gives_the_answer_step_no_chunks(data_dir, monkeypatch):
     seen = []
 
-    def spy(client, question, chunks, effort):
+    def spy(client, question, chunks, effort, cache_excerpts):
         seen.append(chunks)
         return {"value": None}
 
@@ -342,6 +374,108 @@ def test_the_default_cache_dir_is_inside_the_data_folder(data_dir, fake_encoder)
     assert len(list((data_dir / "cache" / "embeddings").glob("*.npy"))) == 1
 
 
+# --- the comparison rows: fixed chunks, weighted hybrid, oracle and whole paper ---
+
+
+def test_a_fixed_chunking_run_retrieves_fixed_windows(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "windows", "--chunking", "fixed")))
+    run_dir = data_dir.parent / "runs" / "windows"
+
+    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    assert config["args"]["chunking"] == "fixed"
+    # Each test paper is shorter than one window, so it is one fixed window, against two section chunks.
+    assert config["corpus"]["chunks"] == 2
+    assert len(chunk_paper_fixed("gold_a", GOLD_A)) == 1 and len(chunk_paper("gold_a", GOLD_A)) == 2
+    lines = read_lines(run_dir / "answers.jsonl")
+    assert lines[0]["retrieved_chunk_ids"][0] == "gold_a::0000"
+    assert {cid for line in lines for cid in line["retrieved_chunk_ids"]} <= {"gold_a::0000", "gold_b::0000"}
+
+
+def test_section_chunking_and_a_dense_weight_of_1_are_the_defaults(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "defaults")))
+    config = json.loads((data_dir.parent / "runs" / "defaults" / "config.json").read_text(encoding="utf-8"))
+    assert (config["args"]["chunking"], config["args"]["dense_weight"]) == ("section", 1.0)
+
+
+def test_the_dense_weight_is_passed_to_make_retriever(data_dir, monkeypatch):
+    seen = {}
+    real = alloy_rag.run_slice.make_retriever
+
+    def spy(name, chunks, **options):
+        seen.update(options)
+        return real("bm25", chunks, cache_dir=None)
+
+    monkeypatch.setattr(alloy_rag.run_slice, "make_retriever", spy)
+    run(parse_args(args_for(data_dir, "--run-id", "spied", "--retriever", "hybrid", "--dense-weight", "3")))
+    assert seen["dense_weight"] == 3.0
+
+
+def test_the_oracle_gives_each_question_exactly_its_gold_chunk(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "oracle", "--retriever", "oracle")))
+    lines = read_lines(data_dir.parent / "runs" / "oracle" / "answers.jsonl")
+    # q1's source is "Table 1", which locates the table chunk of gold_a. q2 has no source, so it is skipped.
+    assert [(line["qid"], line["retrieved_chunk_ids"]) for line in lines] == [("q1", ["gold_a::0001"])]
+
+
+def test_the_oracle_skips_a_question_with_no_gold_chunk_and_never_calls_the_model(data_dir, capsys):
+    client = FakeClient()
+    summary = run(parse_args(args_for(data_dir, "--run-id", "oracle-llm", "--retriever", "oracle", "--llm")), client)
+
+    assert len(client.messages.calls) == 1  # q1 only: q2 has no located gold chunk
+    assert "gold_a::0001" in client.messages.calls[0]["messages"][0]["content"]
+    assert [line["qid"] for line in read_lines(data_dir.parent / "runs" / "oracle-llm" / "answers.jsonl")] == ["q1"]
+    assert summary["skipped"] == 1 and summary["questions"] == 1
+
+    main(args_for(data_dir, "--run-id", "oracle-llm", "--retriever", "oracle", "--llm"))  # a resume: nothing to do
+    assert "skipped, with no located gold chunk: 1" in capsys.readouterr().out
+
+
+def test_other_rows_skip_nothing(data_dir):
+    assert run(parse_args(args_for(data_dir, "--run-id", "no-skip", "--retriever", "none")))["skipped"] == 0
+
+
+def interleaved_questions(data_dir: Path) -> None:
+    """Three dev questions whose papers alternate: b, a, b."""
+    records = [
+        question("q1", "gold_b", "What is the corrosion rate of Al0.5CoCrFeNi after casting, then cold rolling?"),
+        question("q2", "gold_a", "What is the Vickers hardness of CoCrFeNiMo0.2 after annealing at 700 °C?"),
+        question("q3", "gold_b", "What is the hardness of Al0.5CoCrFeNi after casting, then cold rolling?"),
+    ]
+    (data_dir / "questions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+def test_the_whole_paper_row_gives_every_chunk_of_the_gold_paper_in_order(data_dir):
+    interleaved_questions(data_dir)
+    run(parse_args(args_for(data_dir, "--run-id", "whole", "--retriever", "whole_paper")))
+    lines = read_lines(data_dir.parent / "runs" / "whole" / "answers.jsonl")
+    retrieved = {line["qid"]: line["retrieved_chunk_ids"] for line in lines}
+    assert retrieved == {
+        "q1": ["gold_b::0000", "gold_b::0001"],
+        "q2": ["gold_a::0000", "gold_a::0001"],
+        "q3": ["gold_b::0000", "gold_b::0001"],
+    }
+
+
+def test_the_whole_paper_row_answers_the_questions_of_one_paper_in_a_row_from_a_cached_paper(data_dir):
+    interleaved_questions(data_dir)
+    client = FakeClient()
+    run(parse_args(args_for(data_dir, "--run-id", "whole-llm", "--retriever", "whole_paper", "--llm")), client)
+
+    # Sorted by paper, so the paper stays in the cache: gold_a's q2 first, then gold_b's q1 and q3.
+    lines = read_lines(data_dir.parent / "runs" / "whole-llm" / "answers.jsonl")
+    assert [line["qid"] for line in lines] == ["q2", "q1", "q3"]
+    blocks = [call["messages"][0]["content"] for call in client.messages.calls]
+    assert all(block[0]["cache_control"] == {"type": "ephemeral"} for block in blocks)
+    assert blocks[1][0] == blocks[2][0]  # q1 and q3 send the same cached paper
+    assert "Question: What is the corrosion rate" in blocks[1][1]["text"]
+
+
+def test_only_the_whole_paper_row_uses_the_cache(data_dir):
+    client = FakeClient()
+    run(parse_args(args_for(data_dir, "--run-id", "plain-llm", "--retriever", "bm25", "--llm")), client)
+    assert all(isinstance(call["messages"][0]["content"], str) for call in client.messages.calls)
+
+
 # --- with the answer model ---
 
 
@@ -358,6 +492,30 @@ def test_an_llm_run_adds_the_answer_and_prices_the_tokens(data_dir):
     # 2000 input tokens at $4 per million plus 200 output tokens at $20 per million.
     assert cost["est_usd"] == pytest.approx(0.008 + 0.004)
     assert summary["refusals"] == 0 and summary["errors"] == 0
+
+
+def test_the_cost_prices_cache_writes_at_5_and_cache_reads_at_20_cents_per_million_tokens():
+    lines = [
+        {
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 50_000,
+            "cache_read_input_tokens": 0,
+        },
+        {
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 50_000,
+        },
+        {"input_tokens": 500, "output_tokens": 50},  # a line from before cache tokens were recorded
+        {"qid": "q9"},  # a retrieval-only line has no tokens at all
+    ]
+    cost = cost_summary(lines)
+    assert cost["input_tokens"] == 2500 and cost["output_tokens"] == 250
+    assert cost["cache_creation_input_tokens"] == 50_000 and cost["cache_read_input_tokens"] == 50_000
+    # Input 2500 * $4 + output 250 * $20 + cache write 50,000 * $5 + cache read 50,000 * $0.20, per million tokens.
+    assert cost["est_usd"] == pytest.approx(0.010 + 0.005 + 0.250 + 0.010)
 
 
 def test_the_gold_value_never_reaches_the_prompt_on_the_run_path(data_dir):

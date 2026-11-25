@@ -1,11 +1,15 @@
 """Run the thin slice: retrieval for each question and, with --llm, the answer step.
 
     uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--retriever bm25] [--llm]
-        [--effort low] [--run-id NAME]
+        [--effort low] [--chunking section] [--dense-weight 1] [--run-id NAME]
 
 The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank and none. none retrieves nothing, which is
 the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless --cache-dir says
-otherwise.
+otherwise. --dense-weight is the weight of dense in the hybrid's fusion (BM25 has weight 1).
+
+Two reference rows are not real systems. oracle gives each question exactly its gold chunks and skips a question
+with none. whole_paper gives each question every chunk of its gold paper, and caches the paper in the prompt.
+--chunking fixed cuts the papers into fixed windows instead of section-aware chunks.
 
 Writes runs/<run_id>/config.json, answers.jsonl (one line per question), timing.jsonl and cost.json. Each line is
 appended as soon as its question is done, so a crash keeps the finished work, and a rerun with the same run_id skips
@@ -23,22 +27,33 @@ from pathlib import Path
 
 import anthropic
 
-from alloy_rag.answer import MODEL, USD_PER_MILLION_INPUT_TOKENS, USD_PER_MILLION_OUTPUT_TOKENS, answer_question
-from alloy_rag.chunking import Chunk, load_corpus
-from alloy_rag.retrieval import RETRIEVER_NAMES, Retriever, make_retriever, truncated_chunks
+from alloy_rag.answer import MODEL, USD_PER_MILLION_TOKENS, answer_question
+from alloy_rag.chunking import CHUNKING_STRATEGIES, Chunk, load_corpus
+from alloy_rag.retrieval import RETRIEVER_NAMES, QuestionAwareRetriever, Retriever, make_retriever, truncated_chunks
 
 # A rerun that resumes a run must keep these, the same data files and the same code, or answers.jsonl would mix
 # two runs.
 # The device is in the list because a GPU can embed slightly differently than the CPU, and so retrieve other chunks.
-SETTINGS_THAT_CHANGE_ANSWERS = ("data", "split", "k", "llm", "effort", "retriever", "device")
-# Only these modules decide what a question's answer line contains: the chunks, the retrievers, the tokenizer (and
-# data/compositions.py, which the tokenizer uses), the prompt and this file. The scorer, the unit code and the wording
-# code run after the answers are saved. Editing them must not block resuming a paid run, which would pay again.
-# Paths are relative to src/alloy_rag.
+SETTINGS_THAT_CHANGE_ANSWERS = (
+    "data",
+    "split",
+    "k",
+    "llm",
+    "effort",
+    "retriever",
+    "device",
+    "chunking",
+    "dense_weight",
+)
+# Only these modules decide what a question's answer line contains: the chunks, the retrievers, the gold chunk
+# locator (the oracle row's retriever), the tokenizer (and data/compositions.py, which the tokenizer uses), the prompt
+# and this file. The scorer, the unit code and the wording code run after the answers are saved. Editing them must not
+# block resuming a paid run, which would pay again. Paths are relative to src/alloy_rag.
 CODE_FILES_THAT_CHANGE_ANSWERS = (
     "answer.py",
     "retrieval.py",
     "chunking.py",
+    "gold_chunks.py",
     "tokenize.py",
     "run_slice.py",
     "data/compositions.py",
@@ -58,6 +73,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions of the split")
     parser.add_argument("--k", type=int, default=10, help="chunks retrieved per question")
     parser.add_argument("--retriever", choices=RETRIEVER_NAMES, default="bm25", help="none means closed book")
+    parser.add_argument("--chunking", choices=CHUNKING_STRATEGIES, default="section", help="fixed: 300-token windows")
+    parser.add_argument("--dense-weight", type=float, default=1.0, help="weight of dense in the hybrid's fusion")
     parser.add_argument("--device", default="cpu", help="where the embedding and re-rank models run")
     parser.add_argument("--cache-dir", type=Path, default=None, help="default <data>/cache/embeddings")
     parser.add_argument("--llm", action="store_true", help="also ask the answer model")
@@ -78,15 +95,21 @@ def run(args: argparse.Namespace, client=None) -> dict:
         # answer_question does not catch, so the run stops before it writes a line for that question.
         client = anthropic.Anthropic()
     run_dir = args.runs_dir / args.run_id
-    chunks = load_corpus(args.data)
+    chunks = load_corpus(args.data, args.chunking)
     questions = load_questions(args.data / "questions.jsonl", args.split, args.limit)
+    if args.retriever == "whole_paper":
+        # The questions about one paper go one after another, so the cached paper is still there for the next one.
+        # A cache entry lives 5 minutes after its last use. sorted keeps the file order within each paper.
+        questions = sorted(questions, key=lambda record: record["paper_id"])
     config = _config(args, chunks)
     config_path = run_dir / "config.json"
     _check_same_settings(config_path, config)
 
     started = time.perf_counter()
     cache_dir = args.cache_dir or args.data / "cache" / "embeddings"
-    retriever = make_retriever(args.retriever, chunks, cache_dir=cache_dir, device=args.device)
+    retriever = make_retriever(
+        args.retriever, chunks, cache_dir=cache_dir, device=args.device, dense_weight=args.dense_weight
+    )
     build_seconds = time.perf_counter() - started
     if not config_path.exists():  # a resume keeps the config of the run it continues
         # The config is written after the retriever is built, because the truncation count comes from it.
@@ -96,19 +119,28 @@ def run(args: argparse.Namespace, client=None) -> dict:
     answers_path = run_dir / "answers.jsonl"
     timing_path = run_dir / "timing.jsonl"
     finished = {line["qid"] for line in _read_lines(answers_path)}
+    answer_client = client if args.llm else None
+    cache_excerpts = args.retriever == "whole_paper"  # D17: the whole-paper row caches the paper in the prompt
+    skipped = 0
     for record in questions:
-        if record["qid"] not in finished:
-            line, retrieval_seconds = question_line(
-                record, retriever, args.k, client if args.llm else None, args.effort
-            )
-            _append_line(line, answers_path)
-            _append_line({"qid": record["qid"], "seconds": round(retrieval_seconds, 4)}, timing_path)
+        if record["qid"] in finished:
+            continue
+        started = time.perf_counter()
+        results = retrieve(record, retriever, args.k)
+        retrieval_seconds = time.perf_counter() - started
+        if args.retriever == "oracle" and not results:
+            # No gold chunk was located, so there is no ceiling to measure: no API call and no answer line.
+            skipped += 1
+            continue
+        line = question_line(record, results, answer_client, args.effort, cache_excerpts)
+        _append_line(line, answers_path)
+        _append_line({"qid": record["qid"], "seconds": round(retrieval_seconds, 4)}, timing_path)
 
     lines = _read_lines(answers_path)
     cost = cost_summary(lines)
     _write_json(cost, run_dir / "cost.json")
     seconds = {row["qid"]: row["seconds"] for row in _read_lines(timing_path)}
-    return summarize(lines, cost, seconds) | {"build_seconds": build_seconds}
+    return summarize(lines, cost, seconds) | {"build_seconds": build_seconds, "skipped": skipped}
 
 
 def load_questions(path: Path, split: str, limit: int | None) -> list[dict]:
@@ -118,15 +150,25 @@ def load_questions(path: Path, split: str, limit: int | None) -> list[dict]:
     return in_split if limit is None else in_split[:limit]
 
 
-def question_line(record: dict, retriever: Retriever, k: int, client, effort: str) -> tuple[dict, float]:
-    """Retrieve k chunks for one question and, when a client is given, answer it from them.
+def retrieve(record: dict, retriever: Retriever | QuestionAwareRetriever, k: int) -> list[tuple[Chunk, float]]:
+    """The chunks for one question.
 
-    Only the question text goes to the retriever and the answer model. The gold value in the record never does.
-    Returns the answers.jsonl line and, apart from it, how long the retrieval alone took, without the answer step.
+    A real retriever gets the question text only. A reference row (oracle or whole_paper) gets the whole record,
+    because it picks chunks from the gold paper and the source pointer.
     """
-    started = time.perf_counter()
-    results = retriever.search(record["question"], k)
-    retrieval_seconds = time.perf_counter() - started
+    if isinstance(retriever, QuestionAwareRetriever):
+        return retriever.search_for(record, k)
+    return retriever.search(record["question"], k)
+
+
+def question_line(
+    record: dict, results: list[tuple[Chunk, float]], client, effort: str, cache_excerpts: bool = False
+) -> dict:
+    """The answers.jsonl line of one question: its retrieved chunks and, when a client is given, the answer.
+
+    Only the question text and the chunks go to the answer model. The gold value in the record never does.
+    cache_excerpts puts the chunks in a cached block of the prompt (the whole-paper row).
+    """
     line = {
         "qid": record["qid"],
         "paper_id": record["paper_id"],
@@ -135,16 +177,20 @@ def question_line(record: dict, retriever: Retriever, k: int, client, effort: st
         "gold_paper_chunks": sum(chunk.paper_id == record["paper_id"] for chunk, _ in results),
     }
     if client is not None:
-        line |= answer_question(client, record["question"], [chunk for chunk, _ in results], effort)
-    return line, retrieval_seconds
+        chunks = [chunk for chunk, _ in results]
+        line |= answer_question(client, record["question"], chunks, effort, cache_excerpts=cache_excerpts)
+    return line
 
 
 def cost_summary(lines: list[dict]) -> dict:
-    """Sum the tokens of every answered question and price them at $4 and $20 per million tokens."""
-    input_tokens = sum(line.get("input_tokens", 0) for line in lines)
-    output_tokens = sum(line.get("output_tokens", 0) for line in lines)
-    est_usd = (input_tokens * USD_PER_MILLION_INPUT_TOKENS + output_tokens * USD_PER_MILLION_OUTPUT_TOKENS) / 1_000_000
-    return {"model": MODEL, "input_tokens": input_tokens, "output_tokens": output_tokens, "est_usd": round(est_usd, 4)}
+    """Sum each kind of token over every answered question, and price them with USD_PER_MILLION_TOKENS.
+
+    The kinds are input ($4 per million), output ($20), cache writes ($5) and cache reads ($0.20). A line without a
+    kind of token, such as a line from before cache tokens were recorded, counts 0 of it.
+    """
+    tokens = {kind: sum(line.get(kind, 0) for line in lines) for kind in USD_PER_MILLION_TOKENS}
+    est_usd = sum(tokens[kind] * price for kind, price in USD_PER_MILLION_TOKENS.items()) / 1_000_000
+    return {"model": MODEL, **tokens, "est_usd": round(est_usd, 4)}
 
 
 def summarize(lines: list[dict], cost: dict, seconds: dict[str, float]) -> dict:
@@ -170,13 +216,19 @@ def format_summary(summary: dict, args: argparse.Namespace) -> str:
     timing = f"built in {summary['build_seconds']:.1f} s, {summary['seconds_per_query']:.3f} s per query"
     lines = [
         f"run {args.run_id}: {summary['questions']} {args.split} questions",
-        f"retriever {args.retriever}: {timing}",
+        f"retriever {args.retriever}, chunking {args.chunking}: {timing}",
         f"mean chunks from the gold paper in the top {args.k}: {summary['mean_gold_chunks']:.2f}",
         f"questions with the gold paper in the top {args.k}: {summary['gold_paper_in_top_k']:.0%}",
     ]
+    if args.retriever == "oracle":
+        lines.append(f"questions skipped, with no located gold chunk: {summary['skipped']}")
     if args.llm:
         lines.append(f"refusals: {summary['refusals']}, errors: {summary['errors']}")
-    lines.append(f"cost: ${cost['est_usd']:.4f} ({cost['input_tokens']} input, {cost['output_tokens']} output tokens)")
+    tokens = (
+        f"{cost['input_tokens']} input, {cost['output_tokens']} output, "
+        f"{cost['cache_creation_input_tokens']} cache write, {cost['cache_read_input_tokens']} cache read tokens"
+    )
+    lines.append(f"cost: ${cost['est_usd']:.4f} ({tokens})")
     lines.append(f"written to {args.runs_dir / args.run_id}")
     return "\n".join(lines)
 

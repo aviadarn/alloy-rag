@@ -36,8 +36,13 @@ class FakeClient:
         self.messages = FakeMessages(replies)
 
 
-def reply(answer: Answer | None, stop_reason: str = "end_turn"):
-    usage = SimpleNamespace(input_tokens=3000, output_tokens=40)
+def reply(
+    answer: Answer | None, stop_reason: str = "end_turn", cache_write: int | None = 0, cache_read: int | None = 0
+):
+    """A reply as messages.parse returns it. The API reports cache tokens as 0, or None, when nothing was cached."""
+    usage = SimpleNamespace(
+        input_tokens=3000, output_tokens=40, cache_creation_input_tokens=cache_write, cache_read_input_tokens=cache_read
+    )
     return SimpleNamespace(model=MODEL, stop_reason=stop_reason, parsed_output=answer, usage=usage)
 
 
@@ -111,6 +116,61 @@ def test_a_closed_book_answer_can_cite_nothing():
     assert result["value"] == 840.0
 
 
+# --- prompt caching (D17, the whole-paper row) ---
+
+QUESTION_2 = "What is the yield strength of Al10Co25Cr8Fe15Ni36Ti6 after annealing at 900 °C for 50 h?"
+
+
+def test_without_caching_the_request_is_the_plain_prompt_as_before():
+    client = FakeClient([reply(GOOD), reply(GOOD)])
+    answer_question(client, QUESTION, CHUNKS)
+    answer_question(client, QUESTION, CHUNKS, cache_excerpts=False)
+    for call in client.messages.calls:
+        # One string, byte for byte the prompt that test_the_prompt_with_excerpts_stays_byte_for_byte_the_same pins.
+        assert call["messages"] == [{"role": "user", "content": build_prompt(QUESTION, CHUNKS)}]
+        assert "cache_control" not in repr(call)
+
+
+def test_with_caching_the_excerpts_are_a_cached_block_and_the_question_a_second_block():
+    client = FakeClient([reply(GOOD)])
+    answer_question(client, QUESTION, CHUNKS, cache_excerpts=True)
+    [message] = client.messages.calls[0]["messages"]
+    excerpts, question = message["content"]
+
+    assert message["role"] == "user"
+    assert excerpts["type"] == "text" and excerpts["cache_control"] == {"type": "ephemeral"}
+    assert all(f'<excerpt id="{chunk.chunk_id}">' in excerpts["text"] for chunk in CHUNKS)
+    assert QUESTION not in excerpts["text"]
+    assert question == {"type": "text", "text": question["text"]}  # no cache_control on the question
+    assert (
+        question["text"].startswith(f"Question: {QUESTION}") and "Answer from these excerpts only." in question["text"]
+    )
+    # The same words as the plain prompt, cut in two at the blank line before the question.
+    assert excerpts["text"] + "\n\n" + question["text"] == build_prompt(QUESTION, CHUNKS)
+
+
+def test_two_questions_about_the_same_chunks_send_the_same_cached_block():
+    # The cache is a prefix match, so the excerpt block must be byte-identical for the second question to read it.
+    client = FakeClient([reply(GOOD), reply(GOOD)])
+    answer_question(client, QUESTION, CHUNKS, cache_excerpts=True)
+    answer_question(client, QUESTION_2, CHUNKS, cache_excerpts=True)
+    first, second = (call["messages"][0]["content"] for call in client.messages.calls)
+    assert first[0] == second[0]
+    assert first[1] != second[1]
+
+
+def test_cache_tokens_are_recorded_and_summed_over_both_attempts():
+    client = FakeClient([reply(None, "max_tokens", cache_write=6000), reply(GOOD, cache_read=6000)])
+    result = answer_question(client, QUESTION, CHUNKS, cache_excerpts=True)
+    assert (result["cache_creation_input_tokens"], result["cache_read_input_tokens"]) == (6000, 6000)
+    assert result["input_tokens"] == 6000 and result["value"] == 840.0
+
+
+def test_cache_tokens_that_the_api_leaves_empty_count_as_zero():
+    result = answer_question(FakeClient([reply(GOOD, cache_write=None, cache_read=None)]), QUESTION, CHUNKS)
+    assert (result["cache_creation_input_tokens"], result["cache_read_input_tokens"]) == (0, 0)
+
+
 # --- a good answer ---
 
 
@@ -126,6 +186,8 @@ def test_a_good_parse_gives_the_answer_the_model_and_the_tokens():
         "model": "claude-opus-5-5",
         "input_tokens": 3000,
         "output_tokens": 40,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
         "stop_reason": "end_turn",
         "error": None,
     }
