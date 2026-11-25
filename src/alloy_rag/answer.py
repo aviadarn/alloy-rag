@@ -14,8 +14,14 @@ MODEL = "claude-opus-5-5"
 MAX_TOKENS = 2000
 MAX_ATTEMPTS = 2
 MAX_ERROR_CHARS = 300
-USD_PER_MILLION_INPUT_TOKENS = 4.0
-USD_PER_MILLION_OUTPUT_TOKENS = 20.0
+# The price of each kind of token in the usage that the API reports, in dollars per million tokens. Writing a prompt
+# to the cache costs 1.25 times the input price, and reading it from the cache costs 0.05 times.
+USD_PER_MILLION_TOKENS = {
+    "input_tokens": 4.0,
+    "output_tokens": 20.0,
+    "cache_creation_input_tokens": 5.0,
+    "cache_read_input_tokens": 0.20,
+}
 # The statuses the Anthropic SDK itself retries: timeout, conflict, rate limit and server errors.
 RETRYABLE_STATUSES = {408, 409, 429}
 
@@ -58,25 +64,46 @@ def build_prompt(question: str, chunks: list[Chunk]) -> str:
     """
     if not chunks:
         return "\n".join([CLOSED_BOOK_INTRO, "", f"Question: {question}", "", *CLOSED_BOOK_RULES])
+    return _excerpts_part(chunks) + "\n\n" + _question_part(question)
+
+
+def _excerpts_part(chunks: list[Chunk]) -> str:
+    """The first part of the prompt: the intro line and every chunk. It does not depend on the question."""
     excerpts = "\n\n".join(f'<excerpt id="{chunk.chunk_id}">\n{chunk.index_text}\n</excerpt>' for chunk in chunks)
-    return "\n".join(
-        [
-            "Below are excerpts from scientific papers about alloys. Each one starts with its paper and section.",
-            "",
-            excerpts,
-            "",
-            f"Question: {question}",
-            "",
-            *RULES,
-        ]
-    )
+    intro = "Below are excerpts from scientific papers about alloys. Each one starts with its paper and section."
+    return f"{intro}\n\n{excerpts}"
 
 
-def answer_question(client, question: str, chunks: list[Chunk], effort: str = "low") -> dict:
+def _question_part(question: str) -> str:
+    """The second part of the prompt: the question and the rules."""
+    return "\n".join([f"Question: {question}", "", *RULES])
+
+
+def _message_content(question: str, chunks: list[Chunk], cache_excerpts: bool) -> str | list[dict]:
+    """The content of the user message: one string, or with cache_excerpts two text blocks.
+
+    With cache_excerpts, the first block holds the excerpts and is marked for the prompt cache, and the second holds
+    the question and the rules. The cache is a prefix match: a later request that starts with the same excerpt block
+    reads it from the cache, which costs $0.20 instead of $4 per million tokens. So every question about one paper
+    after the first pays little for the paper. The two blocks hold the same words as build_prompt's string.
+    """
+    if not (cache_excerpts and chunks):
+        return build_prompt(question, chunks)
+    return [
+        {"type": "text", "text": _excerpts_part(chunks), "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": _question_part(question)},
+    ]
+
+
+def answer_question(
+    client, question: str, chunks: list[Chunk], effort: str = "low", cache_excerpts: bool = False
+) -> dict:
     """Ask the answer model one question about the given chunks, and return a flat record for answers.jsonl.
 
     The record holds the answer (value, unit, cited_chunk_ids, not_found), the cited ids that were dropped because
-    they were not among the chunks, the model, the tokens summed over all calls, the stop_reason and an error.
+    they were not among the chunks, the model, the tokens summed over all calls (input, output, and the tokens
+    written to and read from the prompt cache), the stop_reason and an error. cache_excerpts puts the excerpts in a
+    cached block of their own (see _message_content). Without it, the prompt is exactly what it was before caching.
 
     A ValidationError (the reply was not valid JSON) and a retryable API error are tried once more. If the second
     call fails as well, the record keeps the error and a null answer. A null answer has not_found as None, so it is
@@ -91,7 +118,7 @@ def answer_question(client, question: str, chunks: list[Chunk], effort: str = "l
                 max_tokens=MAX_TOKENS,
                 output_config={"effort": effort},
                 output_format=Answer,
-                messages=[{"role": "user", "content": build_prompt(question, chunks)}],
+                messages=[{"role": "user", "content": _message_content(question, chunks, cache_excerpts)}],
             )
         except (ValidationError, anthropic.APIError) as error:
             if isinstance(error, anthropic.APIError) and not _is_retryable(error):
@@ -101,6 +128,9 @@ def answer_question(client, question: str, chunks: list[Chunk], effort: str = "l
         record["model"] = response.model
         record["input_tokens"] += response.usage.input_tokens
         record["output_tokens"] += response.usage.output_tokens
+        # The API may leave the cache counts empty (None) when nothing was cached.
+        record["cache_creation_input_tokens"] += response.usage.cache_creation_input_tokens or 0
+        record["cache_read_input_tokens"] += response.usage.cache_read_input_tokens or 0
         record["stop_reason"] = response.stop_reason
         if response.stop_reason == "refusal":
             return {**record, "error": None}
@@ -122,6 +152,8 @@ def _null_record() -> dict:
         "model": MODEL,
         "input_tokens": 0,
         "output_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
         "stop_reason": None,
         "error": None,
     }

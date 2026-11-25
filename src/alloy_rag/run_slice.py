@@ -23,7 +23,7 @@ from pathlib import Path
 
 import anthropic
 
-from alloy_rag.answer import MODEL, USD_PER_MILLION_INPUT_TOKENS, USD_PER_MILLION_OUTPUT_TOKENS, answer_question
+from alloy_rag.answer import MODEL, USD_PER_MILLION_TOKENS, answer_question
 from alloy_rag.chunking import Chunk, load_corpus
 from alloy_rag.retrieval import RETRIEVER_NAMES, Retriever, make_retriever, truncated_chunks
 
@@ -140,11 +140,14 @@ def question_line(record: dict, retriever: Retriever, k: int, client, effort: st
 
 
 def cost_summary(lines: list[dict]) -> dict:
-    """Sum the tokens of every answered question and price them at $4 and $20 per million tokens."""
-    input_tokens = sum(line.get("input_tokens", 0) for line in lines)
-    output_tokens = sum(line.get("output_tokens", 0) for line in lines)
-    est_usd = (input_tokens * USD_PER_MILLION_INPUT_TOKENS + output_tokens * USD_PER_MILLION_OUTPUT_TOKENS) / 1_000_000
-    return {"model": MODEL, "input_tokens": input_tokens, "output_tokens": output_tokens, "est_usd": round(est_usd, 4)}
+    """Sum each kind of token over every answered question, and price them with USD_PER_MILLION_TOKENS.
+
+    The kinds are input ($4 per million), output ($20), cache writes ($5) and cache reads ($0.20). A line without a
+    kind of token, such as a line from before cache tokens were recorded, counts 0 of it.
+    """
+    tokens = {kind: sum(line.get(kind, 0) for line in lines) for kind in USD_PER_MILLION_TOKENS}
+    est_usd = sum(tokens[kind] * price for kind, price in USD_PER_MILLION_TOKENS.items()) / 1_000_000
+    return {"model": MODEL, **tokens, "est_usd": round(est_usd, 4)}
 
 
 def summarize(lines: list[dict], cost: dict, seconds: dict[str, float]) -> dict:

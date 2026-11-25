@@ -9,7 +9,7 @@ import pytest
 import alloy_rag.retrieval
 import alloy_rag.run_slice
 from alloy_rag.answer import Answer
-from alloy_rag.run_slice import main, parse_args, run
+from alloy_rag.run_slice import cost_summary, main, parse_args, run
 
 GOLD_A = """## Hardness of CoCrFeNiMo0.2 after annealing
 
@@ -77,7 +77,9 @@ class FakeMessages:
     def parse(self, **kwargs):
         self.calls.append(kwargs)
         answer = Answer(value=350.0, unit="HV", cited_chunk_ids=["gold_a::0001"], not_found=False)
-        usage = SimpleNamespace(input_tokens=1000, output_tokens=100)
+        usage = SimpleNamespace(
+            input_tokens=1000, output_tokens=100, cache_creation_input_tokens=0, cache_read_input_tokens=0
+        )
         return SimpleNamespace(model="claude-opus-5-5", stop_reason="end_turn", parsed_output=answer, usage=usage)
 
 
@@ -358,6 +360,30 @@ def test_an_llm_run_adds_the_answer_and_prices_the_tokens(data_dir):
     # 2000 input tokens at $4 per million plus 200 output tokens at $20 per million.
     assert cost["est_usd"] == pytest.approx(0.008 + 0.004)
     assert summary["refusals"] == 0 and summary["errors"] == 0
+
+
+def test_the_cost_prices_cache_writes_at_5_and_cache_reads_at_20_cents_per_million_tokens():
+    lines = [
+        {
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 50_000,
+            "cache_read_input_tokens": 0,
+        },
+        {
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 50_000,
+        },
+        {"input_tokens": 500, "output_tokens": 50},  # a line from before cache tokens were recorded
+        {"qid": "q9"},  # a retrieval-only line has no tokens at all
+    ]
+    cost = cost_summary(lines)
+    assert cost["input_tokens"] == 2500 and cost["output_tokens"] == 250
+    assert cost["cache_creation_input_tokens"] == 50_000 and cost["cache_read_input_tokens"] == 50_000
+    # Input 2500 * $4 + output 250 * $20 + cache write 50,000 * $5 + cache read 50,000 * $0.20, per million tokens.
+    assert cost["est_usd"] == pytest.approx(0.010 + 0.005 + 0.250 + 0.010)
 
 
 def test_the_gold_value_never_reaches_the_prompt_on_the_run_path(data_dir):
