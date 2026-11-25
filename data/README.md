@@ -382,6 +382,34 @@ uv run python -m alloy_rag.score --paired runs/test-bm25 runs/test-hybrid --aa r
 - `--paired` and `--aa` read the paper of each question from `--data`. `src/alloy_rag/bootstrap.py` explains the
   method in plain words.
 
+### Error analysis: `errors`
+
+```
+uv run python -m alloy_rag.errors --run runs/dev-hybrid --data data [--examples 3]
+uv run python -m alloy_rag.errors --compare runs/dev-dense runs/dev-hybrid --data data
+```
+
+`--run` reads a scored run (score it first with `score --run`) and puts every failed headline question into exactly
+one failure type: the first rule in `RULES` (`src/alloy_rag/errors.py`) that matches it. A correct answer and a
+correct "not found" are successes, not failures. It writes `errors.json` (the type and a one-line "why" of each
+question, the totals, and a type by source type table) and `errors.md` (the same tables, the rules, and up to
+`--examples` real examples of each type) into the run folder, and prints the totals. `--compare A B` prints, for
+each type, its count in A and in B and B minus A on the headline questions both runs contain, then the questions
+that moved between types. It writes nothing.
+
+- **No LLM.** Each rule is a plain check on the scorer's fields and on the run's own chunks (loaded with the run's
+  chunking, as `score` loads them), so every type can be traced back to its cause.
+- **"Holds the gold value"** means a retrieved chunk is a located gold chunk and writes the gold value as a number
+  (the value@k check). When no gold chunk was located, any retrieved chunk of the gold paper that writes it counts.
+  A non-gold chunk that writes the same number does not count; `errors.json` only notes it as
+  `value_elsewhere_in_retrieved`.
+- **Examples** are picked the same way every time: sorted by qid, then evenly spaced. Each one has an excerpt of at
+  most 25 words: from the first cited chunk when the model gave a value, else from the located gold chunk (marked
+  retrieved or not), else from the top retrieved chunk. The papers are copyrighted, so the excerpts stay short.
+- **Figure-only questions** get their types in a section of their own and never enter the counts.
+- **Closed book.** Nothing is retrieved, so the rules that need the gold value in a retrieved chunk cannot apply. A
+  wrong value that no earlier rule explains is `search_missed_unlocated`.
+
 ### API key and cost
 
 `--llm` needs `ANTHROPIC_API_KEY` in the environment, or a login with `ant auth login`. A wrong key stops the run
