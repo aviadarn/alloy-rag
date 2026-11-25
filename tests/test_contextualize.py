@@ -190,6 +190,15 @@ def test_a_bad_request_that_the_fallback_does_not_fix_is_raised():
         context_for_chunk(FakeClient([error, error]), PAPER, CHUNK, MODEL)
 
 
+def test_a_capitalised_thinking_in_the_first_bad_request_also_switches_the_mode():
+    error = status_error(anthropic.BadRequestError, 400, "Thinking: disabled is not supported by this model")
+    client = FakeClient([error, reply("Fine.")])
+    result = context_for_chunk(client, PAPER, CHUNK, MODEL)
+    assert len(client.messages.calls) == 2
+    assert "thinking" not in client.messages.calls[1]
+    assert (result["context"], result["thinking"]) == ("Fine.", "default")
+
+
 def test_a_bad_request_that_is_not_about_thinking_is_raised_at_once():
     client = FakeClient([status_error(anthropic.BadRequestError, 400, "prompt is too long")])
     with pytest.raises(anthropic.BadRequestError):
@@ -299,6 +308,23 @@ def test_the_totals_count_empty_contexts_and_modes(tmp_path):
     totals = generate_contexts(client, tmp_path, tmp_path / "out.jsonl", MODEL)
     assert totals["empty_contexts"] == 1
     assert totals["mode_counts"] == {"default": 3}
+
+
+def test_a_chunk_that_failed_and_then_succeeded_is_not_counted_as_empty(tmp_path):
+    two_paper_corpus(tmp_path)
+    out = tmp_path / "out.jsonl"
+    # doi_a::0000 hits max_tokens with no text, a failed attempt that a rerun asks again.
+    first = generate_contexts(
+        FakeClient([reply("", stop_reason="max_tokens"), reply("B."), reply("C.")]), tmp_path, out
+    )
+    assert first["empty_contexts"] == 1
+
+    totals = generate_contexts(FakeClient([reply("Now fine.")]), tmp_path, out)
+
+    # The file holds 4 lines, one of them empty, but each chunk's latest line has a context.
+    assert len(lines(out)) == 4
+    assert totals["empty_contexts"] == 0
+    assert totals["mode_counts"] == {"disabled": 3}
 
 
 def test_load_contexts_maps_chunk_id_to_context(tmp_path):

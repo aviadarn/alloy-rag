@@ -143,7 +143,10 @@ def generate_contexts(client, data_dir: Path, out_path: Path, model: str = MODEL
     Papers go in sorted order and the chunks of a paper in id order, one after the other, so the cached paper is
     read from the cache. Each line is written as soon as it is done. A rerun skips the chunks that already have a
     line, with no API call. A chunk whose API call failed (stop_reason null) is asked again.
-    limit handles only the first N chunks, for a smoke run. The totals count this run only.
+    limit handles only the first N chunks, for a smoke run.
+    The calls, tokens and est_usd count this run only. empty_contexts and mode_counts cover the whole file, earlier
+    runs included. They read only the latest line of each chunk, so a chunk that failed and was then asked again
+    counts once, with the context it has now (the same line load_contexts keeps).
     """
     chunks = load_corpus(data_dir)
     if limit is not None:
@@ -172,11 +175,12 @@ def generate_contexts(client, data_dir: Path, out_path: Path, model: str = MODEL
             handled += 1
             if handled % PROGRESS_EVERY == 0:
                 print(f"{handled} chunks done, {len(chunks) - len(done) - handled} to go", flush=True)
-    rows = _read_rows(out_path)
+    # A later line of a chunk replaces an earlier one, as in load_contexts.
+    latest = {row["chunk_id"]: row for row in _read_rows(out_path)}.values()
     return {
         **totals,
-        "empty_contexts": sum(1 for row in rows if row["context"] == ""),
-        "mode_counts": dict(Counter(row.get("thinking", "unknown") for row in rows)),
+        "empty_contexts": sum(1 for row in latest if row["context"] == ""),
+        "mode_counts": dict(Counter(row.get("thinking", "unknown") for row in latest)),
         "est_usd": round(
             cost_usd(
                 totals["input_tokens"],
@@ -201,7 +205,7 @@ def cost_usd(input_tokens: int, output_tokens: int, cache_write_tokens: int, cac
 
 
 def load_contexts(path: Path) -> dict[str, str]:
-    """Map chunk_id to its context. A missing file gives {}."""
+    """Map chunk_id to its context. When a chunk has several lines, the latest one wins. A missing file gives {}."""
     return {row["chunk_id"]: row["context"] for row in _read_rows(path)}
 
 
