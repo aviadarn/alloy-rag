@@ -306,6 +306,44 @@ chunked the way the run chunked it (`--chunking` in its `config.json`).
   fixed-window run almost no table question has a located gold chunk, and its hit@k is over the quote and section
   questions only. Compare the fixed row with the section rows by accuracy, not by hit@k.
 
+### Error bars and comparisons: `--ci`, `--paired`, `--aa`
+
+```
+uv run python -m alloy_rag.score --compare runs/dev-bm25 runs/dev-hybrid --ci
+uv run python -m alloy_rag.score --paired runs/dev-bm25 runs/dev-hybrid --data data --loo
+uv run python -m alloy_rag.score --aa runs/test-hybrid runs/test-hybrid-2 --data data
+uv run python -m alloy_rag.score --paired runs/test-bm25 runs/test-hybrid --aa runs/test-hybrid runs/test-hybrid-2 --data data
+```
+
+- **Intervals (D19).** `--run` also writes 95 % intervals for accuracy, hit@10, wrong_state_rate,
+  abstention_accuracy and citation_ok_rate into `summary.json`. `ci_paper` resamples whole papers (2000 resamples,
+  seed 0) and is the headline. `ci_question` resamples single questions and is only there for comparison: questions
+  from one paper are correlated, so it is too narrow. `--compare --ci` prints each metric as `50.0% [31.2, 68.8]`.
+  A run scored before these intervals existed must be scored again with `--run`.
+- **Two limits of these intervals.**
+  - A rate of 0 % or 100 % gets an interval of zero width: when every question went the same way, no resample can
+    differ. So `--compare --ci` shows its count and a question-level Wilson interval instead, as in
+    `100.0% (14/14) [Wilson 78.5, 100; ignores clustering]`. The Wilson interval treats the questions as
+    independent, so it ignores the paper clustering. `summary.json` keeps it under `wilson`.
+  - With few papers (6 on dev, 13 on test), percentile cluster intervals run somewhat narrow. A simulation with
+    dev-like sizes gave about 85 % coverage at 6 papers and about 91 % at 13, where 95 % was the aim.
+  - A note under each table says when resamples were skipped because the metric had no value in them.
+- **Paired (D19).** `--paired A B` prints B minus A for each metric on the questions both runs contain
+  (abstentions included), with an interval that draws the same papers for both runs, and a verdict. A metric that
+  one run cannot measure, such as hit@10 of a closed-book run, gets the verdict "not measurable".
+- **Leave one paper out.** For accuracy only, `--paired` also prints the papers where B is better, tied or worse,
+  the range of B minus A with each paper left out, and in how many of those the verdict holds. This describes how
+  much single papers matter; it is not a second verdict rule. `--loo` also prints the interval without each paper.
+- **A/A (D20).** `--aa X X2` takes two runs of one config and prints how far apart they landed: the noise floor.
+  - With `--paired`, a difference is a "clear difference" only when its interval excludes 0 and it is larger than
+    the A/A gap of that metric. Otherwise it is "no clear difference".
+  - A verdict made without an A/A gap, because no A/A pair was given or its gap is missing for that metric, says
+    "(no A/A gap)".
+  - The A/A runs must be on the split of A and B, or the scorer stops. It warns when the two configs differ, and
+    when the A/A pair contains under 90 % of the questions that A and B share.
+- `--paired` and `--aa` read the paper of each question from `--data`. `src/alloy_rag/bootstrap.py` explains the
+  method in plain words.
+
 ### API key and cost
 
 `--llm` needs `ANTHROPIC_API_KEY` in the environment, or a login with `ant auth login`. A wrong key stops the run
