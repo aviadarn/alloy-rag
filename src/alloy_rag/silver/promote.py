@@ -15,13 +15,17 @@ paper gives its status:
 - pool and score: a paper that could not be fetched, a free-rule failure, a rubric reply without a total, or a
   rubric total under the gold threshold → dropped_quality. Work that a step will try again (a fetch error, a rubric
   call that got no reply) and work that has not run yet → pending.
-- extract: a paper skipped before extraction because it would remove too many distractors →
-  dropped_collision_cost; a stop other than "submitted" → dropped_extract. An API error is tried again by the
-  extract step, so it is pending.
+- extract: the paper's latest extract line counts. A paper skipped before extraction because it studies an alloy
+  of a promoted paper → dropped_collision, and one skipped because it would remove too many distractors →
+  dropped_collision_cost. A skip line is not final: the extract step computes it again on every run, and a later
+  line replaces it (ruling R22). A stop other than "submitted" → dropped_extract. An API error is tried again by
+  the extract step, so it is pending.
 - questions and check (see paper_verdict): fewer than 5 answerable questions → dropped_check; a question without a
   finished check line → pending, because a Codex failure is never a failed question; a failed verdict →
   dropped_check.
-The papers that pass the check then meet the collision rules, one at a time in extraction order:
+The papers that pass the check then meet the collision rules, one at a time in extraction order. That order is
+the order of each paper's first extract line that is not a skip line, because a skip line is no extraction. Worked
+example: PMC2 is skipped in round one, PMC1 is extracted, and PMC2 is extracted in round two; PMC1 comes first.
 - dropped_collision: the paper studies a LitXBench gold alloy or an alloy of a paper promoted before it, or a gold
   paper or an earlier promoted paper studies one of its alloys. "Studies" means 5 or more mentions (collision.py).
   A paper's alloys are the compositions of its kept questions only, so a reference alloy without a kept question
@@ -51,7 +55,14 @@ from alloy_rag.data.text_format import normalize_inline
 from alloy_rag.questions import count_distractor_mentions
 from alloy_rag.silver import collision
 from alloy_rag.silver.check import CHECK_FILE
-from alloy_rag.silver.extract import ANNOTATION_DIR, EXTRACT_FILE, SKIPPED_STOP
+from alloy_rag.silver.extract import (
+    ANNOTATION_DIR,
+    EXTRACT_FILE,
+    SKIP_STOPS,
+    SKIPPED_COLLISION_STOP,
+    SKIPPED_STOP,
+    skip_reason,
+)
 from alloy_rag.silver.ledger import latest_by, read_jsonl, silver_path
 from alloy_rag.silver.pool import CANDIDATE_DIR, POOL_FILE, candidate_text
 from alloy_rag.silver.questions import MIN_ANSWERABLE, QUESTIONS_FILE, eligible_papers
@@ -156,7 +167,7 @@ class _Records:
     pool: dict[str, dict]  # the latest pool line of each candidate, in pool order
     scores: dict[str, dict]  # the latest score line of each paper, gold papers included
     threshold: int | None  # the lowest gold rubric total
-    extract: dict[str, dict]  # the latest candidate line of extract.jsonl, in extraction order
+    extract: dict[str, dict]  # the latest candidate line of extract.jsonl, in extraction order (_extraction_order)
     questions: dict[str, list[dict]]  # the test2 questions of each paper, in file order
     checks: dict[str, dict]  # the check line that counts for each qid (see _checks_by_qid)
 
@@ -175,6 +186,19 @@ def _checks_by_qid(lines: list[dict]) -> dict[str, dict]:
     return checks
 
 
+def _extraction_order(lines: list[dict]) -> dict[str, dict]:
+    """The latest line of each paper, in the order of each paper's first line that is not a skip line.
+
+    A paper that has only skip lines comes after the others, in the order of its first line. Its status is set by
+    its skip line, so its place does not matter. Worked example: the lines "PMC2 skipped", "PMC1 submitted" and
+    "PMC2 submitted" give the order PMC1, PMC2.
+    """
+    latest = latest_by(lines)
+    order = dict.fromkeys(line["paper_id"] for line in lines if line["stop"] not in SKIP_STOPS)
+    order |= dict.fromkeys(latest)
+    return {paper_id: latest[paper_id] for paper_id in order}
+
+
 def _read_records(data_dir: Path) -> _Records:
     scores = latest_by(read_jsonl(silver_path(data_dir, SCORES_FILE)))
     extract_lines = [line for line in read_jsonl(silver_path(data_dir, EXTRACT_FILE)) if line["kind"] == "candidate"]
@@ -185,8 +209,7 @@ def _read_records(data_dir: Path) -> _Records:
         pool=latest_by(read_jsonl(silver_path(data_dir, POOL_FILE)), "pmcid"),
         scores=scores,
         threshold=gold_threshold(list(scores.values())),
-        # latest_by keeps each paper at the place of its first line, which is the extraction order.
-        extract=latest_by(extract_lines),
+        extract=_extraction_order(extract_lines),
         questions=questions,
         checks=_checks_by_qid(read_jsonl(silver_path(data_dir, CHECK_FILE))),
     )
@@ -230,11 +253,10 @@ def _early_status(pool_line: dict, score: dict | None, threshold: int | None, ex
         return "dropped_quality", f"rubric total {score['total']} is under the gold threshold {threshold}"
     if extract is None:
         return "pending", "passed the quality score, not extracted yet"
+    if extract["stop"] == SKIPPED_COLLISION_STOP:
+        return "dropped_collision", f"skipped before extraction: {skip_reason(extract)}"
     if extract["stop"] == SKIPPED_STOP:
-        return (
-            "dropped_collision_cost",
-            f"skipped before extraction: it would remove {extract['removed_estimate']} distractors",
-        )
+        return "dropped_collision_cost", f"skipped before extraction: {skip_reason(extract)}"
     if extract["stop"] == "api_error":
         return "pending", f"the extraction got no reply and the extract step tries it again: {extract.get('error')}"
     if not extract["ok"]:

@@ -62,6 +62,7 @@ Errors and endings. A reply that was received is final and is never asked for ag
 import argparse
 import functools
 import json
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -571,7 +572,13 @@ EXTRACT_FILE = "extract.jsonl"
 ANNOTATION_DIR = "annotations"
 CALIBRATION_FILE = "calibration.json"
 MIN_CALIBRATION_PRECISION = 0.80
-SKIPPED_STOP = "skipped_collision_cost"
+# The two stops of a candidate that is skipped before extraction, for free. Neither is final (ruling R22): every run
+# computes the skips again from the plan of now, so a paper that is no longer skipped is extracted.
+SKIPPED_STOP = "skipped_collision_cost"  # it would remove more than collision.MAX_REMOVED_PER_PAPER distractors
+SKIPPED_COLLISION_STOP = "skipped_collision"  # it studies an alloy of a promoted paper
+SKIP_STOPS = (SKIPPED_STOP, SKIPPED_COLLISION_STOP)
+# The fields of a skip line that hold its reason. A rerun writes a new skip line only when one of them changes.
+SKIP_FIELDS = ("stop", "removed_estimate", "studies_promoted")
 
 
 def share_text(share: float) -> str:
@@ -617,30 +624,84 @@ def _distractor_texts(data_dir: Path) -> dict[str, str]:
 
 
 def candidate_plan(data_dir: Path) -> list[dict]:
-    """The candidates that passed the quality score, in the order they should be extracted.
+    """The candidates that passed the quality score, in the order they should be extracted, with their skips.
 
-    Each entry has paper_id, total (the rubric total), likely_alloys (sorted) and removed_estimate: how many of
-    the distractors now in papers/distractors would leave the corpus if this paper became a gold paper.
+    Each entry has:
+    - paper_id, total (the rubric total) and likely_alloys (sorted);
+    - removed_estimate: how many of the distractors now in papers/distractors would leave the corpus if this paper
+      became a gold paper;
+    - studies_promoted: [alloy key, mentions] when the paper studies an alloy of a paper promoted so far
+      (collision.promoted_alloy_keys), else None. promote would drop such a paper as a collision anyway;
+    - skip: the stop of the free skip line that the paper gets instead of an extraction, or None when it is
+      extracted. It is SKIPPED_COLLISION_STOP when the paper studies a promoted alloy, else SKIPPED_STOP when it
+      would remove more than collision.MAX_REMOVED_PER_PAPER distractors. The collision comes first, as in promote.
     The order is fewest removed distractors first, then the higher rubric total, then paper_id. Worked example:
     a candidate that removes 0 distractors goes before one that removes 1, even when its total is lower.
+    The plan is computed from the files of now, so it changes when promote removes distractors or promotes papers.
     """
     lines = list(latest_by(read_jsonl(silver_path(data_dir, SCORES_FILE))).values())
     threshold = gold_threshold(lines)
     distractors = _distractor_texts(data_dir)
+    promoted = collision.promoted_alloy_keys(data_dir)
     plan = []
     for line in lines:
         if line["kind"] != "candidate" or not candidate_passes(line, threshold):
             continue
-        alloys = collision.likely_alloys(candidate_text(data_dir, line["paper_id"]))
+        text = candidate_text(data_dir, line["paper_id"])
+        alloys = collision.likely_alloys(text)
+        removed = len(collision.removed_distractors(alloys, distractors))
+        hit = collision.studies_any(text, promoted)
+        if hit is not None:
+            skip = SKIPPED_COLLISION_STOP
+        elif removed > collision.MAX_REMOVED_PER_PAPER:
+            skip = SKIPPED_STOP
+        else:
+            skip = None
         plan.append(
             {
                 "paper_id": line["paper_id"],
                 "total": line["total"],
                 "likely_alloys": sorted(alloys),
-                "removed_estimate": len(collision.removed_distractors(alloys, distractors)),
+                "removed_estimate": removed,
+                "studies_promoted": list(hit) if hit is not None else None,
+                "skip": skip,
             }
         )
     return sorted(plan, key=lambda e: (e["removed_estimate"], -e["total"], e["paper_id"]))
+
+
+def plan_skips(plan: list[dict]) -> dict[str, dict]:
+    """The skip-line fields (SKIP_FIELDS) of each skipped entry of a candidate plan, by paper_id, for run_extraction.
+
+    Worked example: an entry with skip "skipped_collision_cost" and removed_estimate 6 gives
+    {"stop": "skipped_collision_cost", "removed_estimate": 6, "studies_promoted": None}.
+    """
+    return {
+        entry["paper_id"]: {"stop": entry["skip"], **{key: entry[key] for key in SKIP_FIELDS[1:]}}
+        for entry in plan
+        if entry["skip"] is not None
+    }
+
+
+def skip_reason(line: dict) -> str:
+    """Why a paper was skipped, from its skip line or plan_skips entry.
+
+    Worked examples: "it would remove 6 distractors", or, for a paper that writes Al0.3CoCrFeNi 5 times while that
+    alloy is promoted, "it studies the promoted alloy Al0.070Co0.233Cr0.233Fe0.233Ni0.233 (5 mentions)".
+    """
+    if line["stop"] == SKIPPED_COLLISION_STOP:
+        key, n = line["studies_promoted"]
+        return f"it studies the promoted alloy {key} ({n} mentions)"
+    return f"it would remove {line['removed_estimate']} distractors"
+
+
+def is_final(line: dict) -> bool:
+    """True when a paper's latest extract line ends it for good: a reply was received (ruling R10).
+
+    An api_error line got no reply, so the paper is tried again. A skip line is computed again on every run
+    (ruling R22), so it is not final either.
+    """
+    return line["stop"] != "api_error" and line["stop"] not in SKIP_STOPS
 
 
 def calibration_problem(data_dir: Path) -> str | None:
@@ -678,18 +739,24 @@ def run_extraction(
     budget_usd: float,
     extractor: Extractor,
     max_new: int | None = None,
-    skip: dict[str, int] | None = None,
+    skip: dict[str, dict] | None = None,
 ) -> dict:
     """Run the extractor over the jobs in order and return a summary.
 
     One line {"paper_id", "kind", **record} is appended to extract.jsonl per paper, and annotations/<id>.json is
-    written when the record is ok. A reply that was received is final, so a rerun skips every paper that has a
-    line whose stop is not "api_error". The budget is the sum of cost_usd over ALL lines of this kind, including
-    old api_error lines. The run stops before the next paper once that sum reaches the budget. Worked example:
-    with budget 1.5 and papers that cost 1.0 each, two papers run (1.0 is under 1.5, 2.0 is not).
+    written when the record is ok. A reply that was received is final, so a rerun skips every paper whose latest
+    line is final (is_final). The budget is the sum of cost_usd over ALL lines of this kind, including old
+    api_error lines. The run stops before the next paper once that sum reaches the budget. Worked example: with
+    budget 1.5 and papers that cost 1.0 each, two papers run (1.0 is under 1.5, 2.0 is not).
 
-    skip maps a candidate id to its estimate of removed distractors. Such a paper is not extracted. It gets a free
-    line with stop "skipped_collision_cost" and removed_estimate, and it counts neither for the budget nor for max_new.
+    skip maps a candidate id to the fields of its skip line (plan_skips). Such a paper is not extracted. It gets a
+    free line with those fields, and it counts neither for the budget nor for max_new. A skip line is not final:
+    the caller computes the skips again on every run. A paper that is no longer in skip is extracted, and one that
+    is still in skip gets a new line only when its fields changed. Worked example: a paper skipped with estimate 6
+    keeps its one line while the estimate stays 6, gets a second line when it becomes 7, and is extracted when it
+    drops to 5.
+    If the extractor raises with a partial_record on the error (run_extractor does this for an API error that
+    would fail every paper), that record is appended first, so the cost of its paid turns stays in the budget.
     max_new is the most papers sent to the extractor in this run.
     """
     extract_path = silver_path(data_dir, EXTRACT_FILE)
@@ -699,17 +766,14 @@ def run_extraction(
     spent, n_run, stopped = spent_before, 0, ""
     new_lines = []
     for paper_id, text in jobs:
-        if paper_id in done and done[paper_id]["stop"] != "api_error":
+        latest = done.get(paper_id)
+        if latest is not None and is_final(latest):
             continue
         if skip is not None and paper_id in skip:
-            line = {
-                "paper_id": paper_id,
-                "kind": kind,
-                "ok": False,
-                "stop": SKIPPED_STOP,
-                "cost_usd": 0.0,
-                "removed_estimate": skip[paper_id],
-            }
+            fields = skip[paper_id]
+            if latest is not None and all(latest.get(key) == fields.get(key) for key in SKIP_FIELDS):
+                continue  # skipped for the same reason as last time, so the line that is there still holds
+            line = {"paper_id": paper_id, "kind": kind, "ok": False, "cost_usd": 0.0, **fields}
         else:
             if max_new is not None and n_run >= max_new:
                 stopped = "max_new"
@@ -746,8 +810,8 @@ def run_extraction(
 
 def _line_text(line: dict) -> str:
     """One report line, such as "PMC123: submitted after 4 turns, 2 validations, $0.84"."""
-    if line["stop"] == SKIPPED_STOP:
-        return f"{line['paper_id']}: skipped, it would remove {line['removed_estimate']} distractors"
+    if line["stop"] in SKIP_STOPS:
+        return f"{line['paper_id']}: skipped, {skip_reason(line)}"
     return (
         f"{line['paper_id']}: {line['stop']} after {line['n_turns']} turns, "
         f"{line['n_validations']} validations, ${line['cost_usd']:.2f}"
@@ -755,24 +819,41 @@ def _line_text(line: dict) -> str:
 
 
 def _print_dry_run(data_dir: Path, kind: str, jobs: list[tuple[str, str]], plan: list[dict], max_new: int | None):
-    """Print what a real run would do, without any API call. The estimate is the mean gold cost times the count."""
+    """Print what a real run would do, without any API call. The estimate is the mean gold cost times the count.
+
+    A paper is "done" when its latest line is final (is_final). A paper with only a skip line is shown with the
+    skip of now, because a real run computes the skips again too. For candidates, a last line counts the skips,
+    such as "papers skipped: 2 (1 would remove more than 5 distractors, 1 studies a promoted alloy)".
+    """
     lines = read_jsonl(silver_path(data_dir, EXTRACT_FILE))
-    finished = {line["paper_id"] for line in lines if line["kind"] == kind and line["stop"] != "api_error"}
+    latest = latest_by([line for line in lines if line["kind"] == kind])
     info_by_id = {entry["paper_id"]: entry for entry in plan}
+    skips = plan_skips(plan)
     limit = collision.MAX_REMOVED_PER_PAPER
     planned = 0
-    print(f"plan for {kind} papers (a paper that would remove more than {limit} distractors is skipped):")
+    skipped: Counter[str] = Counter()
+    print(
+        f"plan for {kind} papers (a paper is skipped when it studies an alloy of a promoted paper, or when it would"
+        f" remove more than {limit} distractors):"
+    )
     for paper_id, _ in jobs:
         info = info_by_id.get(paper_id)
         detail = f" (total {info['total']}, would remove {info['removed_estimate']})" if info else ""
-        if paper_id in finished:
+        if paper_id in latest and is_final(latest[paper_id]):
             status = "done"
-        elif info and info["removed_estimate"] > limit:
-            status = "skipped"
+        elif paper_id in skips:
+            status = f"skipped, {skip_reason(skips[paper_id])}"
+            skipped[skips[paper_id]["stop"]] += 1
         else:
             status = "planned"
             planned += 1
         print(f"  {paper_id}{detail}: {status}")
+    if kind == "candidate":
+        n_promoted = skipped[SKIPPED_COLLISION_STOP]
+        print(
+            f"papers skipped: {skipped.total()} ({skipped[SKIPPED_STOP]} would remove more than {limit} distractors,"
+            f" {n_promoted} {'studies' if n_promoted == 1 else 'study'} a promoted alloy)"
+        )
     if max_new is not None:
         planned = min(planned, max_new)
     gold_costs = [line["cost_usd"] for line in lines if line["kind"] == "gold"]
@@ -802,17 +883,13 @@ def main(argv: list[str] | None = None) -> None:
     kind = "gold" if args.gold else "candidate"
     problem = None if args.gold else calibration_problem(args.data)
     plan: list[dict] = []
-    skip: dict[str, int] | None = None
+    skip: dict[str, dict] | None = None
     if args.gold:
         jobs = gold_jobs(args.data)
     else:
         plan = candidate_plan(args.data)
         jobs = [(entry["paper_id"], candidate_text(args.data, entry["paper_id"])) for entry in plan]
-        skip = {
-            e["paper_id"]: e["removed_estimate"]
-            for e in plan
-            if e["removed_estimate"] > collision.MAX_REMOVED_PER_PAPER
-        }
+        skip = plan_skips(plan)
 
     if args.dry_run:
         if problem:

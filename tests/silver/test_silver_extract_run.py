@@ -5,18 +5,23 @@ import json
 import anthropic
 import pytest
 
+from alloy_rag.data.compositions import composition_key
 from alloy_rag.data.gold import gold_paper_ids
 from alloy_rag.silver import extract
+from alloy_rag.silver.collision import PROMOTED_FILE
 from alloy_rag.silver.extract import (
     ANNOTATION_DIR,
     CALIBRATION_FILE,
     EXTRACT_FILE,
+    SKIPPED_COLLISION_STOP,
+    SKIPPED_STOP,
     calibration_problem,
     candidate_plan,
     gold_jobs,
+    plan_skips,
     run_extraction,
 )
-from alloy_rag.silver.ledger import append_jsonl, read_jsonl, silver_path
+from alloy_rag.silver.ledger import append_jsonl, read_jsonl, silver_path, write_json
 from alloy_rag.silver.score import SCORES_FILE
 
 ANNOTATION = {"materials": []}
@@ -138,13 +143,112 @@ def test_a_candidate_that_would_remove_more_than_5_distractors_is_skipped_for_fr
     plan = candidate_plan(data_v2)
     assert plan[0]["removed_estimate"] == 6
 
+    assert plan[0]["skip"] == SKIPPED_STOP
+
     calls = []
-    skip = {e["paper_id"]: e["removed_estimate"] for e in plan}
-    run_extraction([("PMC300", text)], "candidate", data_v2, 100.0, fake_extractor(calls=calls), skip=skip)
+    run_extraction([("PMC300", text)], "candidate", data_v2, 100.0, fake_extractor(calls=calls), skip=plan_skips(plan))
 
     (line,) = read_jsonl(silver_path(data_v2, EXTRACT_FILE))
     assert (line["stop"], line["cost_usd"], line["removed_estimate"]) == ("skipped_collision_cost", 0.0, 6)
     assert calls == []
+
+
+def run_candidates(data_dir, calls):
+    """One candidate run as main does it: the plan is computed again from the files of now."""
+    plan = candidate_plan(data_dir)
+    jobs = [(e["paper_id"], silver_path(data_dir, f"candidates/{e['paper_id']}.md").read_text()) for e in plan]
+    return run_extraction(jobs, "candidate", data_dir, 100.0, fake_extractor(calls=calls), skip=plan_skips(plan))
+
+
+def candidate_stops(data_dir):
+    return [(line["stop"], line.get("removed_estimate")) for line in read_jsonl(silver_path(data_dir, EXTRACT_FILE))]
+
+
+def test_a_skip_is_recomputed_on_every_run_and_written_again_only_when_it_changes(data_v2):
+    text = "We made Al0.7CoCrFeNi here. " * 5
+    distractors = data_v2 / "papers" / "distractors"
+    for n in range(6):
+        (distractors / f"PMC9{n}.md").write_text(text, encoding="utf-8")
+    add_scores(data_v2, {"PMC300": (9, text)})
+    calls = []
+
+    run_candidates(data_v2, calls)
+    run_candidates(data_v2, calls)
+    # Nothing changed, so the second run wrote no second skip line, and the skip line did not count as done.
+    assert candidate_stops(data_v2) == [(SKIPPED_STOP, 6)]
+
+    (distractors / "PMC96.md").write_text(text, encoding="utf-8")
+    run_candidates(data_v2, calls)
+    assert candidate_stops(data_v2) == [(SKIPPED_STOP, 6), (SKIPPED_STOP, 7)]
+    assert calls == []
+
+    # Two distractors leave the corpus (a promote removed them), so the estimate drops to 5 and the paper runs.
+    (distractors / "PMC95.md").unlink()
+    (distractors / "PMC96.md").unlink()
+    summary = run_candidates(data_v2, calls)
+    assert calls == ["PMC300"] and summary["n_run"] == 1
+    assert candidate_stops(data_v2)[-1] == ("submitted", None)
+
+    # A received reply is final: a later skip does not replace it, and nothing runs again.
+    for n in range(5, 9):
+        (distractors / f"PMC9{n}.md").write_text(text, encoding="utf-8")
+    run_candidates(data_v2, calls)
+    assert calls == ["PMC300"] and len(candidate_stops(data_v2)) == 3
+
+
+def test_an_api_error_line_is_replaced_by_a_skip_when_the_paper_would_now_be_skipped(data_v2):
+    text = "We made Al0.7CoCrFeNi here. " * 5
+    for n in range(6):
+        (data_v2 / "papers" / "distractors" / f"PMC9{n}.md").write_text(text, encoding="utf-8")
+    add_scores(data_v2, {"PMC300": (9, text)})
+    append_jsonl(silver_path(data_v2, EXTRACT_FILE),
+                 {"paper_id": "PMC300", "kind": "candidate", "ok": False, "stop": "api_error", "cost_usd": 0.4})  # fmt: skip
+    calls = []
+    summary = run_candidates(data_v2, calls)
+    assert calls == [] and candidate_stops(data_v2)[-1] == (SKIPPED_STOP, 6)
+    # The old api_error line still counts for the budget.
+    assert summary["total_usd"] == pytest.approx(0.4)
+
+
+def write_promoted(data_dir, alloys):
+    write_json(silver_path(data_dir, PROMOTED_FILE),
+               {"target": 20, "promoted": [{"paper_id": "PMC1", "alloys": alloys, "removed": {}}], "removed_total": 0})  # fmt: skip
+
+
+def test_a_candidate_that_studies_a_promoted_alloy_is_skipped_until_it_no_longer_does(data_v2):
+    text = "We made Al0.3CoCrFeNi here. " * 5
+    key = composition_key("Al0.3CoCrFeNi")
+    add_scores(data_v2, {"PMC301": (8, text)})
+    write_promoted(data_v2, [key])
+
+    plan = candidate_plan(data_v2)
+    assert (plan[0]["skip"], plan[0]["studies_promoted"], plan[0]["removed_estimate"]) == (
+        SKIPPED_COLLISION_STOP, [key, 5], 0
+    )  # fmt: skip
+    calls = []
+    run_candidates(data_v2, calls)
+    run_candidates(data_v2, calls)
+    (line,) = read_jsonl(silver_path(data_v2, EXTRACT_FILE))
+    assert (line["stop"], line["ok"], line["cost_usd"], line["studies_promoted"]) == (
+        "skipped_collision", False, 0.0, [key, 5]
+    )  # fmt: skip
+    assert calls == []
+
+    # The promoted paper that had this alloy is no longer promoted, so the candidate is extracted.
+    write_promoted(data_v2, [composition_key("Al0.9CoCrFeNi")])
+    assert candidate_plan(data_v2)[0]["skip"] is None
+    run_candidates(data_v2, calls)
+    assert calls == ["PMC301"]
+
+
+def test_a_promoted_alloy_skip_comes_before_a_cost_skip(data_v2):
+    text = "We made Al0.7CoCrFeNi here. " * 5
+    for n in range(6):
+        (data_v2 / "papers" / "distractors" / f"PMC9{n}.md").write_text(text, encoding="utf-8")
+    add_scores(data_v2, {"PMC300": (9, text)})
+    write_promoted(data_v2, [composition_key("Al0.7CoCrFeNi")])
+    (entry,) = candidate_plan(data_v2)
+    assert (entry["skip"], entry["removed_estimate"]) == (SKIPPED_COLLISION_STOP, 6)
 
 
 def test_candidates_are_refused_without_a_passing_calibration(data_v2, capsys, monkeypatch):
@@ -210,6 +314,29 @@ def test_dry_run_calls_nothing_and_prints_the_plan(data_v2, capsys, monkeypatch)
     extract.main(args)
     assert "estimated cost: $2.00" in capsys.readouterr().out  # mean 1.0 times 2 planned papers
     assert not silver_path(data_v2, "cost_extract_candidate.json").exists()
+
+
+def test_dry_run_counts_the_skips_and_never_calls_a_skip_line_done(data_v2, capsys):
+    costly = "We made Al0.7CoCrFeNi here. " * 5
+    for n in range(6):
+        (data_v2 / "papers" / "distractors" / f"PMC9{n}.md").write_text(costly, encoding="utf-8")
+    on_promoted = "We made Al0.3CoCrFeNi here. " * 5
+    add_scores(
+        data_v2, {"PMC300": (9, costly), "PMC301": (8, on_promoted), "PMC302": (8, "We made Al0.2CoCrFeNi. " * 5)}
+    )
+    write_promoted(data_v2, [composition_key("Al0.3CoCrFeNi")])
+    append_jsonl(silver_path(data_v2, EXTRACT_FILE),
+                 {"paper_id": "PMC300", "kind": "candidate", "ok": False, "stop": SKIPPED_STOP, "cost_usd": 0.0,
+                  "removed_estimate": 6})  # fmt: skip
+
+    extract.main(["--data", str(data_v2), "--candidates", "--dry-run"])
+    out = capsys.readouterr().out
+    assert "PMC300 (total 9, would remove 6): skipped, it would remove 6 distractors" in out
+    key = composition_key("Al0.3CoCrFeNi")
+    assert f"PMC301 (total 8, would remove 0): skipped, it studies the promoted alloy {key} (5 mentions)" in out
+    assert "PMC302 (total 8, would remove 0): planned" in out
+    assert "papers skipped: 2 (1 would remove more than 5 distractors, 1 studies a promoted alloy)" in out
+    assert "papers to extract: 1" in out
 
 
 def test_budget_flag_is_required_without_dry_run(data_v2):

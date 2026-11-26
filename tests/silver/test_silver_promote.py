@@ -15,7 +15,7 @@ from alloy_rag.data.gold import gold_paper_ids
 from alloy_rag.data.ground_truth import GroundTruthRow, classify_source
 from alloy_rag.silver import collision
 from alloy_rag.silver.check import CHECK_FILE
-from alloy_rag.silver.extract import ANNOTATION_DIR, EXTRACT_FILE, SKIPPED_STOP
+from alloy_rag.silver.extract import ANNOTATION_DIR, EXTRACT_FILE, SKIPPED_COLLISION_STOP, SKIPPED_STOP
 from alloy_rag.silver.ledger import append_jsonl, read_jsonl, silver_path
 from alloy_rag.silver.pool import CANDIDATE_DIR, POOL_FILE
 from alloy_rag.silver.promote import (
@@ -485,6 +485,37 @@ def test_the_target_leaves_later_passing_papers_not_needed(promote_world):
     assert json.loads(silver_path(data_v2, PROMOTED_FILE).read_text())["target"] == 1
     # With no distractor removed, every row is written again byte for byte.
     assert (data_v2 / "distractors.csv").read_bytes() == (base / "distractors.csv").read_bytes()
+
+
+def test_a_skip_line_is_not_final_and_the_latest_extract_line_counts(promote_world):
+    data_v2, base = promote_world
+    extract_path = silver_path(data_v2, EXTRACT_FILE)
+    key = composition_key("Ti0.5NbTaZr")
+    # PMC910 passed the score; a later extract run found that it studies an alloy of a promoted paper.
+    append_jsonl(extract_path, {"paper_id": "PMC910", "kind": "candidate", "ok": False, "stop": SKIPPED_COLLISION_STOP,
+                                "cost_usd": 0.0, "removed_estimate": 0, "studies_promoted": [key, 6]})  # fmt: skip
+    # PMC907 was skipped as too costly, and a later run extracted it, because its estimate had dropped.
+    append_jsonl(extract_path, {"paper_id": "PMC907", "kind": "candidate", "ok": False, "stop": "refusal",
+                                "cost_usd": 1.0, "error": None})  # fmt: skip
+    entries = decide(data_v2, base)["candidates"]
+    assert (entries["PMC910"]["status"], entries["PMC910"]["reason"]) == (
+        "dropped_collision", f"skipped before extraction: it studies the promoted alloy {key} (6 mentions)"
+    )  # fmt: skip
+    assert entries["PMC910"]["removed_estimate"] == 0
+    assert (entries["PMC907"]["status"], entries["PMC907"]["removed_estimate"]) == ("dropped_extract", "")
+
+
+def test_the_extraction_order_skips_the_skip_lines(promote_world):
+    data_v2, base = promote_world
+    # PMC902 was skipped before any other candidate ran, and extracted after the others. Its place in the order is
+    # that of its extraction, so it is still the last of the three promoted papers.
+    extract_path = silver_path(data_v2, EXTRACT_FILE)
+    lines = read_jsonl(extract_path)
+    skip = {"paper_id": "PMC902", "kind": "candidate", "ok": False, "stop": SKIPPED_STOP, "cost_usd": 0.0,
+            "removed_estimate": 6}  # fmt: skip
+    extract_path.write_text("".join(json.dumps(line) + "\n" for line in [skip, *lines]), encoding="utf-8")
+    decision = decide(data_v2, base)
+    assert [entry["paper_id"] for entry in decision["promoted"]] == ["PMC900", "PMC901", "PMC902"]
 
 
 def test_decide_writes_nothing(promote_world):
