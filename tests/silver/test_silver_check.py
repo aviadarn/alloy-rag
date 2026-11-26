@@ -74,6 +74,7 @@ def test_the_prompt_holds_the_paper_the_question_and_the_value_rules():
     prompt = build_check_prompt("PAPER BODY", "What is X?")
     assert "PAPER BODY" in prompt and "What is X?" in prompt
     assert all(rule in prompt for rule in check.VALUE_RULES)
+    assert "Answer only from the paper text above. Do not run commands, and do not read or search any files." in prompt
 
 
 def test_the_spec_worked_example_fails():
@@ -250,3 +251,39 @@ def test_main_prints_counts_by_paper(data_v2, monkeypatch, capsys):
     check.main(["--data", str(data_v2), "--workers", "2"])
     out = capsys.readouterr().out
     assert "PMC1: 5 passed, 0 failed, 0 errors" in out and "total: 5 passed" in out
+
+
+def test_any_runner_exception_is_an_error_line(data_v2):
+    setup_questions(data_v2, paper_questions(5))
+
+    def broken(prompt, schema):
+        raise RuntimeError("boom")
+
+    result = run_checks(data_v2, broken, workers=1)
+    assert result["errors"] == 5 and result["failed"] == 0
+    assert all("RuntimeError" in line["error"] for line in read_jsonl(silver_path(data_v2, CHECK_FILE)))
+
+
+def test_a_bug_in_verdict_raises_and_is_not_written_as_an_error_line(data_v2):
+    broken = [{k: v for k, v in q.items() if k != "gold_unit"} for q in paper_questions(5)]
+    setup_questions(data_v2, broken)
+    with pytest.raises(KeyError):
+        run_checks(data_v2, lambda prompt, schema: found(), workers=1)
+    assert read_jsonl(silver_path(data_v2, CHECK_FILE)) == []
+
+
+def test_queued_questions_never_start_when_the_main_thread_fails(data_v2, monkeypatch):
+    setup_questions(data_v2, paper_questions(10))
+    calls = []
+
+    def runner(prompt, schema):
+        calls.append(prompt)
+        return found()
+
+    def failing_append(path, record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(check, "append_jsonl", failing_append)
+    with pytest.raises(OSError):
+        run_checks(data_v2, runner, workers=1)
+    assert len(calls) < 10

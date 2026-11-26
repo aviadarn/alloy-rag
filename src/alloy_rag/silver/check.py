@@ -57,7 +57,8 @@ class CheckError(Exception):
 
 def codex_command(work_dir: Path, schema_path: Path, out_path: Path, reasoning: str = CODEX_REASONING) -> list[str]:
     """The Codex command line. The prompt is read from stdin (the final "-"), the sandbox is read-only and the session
-    is ephemeral, so nothing is saved and Codex can read nothing but the empty work folder."""
+    is ephemeral. The work folder is empty and writes are blocked. Reads elsewhere on disk are still possible, so the
+    prompt itself forbids running commands and reading files."""
     return [
         "codex", "exec", "-m", CODEX_MODEL,
         "-c", f'model_reasoning_effort="{reasoning}"',
@@ -91,7 +92,7 @@ def validate_answer(answer: object) -> dict:
 def codex_runner(prompt: str, schema: dict, reasoning: str = CODEX_REASONING, timeout_s: int = TIMEOUT_S) -> dict:
     """Ask Codex one question in a fresh, empty folder, and return its answer.
 
-    The prompt goes on stdin. The work folder (-C) stays empty, so Codex can read nothing but the prompt. The schema
+    The prompt goes on stdin. The work folder (-C) stays empty and writes are blocked. Reads elsewhere are possible, so the prompt forbids them. The schema
     and the output file live in a second folder. Both folders are removed afterwards.
     """
     with (
@@ -130,6 +131,7 @@ def build_check_prompt(paper_text: str, question: str) -> str:
             "Answer from the paper only.",
             *VALUE_RULES,
             "- If the paper does not give this value, set not_found to true, and value and unit to null.",
+            "- Answer only from the paper text above. Do not run commands, and do not read or search any files.",
             '- In "where", say in a few words where in the paper you found the value (a table, a figure or a sentence).',
             "",
             "PAPER",
@@ -187,10 +189,12 @@ def _check_one(question: dict, paper_text: str, runner: Runner) -> dict:
     }
     try:
         answer = validate_answer(runner(build_check_prompt(paper_text, question["question"]), ANSWER_SCHEMA))
+    except Exception as error:  # noqa: BLE001 - a Codex fault is recorded and retried later, never a failed question.
+        line["error"] = f"{type(error).__name__}: {error}"
+    else:
+        # Outside the try on purpose: a bug in our own verdict code must raise loudly, not become a retry line.
         line.update({k: answer[k] for k in ("value", "unit", "not_found", "where")})
         line["passed"], line["reason"] = verdict(question, answer)
-    except Exception as error:  # noqa: BLE001 - any failure is recorded and retried later, never counted as a failed question.
-        line["error"] = f"{type(error).__name__}: {error}"
     line["seconds"] = round(time.monotonic() - started, 2)
     return line
 
@@ -210,7 +214,8 @@ def run_checks(data_dir: Path, runner: Runner, workers: int = WORKERS, limit: in
         todo = todo[:limit]
     texts = {paper_id: candidate_text(data_dir, paper_id) for paper_id in {q["paper_id"] for q in todo}}
     result = {"asked": len(todo), "passed": 0, "failed": 0, "errors": 0, "by_paper": {}}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = [pool.submit(_check_one, q, texts[q["paper_id"]], runner) for q in todo]
         for future in as_completed(futures):
             line = future.result()
@@ -218,6 +223,9 @@ def run_checks(data_dir: Path, runner: Runner, workers: int = WORKERS, limit: in
             key = "errors" if line["passed"] is None else ("passed" if line["passed"] else "failed")
             result[key] += 1
             result["by_paper"].setdefault(line["paper_id"], Counter())[key] += 1
+    finally:
+        # On Ctrl-C or an exception, queued questions must not start. One that is already running may finish.
+        pool.shutdown(wait=False, cancel_futures=True)
     return result
 
 
