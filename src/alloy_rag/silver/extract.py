@@ -35,10 +35,24 @@ breakpoints:
 - the automatic one (cache_control at the top level), which moves to the end of the conversation as it grows. Each
   turn sends the whole conversation again, so this lets a turn read the earlier turns from the cache.
 
+Each request streams (ruling R12). One turn must hold the model's thinking and the whole annotation. The
+annotation alone is about 7.7k tokens for the largest gold paper, and can be more for a long candidate, so
+MAX_TOKENS is 32000. The SDK refuses a request that is not streamed when its max_tokens means it could run longer
+than 10 minutes: it allows 128,000 tokens per hour, so 600 seconds is about 21,000 tokens, and 32000 is over
+that. So each turn opens a stream and waits for the whole message (stream.get_final_message()). The limit
+matters for the budget too: a reply cut off at max_tokens is paid for and final (R10), so a limit that is too
+low would waste the whole paper. The request does not set eager_input_streaming, so the final message holds each
+tool input complete, as the API parsed it. The validator checks it anyway.
+
 Errors and endings. A reply that was received is final and is never asked for again (ruling R10):
 - A retryable API error (a dropped connection, a rate limit, a server error) got no reply, so it is tried once
   more. If it fails again, the paper ends with stop "api_error", and the cost of the turns before it stays in the
   record. The driver may run such a paper again later.
+- A stream can also fail after it has started, and then it gives no complete reply either. The API may send an
+  error event such as "overloaded_error", which the SDK raises as an APIStatusError with the stream's HTTP status
+  200. Or the connection may drop while the stream is read, which the SDK raises as an httpx2 transport error
+  that it does not wrap. Both are retried in the same way. An error event of another type, such as
+  "invalid_request_error", is raised (see _may_retry).
 - Any other API error, such as a bad key, would fail every paper, so it is raised and stops the run.
 - A refusal ends the paper with stop "refusal". A reply cut off at max_tokens ends it with stop "max_tokens",
   because a cut-off tool call cannot be run. An empty reply ends it with stop "empty_reply"; it is not sent back,
@@ -49,6 +63,7 @@ import functools
 import json
 
 import anthropic
+import httpx2
 from litxbench.core.enums import CASTING_KINDS, MELTING_KINDS, ProcessKind
 from litxbench.litxalloy import papers as litxbench_papers
 
@@ -65,7 +80,7 @@ from alloy_rag.silver.schema import (
 
 MODEL = "claude-opus-5-5"
 EFFORT = "medium"
-MAX_TOKENS = 16000  # per turn, thinking included
+MAX_TOKENS = 32000  # per turn, thinking included (ruling R12)
 MAX_VALIDATIONS = 6
 MAX_TURNS = 12
 MAX_ATTEMPTS = 2  # one call and one retry, for a retryable API error only
@@ -108,7 +123,7 @@ TOOLS = [VALIDATE_TOOL, SUBMIT_TOOL]
 # Short notes on the known property names whose meaning is not plain from the name. The notes follow the comments of
 # LitXBench's AlloyMeasurementKind. A name without a note means what it says.
 PROPERTY_NOTES = {
-    "vickers_hardness": "Vickers hardness, with the unit HV",
+    "vickers_hardness": "Vickers hardness, in HV or in the paper's MPa or GPa",
     "yield_strength_tension": "yield strength or 0.2% offset yield stress in a tensile test",
     "ultimate_tensile_strength": "UTS, tensile strength, the highest stress in a tensile test",
     "ultimate_strain_tension": "the strain at the ultimate tensile strength",
@@ -270,7 +285,8 @@ def system_prompt(example_ids: tuple[str, str]) -> str:
         '- Do not use superscripts such as m², or middle dots such as MPa·m: write "meter ** 2" and',
         '  "megapascal * meter".',
         "- A unit has at most 100 characters.",
-        '- Write "HV" for every Vickers hardness, also when the paper writes the load, such as HV0.5.',
+        '- When the paper gives a Vickers hardness in HV, also with a load such as HV0.5 or HV10, write "HV". When it',
+        '  gives the hardness in MPa or GPa, keep that unit, for example 4.9 with "gigapascal".',
         "",
         "## Test conditions",
         "- Give the test temperature when the paper states one, with the paper's own number and unit. Room",
@@ -386,27 +402,53 @@ def run_extractor(client, paper_text: str, example_ids: tuple[str, str]) -> tupl
 def _create(client, system: list[dict], messages: list[dict]):
     """One model turn: (response, None), or (None, error) when a retryable error failed twice. Other errors raise.
 
-    A retry sends exactly the same request, because a call that raised added nothing to the messages.
+    The request streams, and the reply is the stream's final message. A retry sends exactly the same request,
+    because a call that raised added nothing to the messages.
     """
+    request = {
+        "model": MODEL,
+        "max_tokens": MAX_TOKENS,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": EFFORT},
+        "system": system,
+        "tools": TOOLS,
+        "messages": messages,
+        "cache_control": {"type": "ephemeral"},
+    }
     error = None
     for _ in range(MAX_ATTEMPTS):
         try:
-            response = client.messages.create(
-                model=MODEL,
-                max_tokens=MAX_TOKENS,
-                thinking={"type": "adaptive"},
-                output_config={"effort": EFFORT},
-                system=system,
-                tools=TOOLS,
-                messages=messages,
-                cache_control={"type": "ephemeral"},
-            )
+            with client.messages.stream(**request) as stream:
+                response = stream.get_final_message()
             return response, None
-        except anthropic.APIError as caught:
-            if not is_retryable(caught):
+        except (anthropic.APIError, httpx2.TransportError) as caught:
+            if not _may_retry(caught):
                 raise
             error = describe_error(caught)
     return None, error
+
+
+# The error types of an error event that the API sends inside a stream that has already started, when it fails on
+# its side. They mean the same as the statuses 429, 5xx and 529 that answer.is_retryable retries before a stream
+# starts. Any other error type inside a stream is raised.
+_STREAM_RETRYABLE_TYPES = {"overloaded_error", "api_error", "rate_limit_error", "timeout_error"}
+
+
+def _may_retry(error: Exception) -> bool:
+    """Say whether a call that got no complete reply may be tried again. Any other error is raised.
+
+    - A retryable API error, as in answer.py: a dropped connection, a timeout, a rate limit or a server error.
+    - An error event inside a stream that had already started. The stream's HTTP status was 200, so the SDK raises
+      a plain APIStatusError with status_code 200, and the event's body names the type. Worked example: an event
+      of type "overloaded_error" is retried, and one of type "invalid_request_error" is raised.
+    - A transport error of httpx2 (the SDK's HTTP library) while the stream is read, such as a dropped connection.
+      The SDK wraps such an error as APIConnectionError only while it opens the stream, not while it reads it.
+    """
+    if isinstance(error, httpx2.TransportError):
+        return True
+    if isinstance(error, anthropic.APIStatusError) and error.status_code == 200:
+        return error.type in _STREAM_RETRYABLE_TYPES
+    return is_retryable(error)
 
 
 def _add_turn(record: dict, response) -> None:

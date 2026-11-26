@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import anthropic
 import httpx
+import httpx2
 import pytest
 from litxbench.litxalloy import papers
 
@@ -102,22 +103,55 @@ BAD_UNIT = annotation(measurement(unit="megapascalz"))
 # --- Fakes, as in tests/test_agent.py ---
 
 
-class FakeMessages:
-    """Stands in for client.messages: returns or raises the given replies in order.
+class MidStream:
+    """A scripted error that the stream raises while it is read, after it has opened, as a real stream can."""
 
-    It records a deep copy of every call, so a later change to the messages list cannot hide what was sent.
+    def __init__(self, error: BaseException):
+        self.error = error
+
+
+class FakeStream:
+    """Stands in for the SDK's MessageStreamManager: a context manager whose final message is the scripted reply.
+
+    A scripted error is raised when the stream opens, as the SDK raises an HTTP error status. A MidStream error is
+    raised by get_final_message, as the SDK raises an error event or a dropped connection while it reads the stream.
+    """
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.closed = False
+
+    def __enter__(self):
+        if isinstance(self.reply, BaseException):
+            raise self.reply
+        return self
+
+    def __exit__(self, *exc_info):
+        self.closed = True
+        return False
+
+    def get_final_message(self):
+        if isinstance(self.reply, MidStream):
+            raise self.reply.error
+        return self.reply
+
+
+class FakeMessages:
+    """Stands in for client.messages: each stream gives or raises the next of the given replies.
+
+    It records a deep copy of every call, so a later change to the messages list cannot hide what was sent. It has
+    no create method, so a request that does not stream fails.
     """
 
     def __init__(self, replies):
         self.replies = list(replies)
         self.calls = []
+        self.streams = []
 
-    def create(self, **kwargs):
+    def stream(self, **kwargs):
         self.calls.append(copy.deepcopy(kwargs))
-        reply = self.replies.pop(0)
-        if isinstance(reply, BaseException):
-            raise reply
-        return reply
+        self.streams.append(FakeStream(self.replies.pop(0)))
+        return self.streams[-1]
 
 
 class FakeClient:
@@ -170,6 +204,12 @@ REQUEST = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
 
 def status_error(error_class, status: int):
     return error_class("error", response=httpx.Response(status, request=REQUEST), body=None)
+
+
+def stream_error_event(error_type: str):
+    """An error event inside a stream that has started, as the SDK raises it: an APIStatusError with status 200."""
+    body = {"type": "error", "error": {"type": error_type, "message": "the stream failed"}}
+    return anthropic.APIStatusError(str(body), response=httpx.Response(200, request=REQUEST), body=body)
 
 
 def run(replies, paper=PAPER):
@@ -398,6 +438,41 @@ def test_a_retryable_error_once_is_tried_again_with_the_same_messages(error):
 @pytest.mark.parametrize(
     "error",
     [
+        stream_error_event("overloaded_error"),
+        stream_error_event("api_error"),
+        httpx2.ReadError("peer closed connection without sending complete message body"),
+        httpx2.ReadTimeout("the read timed out"),
+    ],
+)
+def test_a_stream_that_fails_after_it_opened_is_tried_again_and_then_is_api_error(error):
+    # The stream opened, so the SDK did not wrap these as API errors with a retryable status. They still got no
+    # complete reply, so they are retried once, and a second failure ends the paper with stop "api_error".
+    client, record, result = run([reply(validate(VALID, "t1")), MidStream(error), reply(submit(VALID, "t2"))])
+    assert len(client.messages.calls) == 3
+    assert (record["stop"], record["n_turns"], result) == ("submitted", 2, VALID)
+
+    client, record, result = run([reply(validate(VALID, "t1")), MidStream(error), MidStream(error)])
+    assert (record["stop"], record["n_turns"], result) == ("api_error", 1, None)
+    assert record["error"].startswith(type(error).__name__)
+    assert record["cost_usd"] == pytest.approx(turn_cost(1))
+
+
+def test_an_error_event_of_another_type_inside_a_stream_raises():
+    client = FakeClient([MidStream(stream_error_event("invalid_request_error")), reply(submit(VALID))])
+    with pytest.raises(anthropic.APIStatusError):
+        run_extractor(client, PAPER, EXAMPLES)
+    assert len(client.messages.calls) == 1
+
+
+def test_every_stream_is_closed():
+    failure = MidStream(stream_error_event("overloaded_error"))
+    client, _record, _result = run([reply(validate(VALID, "t1")), failure, reply(submit(VALID, "t2"))])
+    assert [stream.closed for stream in client.messages.streams] == [True, True, True]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
         status_error(anthropic.PermissionDeniedError, 403),
         status_error(anthropic.BadRequestError, 400),
         status_error(anthropic.NotFoundError, 404),
@@ -420,7 +495,7 @@ def test_each_request_sets_adaptive_thinking_medium_effort_and_three_cache_break
     for call in client.messages.calls:
         assert call["model"] == "claude-opus-5-5" and call["thinking"] == {"type": "adaptive"}
         assert call["output_config"] == {"effort": "medium"} and call["cache_control"] == {"type": "ephemeral"}
-        assert call["max_tokens"] == 16000
+        assert call["max_tokens"] == 32000
         # Breakpoint 1 is the system prompt (with the tools before it), breakpoint 2 the paper, and the top-level
         # cache_control is breakpoint 3, which moves to the end of the conversation as it grows.
         assert call["system"] == [
@@ -545,6 +620,19 @@ def test_the_system_prompt_states_the_unit_spelling_of_the_validator():
     assert '"second ** -1", not "1/s"' in prompt
     assert "m²" in prompt and "·" in prompt
     assert "100 characters" in prompt
+
+
+def test_a_vickers_hardness_in_mpa_or_gpa_keeps_its_unit():
+    # In LitXBench's units, 1 HV is 9.807 MPa. A hardness that the paper gives as 4.9 GPa, written as 4.9 HV, would
+    # be wrong by about 100 times, so only a hardness given in HV is written in HV.
+    prompt = system_prompt(EXAMPLES)
+    words = " ".join(prompt.split())  # the prompt's words, without its line breaks
+    assert (
+        'When the paper gives a Vickers hardness in HV, also with a load such as HV0.5 or HV10, write "HV". When it'
+        ' gives the hardness in MPa or GPa, keep that unit, for example 4.9 with "gigapascal".'
+    ) in words
+    assert "  - vickers_hardness: Vickers hardness, in HV or in the paper's MPa or GPa\n" in prompt
+    assert "for every Vickers hardness" not in words
 
 
 # Every unit that the prompt recommends. Each one must pass the validator, so the model never wastes a validate
