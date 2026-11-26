@@ -12,7 +12,7 @@ import pytest
 from alloy_rag.chunking import load_corpus
 from alloy_rag.data.compositions import composition_key
 from alloy_rag.data.gold import gold_paper_ids
-from alloy_rag.data.ground_truth import GroundTruthRow
+from alloy_rag.data.ground_truth import GroundTruthRow, classify_source
 from alloy_rag.silver import collision
 from alloy_rag.silver.check import CHECK_FILE
 from alloy_rag.silver.extract import ANNOTATION_DIR, EXTRACT_FILE, SKIPPED_STOP
@@ -23,8 +23,10 @@ from alloy_rag.silver.promote import (
     PAPER_PASS_SHARE,
     PROMOTED_FILE,
     TARGET,
+    CopiedTextError,
     decide,
     main,
+    paper_headings,
     paper_verdict,
     promote,
     text_free_question,
@@ -64,20 +66,28 @@ GOLD_TOTAL = 7
 # Sentences of every candidate text. The annotations and the check copy them, the committed files must not.
 QUOTE = "The yield strength of the alloy reached 1250 MPa after the final heat treatment."
 DESCRIPTION = "The ingots were flipped and remelted five times to make them homogeneous."
+# Sources that look like pointers to classify_source but carry paper text (ruling R19). NUMBER_QUOTE is a part of
+# QUOTE that starts with a number, so classify_source calls it a section.
+NUMBER_QUOTE = "1250 MPa after the final heat treatment"
+TABLE_QUOTE = "Table 2 shows that the alloy reached 400 MPa after annealing at 900 C for 2 h and then fractured"
+FIGURE_QUOTE = "Fig. 5 The yield strength increases with the Al content"
+# Two headings of every candidate text. The long one has 10 words, so it holds 8-word runs of the paper.
 SECTION = "3.2. Mechanical Properties"
+LONG_SECTION = "3.1. Microstructure of the as-cast and annealed alloys"
 WHERE = f"Results section: {QUOTE}"
 
 
 def paper_text(alloy: str, extra: str = "") -> str:
     """A candidate text that names its alloy three times, so it studies no alloy (that needs 5 mentions)."""
     return (
-        f"# A study of {alloy}\n\nWe made {alloy} by arc melting. {DESCRIPTION} {QUOTE}\n\n"
+        f"# A study of {alloy}\n\n## {LONG_SECTION}\n\nWe made {alloy} by arc melting. {DESCRIPTION}\n\n"
+        f"## {SECTION}\n\n{QUOTE} {TABLE_QUOTE}.\n\n{FIGURE_QUOTE}.\n\n"
         f"| Alloy | Yield strength (MPa) |\n| --- | --- |\n| {alloy} | 1250 |\n\n{extra}"
     )
 
 
 def annotation(alloy: str) -> dict:
-    """One material with a described process and three values: a quote source, a table and a section heading."""
+    """One material with a described process and six values, one for each kind of source the rule handles."""
     event = {"temperature": None, "temperature_unit": None, "duration": None, "duration_unit": None}
     measurement = {
         "qualifier": "EXACT",
@@ -110,7 +120,10 @@ def annotation(alloy: str) -> dict:
                 "measurements": [
                     {**measurement, "property": "yield_strength_tension", "value": 1250, "source": QUOTE},
                     {**measurement, "property": "yield_strength_compression", "value": 1500, "source": "Table 1"},
-                    {**measurement, "property": "ultimate_strength_tension", "value": 1400, "source": SECTION},
+                    {**measurement, "property": "ultimate_tensile_strength", "value": 1400, "source": LONG_SECTION},
+                    {**measurement, "property": "fracture_strength_tension", "value": 1250, "source": NUMBER_QUOTE},
+                    {**measurement, "property": "ultimate_compressive_strength", "value": 400, "source": TABLE_QUOTE},
+                    {**measurement, "property": "fracture_strength_compression", "value": 900, "source": FIGURE_QUOTE},
                 ],
             }
         ]
@@ -120,7 +133,7 @@ def annotation(alloy: str) -> dict:
 def question(qid: str, paper_id: str, answerable: bool, source: str) -> dict:
     """A test2 record with the fields of a real one. Its alloy is the paper's alloy."""
     alloy = ALLOY[paper_id]
-    source_type = {QUOTE: "quote", "Table 1": "table", SECTION: "section", "": ""}[source]
+    source_type = classify_source(source) if source else ""
     record = {
         "qid": qid,
         "paper_id": paper_id,
@@ -130,7 +143,7 @@ def question(qid: str, paper_id: str, answerable: bool, source: str) -> dict:
         "gold_value": 1250.0 if answerable else None,
         "gold_unit": "megapascal" if answerable else "HV",
         "qualifier": "EXACT" if answerable else "",
-        "sibling_values": [],
+        "sibling_values": [{"value": 1500.0, "unit": "megapascal", "process_text": "arc melting", "conditions": ""}],
         "source": source,
         "source_type": source_type,
         "figure_only": False,
@@ -252,7 +265,8 @@ def promote_world(data_v2: Path) -> tuple[Path, Path]:
         records = []
         for i in range(n_answerable + n_unanswerable):
             answerable = i < n_answerable
-            source = (QUOTE if i == 0 else SECTION if i == 1 else "Table 1") if answerable else ""
+            sources = [QUOTE, SECTION, NUMBER_QUOTE, TABLE_QUOTE]
+            source = (sources[i] if i < len(sources) else "Table 1") if answerable else ""
             records.append(question(f"q{number:04d}", pmcid, answerable, source))
             number += 1
         for record in records:
@@ -576,23 +590,39 @@ def test_committed_outputs_hold_no_paper_text(promote_world):
     ground_truth = read_csv(data_v2 / "silver_ground_truth.csv")
     assert list(ground_truth[0]) == [f.name for f in fields(GroundTruthRow)]
     assert {row["paper_id"] for row in ground_truth} == {"PMC900", "PMC901", "PMC902"}
-    assert {row["source"] for row in ground_truth} == {"quote", "Table 1", SECTION}
+    # QUOTE and NUMBER_QUOTE become "quote", the long table and figure sources keep their pointers, and the long
+    # heading stays as a section, with a source_type that matches each committed source.
+    assert {(row["source"], row["source_type"]) for row in ground_truth} == {
+        ("quote", "quote"),
+        ("Table 1", "table"),
+        (LONG_SECTION, "section"),
+        ("Table 2", "table"),
+        ("Fig. 5", "figure"),
+    }
     events = [event for row in ground_truth for event in json.loads(row["process_events_json"])]
     assert events and {event["description"] for event in events} == {""}
     assert {event["kind"] for event in events} == {"ArcMelting", "AsCast", "Annealing"}
 
     test2 = [json.loads(line) for line in (data_v2 / "test2_questions.jsonl").read_text().splitlines()]
-    # Every question of every paper that reached the check, so not the 4 of PMC911.
+    # Every checked question of every paper that reached the check (ruling R20): not the 4 of PMC911, and not the
+    # question of PMC904 that has only an error line. That is 7 + 7 + 7 + 10 + 7 + 7 - 1 = 44 questions.
     assert {q["paper_id"] for q in test2} == {"PMC900", "PMC901", "PMC902", "PMC903", "PMC904", "PMC905"}
-    assert {q["source"] for q in test2} == {"quote", "Table 1", SECTION, ""}
-    checks = [q["check"] for q in test2 if q["check"] is not None]
-    assert all(set(c) == {"value", "unit", "not_found", "passed", "reason"} for c in checks)
-    assert sum(q["check"] is None for q in test2) == 1  # the question of PMC904 with only an error line
+    assert len(test2) == 44 and "q0359" not in {q["qid"] for q in test2}
+    assert {(q["source"], q["source_type"]) for q in test2} == {
+        ("quote", "quote"),
+        (SECTION, "section"),
+        ("Table 2", "table"),
+        ("Table 1", "table"),
+        ("", ""),
+    }
+    assert all(set(q["check"]) == {"value", "unit", "not_found", "passed", "reason"} for q in test2)
     assert {q["paper_id"] for q in test2 if q["kept"]} == {"PMC900", "PMC901", "PMC902"}
 
     texts = [path.read_text() for path in silver_path(data_v2, CANDIDATE_DIR).glob("*.md")]
-    sentences = {s.strip() for text in texts for s in re.split(r"(?<=[.!?])\s+|\n", text) if len(s.split()) >= 6}
-    assert QUOTE in sentences and DESCRIPTION in sentences
+    # The heading lines are left out: a heading is a pointer that the committed files may hold.
+    lines = [line for text in texts for line in text.splitlines() if not line.startswith("#")]
+    sentences = {s.strip() for line in lines for s in re.split(r"(?<=[.!?])\s+", line) if len(s.split()) >= 6}
+    assert {QUOTE, DESCRIPTION, f"{TABLE_QUOTE}."} <= sentences
     for name in ("silver_ground_truth.csv", "test2_questions.jsonl"):
         committed = (data_v2 / name).read_text()
         assert not [s for s in sentences if s in committed], name
@@ -601,16 +631,34 @@ def test_committed_outputs_hold_no_paper_text(promote_world):
 @pytest.mark.parametrize(
     "source, expected",
     [
+        # The four leaks the review found: a number-led quote looked like a section, and a source that starts with
+        # "Table" or "Fig" was kept whole.
+        (NUMBER_QUOTE, "quote"),
+        ("2.5 GPa was reached after aging at 600 C for 10 h", "quote"),
+        (TABLE_QUOTE, "Table 2"),
+        (FIGURE_QUOTE, "Fig. 5"),
+        # Pointers stay, and only the pointer of a longer source is kept.
         ("Table 2", "Table 2"),
+        ("Table S1", "Table S1"),
         ("Fig. 3", "Fig. 3"),
+        ("Fig.5", "Fig.5"),
+        ("Figure 3(a) shows the grains", "Figure 3(a)"),
+        ("Tables 1 and 2", "quote"),
+        # A section stays only when it is a heading of the paper.
         (SECTION, SECTION),
-        (QUOTE, "quote"),
+        (LONG_SECTION, LONG_SECTION),
+        ("3.3. Hardness", "quote"),
         ("Mechanical properties", "quote"),
+        (QUOTE, "quote"),
         ("", ""),
     ],
 )
-def test_only_a_quote_source_is_replaced(source, expected):
-    record = {"qid": "q0400", "source": source}
+def test_the_committed_source_rule(source, expected):
+    headings = paper_headings(paper_text("Mo0.5NbTaW"))
+    assert {SECTION, LONG_SECTION} <= headings
+    source_type = classify_source(source) if source else ""
+    expected_type = "quote" if expected == "quote" else source_type
+    record = {"qid": "q0400", "source": source, "source_type": source_type}
     check = {
         "value": 1.0,
         "unit": "MPa",
@@ -620,13 +668,51 @@ def test_only_a_quote_source_is_replaced(source, expected):
         "reason": "r",
         "error": None,
     }
-    out = text_free_question(record, check, kept=True)
-    assert out["source"] == expected and out["kept"] is True
+    out = text_free_question(record, check, kept=True, headings=headings)
+    assert (out["source"], out["source_type"], out["kept"]) == (expected, expected_type, True)
     assert out["check"] == {"value": 1.0, "unit": "MPa", "not_found": False, "passed": True, "reason": "r"}
-    assert text_free_question(record, None, kept=False)["check"] is None
     row = silver_rows("PMC1", annotation("Mo0.5NbTaW"))[0]
-    row = replace(row, source=source)
-    assert text_free_row(row).source == expected
+    row = text_free_row(replace(row, source=source, source_type=classify_source(source)), headings)
+    assert (row.source, row.source_type) == (expected, "quote" if expected == "quote" else classify_source(source))
+    # Without the paper's headings, no section is kept.
+    assert text_free_question(record, None, kept=False)["source"] == (
+        "quote" if source in (SECTION, LONG_SECTION) else expected
+    )
+
+
+def copy_into_annotation(data_v2: Path, paper_id: str, field: str, value: str) -> None:
+    """Set a field of the second measurement of a paper's annotation."""
+    path = silver_path(data_v2, f"{ANNOTATION_DIR}/{paper_id}.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["materials"][0]["measurements"][1][field] = value
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_a_copied_measurement_group_stops_promote_before_any_write(promote_world):
+    data_v2, base = promote_world
+    # 8 words in a row of DESCRIPTION, which is in the paper. Each word is counted: ingots (1) ... to (8).
+    copy_into_annotation(data_v2, "PMC900", "measurement_group", "ingots were flipped and remelted five times to")
+    before = snapshot(data_v2)
+    with pytest.raises(CopiedTextError) as raised:
+        promote(data_v2, base)
+    message = str(raised.value)
+    assert "silver_ground_truth.csv row 2 (PMC900#m0, yield_strength_compression)" in message
+    assert 'measurement_group holds 8 words of PMC900: "ingots were flipped and remelted five times to"' in message
+    assert snapshot(data_v2) == before  # nothing is written, not even the corpus files
+    for name in ("silver_ground_truth.csv", "test2_questions.jsonl", "silver/candidates.csv"):
+        assert not (data_v2 / name).exists()
+
+
+def test_a_copied_check_unit_stops_promote(promote_world):
+    data_v2, base = promote_world
+    q = silver_questions(data_v2, "PMC900")[0]
+    line = check_line(q) | {"unit": "reached 1250 MPa after the final heat treatment"}  # 8 words of QUOTE
+    append_jsonl(silver_path(data_v2, CHECK_FILE), line)
+    with pytest.raises(CopiedTextError, match=r"test2_questions.jsonl q0322 \(PMC900\): check.unit holds 8 words"):
+        promote(data_v2, base)
+    # Seven words of the paper are not a run of 8, so they pass.
+    append_jsonl(silver_path(data_v2, CHECK_FILE), check_line(q) | {"unit": "MPa after the final heat treatment"})
+    promote(data_v2, base)
 
 
 def test_promote_never_writes_into_base(promote_world):
@@ -675,11 +761,16 @@ def test_main_prints_the_summary_and_the_silver_note(promote_world, capsys):
 def test_main_refuses_the_same_or_nested_folders(promote_world, capsys):
     data_v2, _ = promote_world
     before = snapshot(data_v2.parent)
-    for data, base_dir in [(data_v2, data_v2), (data_v2, data_v2 / ".." / "data-v2"), (data_v2 / "papers", data_v2),
-                           (data_v2, data_v2 / "papers")]:  # fmt: skip
+    cases = [
+        (data_v2, data_v2, "--data and --base are the same folder"),
+        (data_v2, data_v2 / ".." / "data-v2", "--data and --base are the same folder"),
+        (data_v2 / "papers", data_v2, f"--data ({data_v2.resolve() / 'papers'}) is inside --base"),
+        (data_v2, data_v2 / "papers", f"--base ({data_v2.resolve() / 'papers'}) is inside --data"),
+    ]
+    for data, base_dir, message in cases:
         with pytest.raises(SystemExit):
             main(["--data", str(data), "--base", str(base_dir)])
-    assert "the same folder" in capsys.readouterr().err
+        assert f"refused: {message}" in capsys.readouterr().err
     with pytest.raises(ValueError, match="same folder"):
         promote(data_v2, data_v2)
     assert snapshot(data_v2.parent) == before

@@ -38,6 +38,7 @@ import csv
 import io
 import json
 import os
+import re
 import tempfile
 from collections import Counter
 from collections.abc import Callable
@@ -46,6 +47,7 @@ from pathlib import Path
 
 from alloy_rag.data.compositions import composition_key
 from alloy_rag.data.ground_truth import GroundTruthRow, classify_source, write_ground_truth_csv
+from alloy_rag.data.text_format import normalize_inline
 from alloy_rag.questions import count_distractor_mentions
 from alloy_rag.silver import collision
 from alloy_rag.silver.check import CHECK_FILE
@@ -383,38 +385,145 @@ def decide(data_dir: Path, base_dir: Path, target: int = TARGET) -> dict:
 
 # --- The text-free copies ---
 
+# A committed table or figure source keeps only its leading pointer (ruling R19), such as "Table 2", "Table S1",
+# "Fig. 5" or "Figure 3(a)". Worked example: "Table 2 shows that the alloy reached 400 MPa" becomes "Table 2".
+_POINTER = re.compile(r"^(Table|Fig\.?|Figure)\s?S?\d+[A-Za-z]?(\s?\([a-z]\))?")
+# The backstop looks for this many words in a row of a paper. A word is a run of letters and digits, in lower case.
+RUN_WORDS = 8
+_WORD = re.compile(r"[^\W_]+")
 
-def _text_free_source(source: str) -> str:
-    """A quote from the paper becomes the word "quote". A table, figure or section pointer, or no source, stays."""
-    return "quote" if classify_source(source) == "quote" else source
+
+class CopiedTextError(ValueError):
+    """A value bound for a committed file holds RUN_WORDS words in a row of its own paper.
+
+    promote raises it before it writes any file, so that a person looks at the case. It never replaces the value
+    on its own, because the copied text means that a rule upstream let a quote through.
+    """
 
 
-def text_free_row(row: GroundTruthRow) -> GroundTruthRow:
-    """The row without paper text: every event description is emptied, and a quote source becomes "quote".
+def paper_headings(markdown: str) -> frozenset[str]:
+    """The headings of a paper's markdown, normalised the way sources are (normalize_inline).
 
-    Worked example: the source "Table 2" and the source "3.2. Mechanical Properties" stay as they are, and the
-    source "The yield strength reached 1250 MPa." becomes "quote". The event kinds, temperatures and durations stay.
+    A heading is a line that starts with "#". Worked example: the line "##  3.2.  Mechanical Properties" gives
+    the heading "3.2. Mechanical Properties".
+    """
+    return frozenset(
+        normalize_inline(line.strip().lstrip("#")) for line in markdown.splitlines() if line.strip().startswith("#")
+    )
+
+
+def _text_free_source(source: str, headings: frozenset[str]) -> str:
+    """The source that may be committed (ruling R19). It is a short pointer, the word "quote", or empty.
+
+    - A table or figure source keeps only its leading pointer (see _POINTER). One that starts with "Table" or "Fig"
+      but has no pointer, such as "Tables 1 and 2", becomes "quote".
+    - A section source stays only when it is a heading of the paper itself. classify_source calls any short text
+      that starts with a number a section, so "1250 MPa after the final heat treatment" looks like one; it is no
+      heading of the paper, so it becomes "quote".
+    - A quote becomes "quote", and an empty source stays empty.
+    """
+    kind = classify_source(source)
+    if kind in ("table", "figure"):
+        pointer = _POINTER.match(source)
+        return pointer.group(0) if pointer else "quote"
+    if kind == "section":
+        return source if normalize_inline(source) in headings else "quote"
+    return "quote" if kind == "quote" else source
+
+
+def _text_free_source_fields(source: str, source_type: str, headings: frozenset[str]) -> tuple[str, str]:
+    """(source, source_type) for a committed file. A source that became "quote" gets the type "quote" too."""
+    reduced = _text_free_source(source, headings)
+    return reduced, "quote" if reduced == "quote" else source_type
+
+
+def text_free_row(row: GroundTruthRow, headings: frozenset[str] = frozenset()) -> GroundTruthRow:
+    """The row without paper text: every event description is emptied, and the source follows _text_free_source.
+
+    headings are the headings of the row's own paper (paper_headings). Without them no section source is kept.
+    Worked example: "Table 2 shows that ..." becomes "Table 2", the heading "3.2. Mechanical Properties" stays, and
+    "The yield strength reached 1250 MPa." becomes "quote". The event kinds, temperatures and durations stay.
     """
     events = json.loads(row.process_events_json)
     for event in events:
         event["description"] = ""
+    source, source_type = _text_free_source_fields(row.source, row.source_type, headings)
     return replace(
-        row, process_events_json=json.dumps(events, ensure_ascii=False), source=_text_free_source(row.source)
+        row, process_events_json=json.dumps(events, ensure_ascii=False), source=source, source_type=source_type
     )
 
 
-def text_free_question(record: dict, check: dict | None, kept: bool) -> dict:
+def text_free_question(record: dict, check: dict | None, kept: bool, headings: frozenset[str] = frozenset()) -> dict:
     """The record for test2_questions.jsonl: the same source rule as text_free_row, the check verdict and kept.
 
-    check is the question's finished check line, or None when it has none yet. Only its value, unit, not_found,
-    passed and reason are copied; GPT's "where" is left out, because it often quotes the paper. kept is True when
-    the question is in data-v2/questions.jsonl, which means its paper is promoted and the question passed.
+    check is the question's finished check line. Only its value, unit, not_found, passed and reason are copied;
+    GPT's "where" is left out, because it often quotes the paper. kept is True when the question is in
+    data-v2/questions.jsonl, which means its paper is promoted and the question passed. headings are the headings
+    of the question's own paper.
     """
     out = dict(record)
-    out["source"] = _text_free_source(record["source"])
+    out["source"], out["source_type"] = _text_free_source_fields(record["source"], record["source_type"], headings)
     out["check"] = None if check is None else {key: check[key] for key in CHECK_FIELDS}
     out["kept"] = kept
     return out
+
+
+def _word_runs(text: str) -> set[tuple[str, ...]]:
+    """Every run of RUN_WORDS words of the text, in lower case. "A-b c" has the words "a", "b" and "c"."""
+    words = _WORD.findall(text.lower())
+    return {tuple(words[i : i + RUN_WORDS]) for i in range(len(words) - RUN_WORDS + 1)}
+
+
+def _copied_run(value, runs: set[tuple[str, ...]]) -> str | None:
+    """The first run of RUN_WORDS words of the value that is also in runs, or None."""
+    words = _WORD.findall(str(value or "").lower())
+    for i in range(len(words) - RUN_WORDS + 1):
+        if tuple(words[i : i + RUN_WORDS]) in runs:
+            return " ".join(words[i : i + RUN_WORDS])
+    return None
+
+
+def check_text_free(rows: list[GroundTruthRow], questions: list[dict], paper_texts: dict[str, str]) -> None:
+    """The backstop of ruling R19: raise CopiedTextError when a committed value copies its own paper.
+
+    rows go to silver_ground_truth.csv and questions to test2_questions.jsonl; paper_texts holds the candidate
+    markdown of every paper they belong to. A value fails when it holds RUN_WORDS words in a row of its paper.
+    The fields looked at are a row's source, measurement_group and material_name, and a question's source,
+    conditions, the conditions of each sibling value, and GPT's check unit. The question text is made by the
+    template from these fields and from fixed words, so it is covered through them.
+    A source that is a heading of its own paper is the one exception: it is a pointer that the section rule kept
+    on purpose, and a heading such as "3.1. Microstructure of the as-cast and annealed alloys" has 10 words.
+    Worked example: the measurement_group "ingots were flipped and remelted five times to" copies 8 words of its
+    paper, so promote stops and names the row and the field. With one word less it would pass.
+    """
+    runs = {paper_id: _word_runs(text) for paper_id, text in paper_texts.items()}
+    headings = {paper_id: paper_headings(text) for paper_id, text in paper_texts.items()}
+    problems = []
+
+    def look(where: str, paper_id: str, field: str, value) -> None:
+        if field == "source" and normalize_inline(str(value or "")) in headings[paper_id]:
+            return
+        run = _copied_run(value, runs[paper_id])
+        if run is not None:
+            problems.append(f'{where}: {field} holds {RUN_WORDS} words of {paper_id}: "{run}"')
+
+    for n, row in enumerate(rows, start=1):
+        where = f"{SILVER_GROUND_TRUTH_FILE} row {n} ({row.material_id}, {row.property})"
+        for field in ("source", "measurement_group", "material_name"):
+            look(where, row.paper_id, field, getattr(row, field))
+    for q in questions:
+        where = f"{TEST2_QUESTIONS_FILE} {q['qid']} ({q['paper_id']})"
+        look(where, q["paper_id"], "source", q["source"])
+        look(where, q["paper_id"], "conditions", q["conditions"])
+        for i, sibling in enumerate(q["sibling_values"]):
+            look(where, q["paper_id"], f"sibling_values[{i}].conditions", sibling["conditions"])
+        if q["check"] is not None:
+            look(where, q["paper_id"], "check.unit", q["check"]["unit"])
+    if problems:
+        raise CopiedTextError(
+            f"promote wrote nothing, because {_plural(len(problems), 'value')} for the committed files copy their"
+            " paper:\n" + "\n".join(problems)
+        )
 
 
 # --- Writing the files ---
@@ -530,8 +639,12 @@ def promote(data_dir: Path, base_dir: Path, target: int = TARGET) -> dict:
       distractor_alloy_mentions counted over the final distractors.
     - silver_ground_truth.csv: the text-free rows of the promoted papers (text_free_row), in the columns of
       ground_truth.csv.
-    - test2_questions.jsonl: every question of every paper that reached the check, text-free (text_free_question).
+    - test2_questions.jsonl: every checked question (one with a finished check line) of every paper that reached
+      the check, text-free (text_free_question).
     - silver/candidates.csv, silver/questions_dropped.csv and silver/promoted.json.
+    silver_ground_truth.csv, test2_questions.jsonl and silver/candidates.csv are committed to git, so they hold no
+    paper text. Before any file is written, check_text_free looks for copied text in the first two, and raises
+    CopiedTextError when it finds some; then nothing is written at all.
     Returns a summary: the promoted papers, the removals, the statuses by count, the test2 counts, and "changed",
     the files written or deleted (relative to data_dir).
     """
@@ -546,6 +659,30 @@ def promote(data_dir: Path, base_dir: Path, target: int = TARGET) -> dict:
     removed = {pmcid: n for entry in decision["promoted"] for pmcid, n in entry["removed"].items()}
     verdicts = decision["verdicts"]
     kept = {qid for paper_id in promoted_ids for qid in verdicts[paper_id]["kept"]}
+
+    # Every output is built in memory first, and the backstop (check_text_free) runs on the committed ones, so a
+    # copied text stops promote before it writes any file.
+    paper_texts = {paper_id: candidate_text(data_dir, paper_id) for paper_id in verdicts}
+    headings = {paper_id: paper_headings(text) for paper_id, text in paper_texts.items()}
+    # Copies, so the record files read above are never changed. Each count looks at its own alloy only, so counting
+    # all test2 questions at once gives the kept ones the same numbers as counting them alone.
+    test2 = sorted((dict(q) for paper_id in verdicts for q in records.questions[paper_id]), key=lambda q: q["qid"])
+    count_distractor_mentions(test2, [text for pmcid, text in distractor_texts.items() if pmcid not in removed])
+    checks = {q["qid"]: _finished(records.checks.get(q["qid"])) for q in test2}
+    kept_records = [q for q in test2 if q["qid"] in kept]
+    # Only the checked questions go to test2_questions.jsonl (ruling R20). A question whose check is not finished
+    # yet is left out, and its paper is pending.
+    committed_questions = [
+        text_free_question(q, checks[q["qid"]], q["qid"] in kept, headings[q["paper_id"]])
+        for q in test2
+        if checks[q["qid"]] is not None
+    ]
+    rows = []
+    for paper_id in promoted_ids:
+        annotation = json.loads(silver_path(data_dir, f"{ANNOTATION_DIR}/{paper_id}.json").read_text(encoding="utf-8"))
+        rows += [text_free_row(row, headings[paper_id]) for row in silver_rows(paper_id, annotation)]
+    check_text_free(rows, committed_questions, paper_texts)
+
     changed: list[str] = []
 
     def write(path: Path, data: bytes) -> None:
@@ -560,28 +697,13 @@ def promote(data_dir: Path, base_dir: Path, target: int = TARGET) -> dict:
     distractor_files = {path.name: path for path in sorted(distractor_dir.glob("*.md")) if path.stem not in removed}
     changed += _sync_folder(data_dir / "papers" / "distractors", distractor_files, data_dir)
     write(data_dir / "distractors.csv", _distractors_csv(base_dir / "distractors.csv", removed))
-
-    # Copies, so the record files read above are never changed. Each count looks at its own alloy only, so counting
-    # all test2 questions at once gives the kept ones the same numbers as counting them alone.
-    test2 = sorted((dict(q) for paper_id in verdicts for q in records.questions[paper_id]), key=lambda q: q["qid"])
-    count_distractor_mentions(test2, [text for pmcid, text in distractor_texts.items() if pmcid not in removed])
-    kept_records = [q for q in test2 if q["qid"] in kept]
     base_lines = (base_dir / "questions.jsonl").read_bytes()
     if base_lines and not base_lines.endswith(b"\n"):
         base_lines += b"\n"  # so the first test2 line starts on a line of its own
     write(data_dir / "questions.jsonl", base_lines + _jsonl_bytes(kept_records))
-
-    rows = []
-    for paper_id in promoted_ids:
-        annotation = json.loads(silver_path(data_dir, f"{ANNOTATION_DIR}/{paper_id}.json").read_text(encoding="utf-8"))
-        rows += [text_free_row(row) for row in silver_rows(paper_id, annotation)]
     if _write_with(data_dir / SILVER_GROUND_TRUTH_FILE, lambda temporary: write_ground_truth_csv(rows, temporary)):
         changed.append(SILVER_GROUND_TRUTH_FILE)
-    checks = {q["qid"]: _finished(records.checks.get(q["qid"])) for q in test2}
-    write(
-        data_dir / TEST2_QUESTIONS_FILE,
-        _jsonl_bytes([text_free_question(q, checks[q["qid"]], q["qid"] in kept) for q in test2]),
-    )
+    write(data_dir / TEST2_QUESTIONS_FILE, _jsonl_bytes(committed_questions))
 
     write(silver_path(data_dir, CANDIDATES_FILE), _csv_bytes(CANDIDATE_COLUMNS, list(decision["candidates"].values())))
     dropped = []
