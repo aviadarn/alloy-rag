@@ -17,8 +17,13 @@ process must also agree. There are two ways to compare these last two fields (co
     within 0.5 K). Any other temperature against an empty one is still a miss: 25 °C against empty is a miss.
   - An event temperature that is empty on either side matches. The event kinds must still be the same, in the same
     order, and two given temperatures must still be equal after rounding to 1 K.
+  - The process leaves out sample and surface preparation steps, such as Grinding, Polishing and UltrasonicBath
+    (PREP_KINDS, controller ruling R14). They prepare a sample's surface and do not change the bulk alloy, so a
+    chain that names them and one that does not describe the same material.
 - Strict, the spec's literal rule: an empty test temperature matches only an empty one, and the process signatures
-  (see process_signature) must be exactly equal, so an empty event temperature matches only an empty one.
+  (see process_signature) must be exactly equal, so an empty event temperature matches only an empty one, and a
+  preparation step on one side only is a miss.
+Both modes leave Cut steps and a first Mixing step out of the process.
 The report shows both, so the owner can see how much the leniency adds.
 
 Precision is the share of extracted rows that match some expert row; a row that matches nothing is a wrong label.
@@ -73,6 +78,22 @@ ROOM_TEMPERATURE_K = float(ureg.Quantity(ROOM_TEMPERATURE.numeric_value, ROOM_TE
 # the process stays in the signature.
 SKIPPED_EVENT = "Cut"
 SKIPPED_FIRST_EVENT = "Mixing"
+# Sample and surface preparation steps, which the lenient signature also leaves out (controller ruling R14). They cut
+# a sample out, or grind, polish, etch, clean or dry its surface. So they do not change the bulk state of the alloy,
+# and the values measured before and after them belong to the same material. The strict signature keeps them.
+# Worked example: an expert chain ArcMelting, AsCast, Grinding, Polishing and an extracted chain ArcMelting, AsCast
+# have the same lenient signature, (("ArcMelting", None), ("AsCast", None)).
+PREP_KINDS = (
+    "ElectricalDischargeMachining",
+    "Grinding",
+    "Polishing",
+    "Etching",
+    "AquaRegia",
+    "SandBlasting",
+    "Degreased",
+    "UltrasonicBath",
+    "AirDrying",
+)
 
 # The stop of a gold paper that has no line in extract.jsonl, and of an ok line whose annotation file is missing.
 NOT_RUN = "not_run"
@@ -87,16 +108,19 @@ def _kelvin(value: str, unit: str) -> float:
     return float(ureg.Quantity(float(value), unit).to("kelvin").magnitude)
 
 
-def process_signature(row: GroundTruthRow) -> tuple[tuple[str, float | None], ...]:
+def process_signature(row: GroundTruthRow, strict: bool = False) -> tuple[tuple[str, float | None], ...]:
     """The process of a row as (event kind, temperature in kelvin rounded to 1 K, or None) per event, in order.
 
-    Cut events are left out, and so is a Mixing event that comes first (after the cuts are left out).
+    Cut events are left out, and so is a Mixing event that comes first once the other steps are left out. When
+    lenient (the default), the preparation steps of PREP_KINDS are left out too; strict keeps them.
     Worked example: Mixing, ArcMelting, Cut, then Annealing at 700 °C gives
-    (("ArcMelting", None), ("Annealing", 973.0)), because 700 °C is 973.15 K, which rounds to 973 K.
+    (("ArcMelting", None), ("Annealing", 973.0)) in both modes, because 700 °C is 973.15 K, which rounds to 973 K.
+    Grinding, ArcMelting, then Polishing gives (("ArcMelting", None),) when lenient, and all three events when strict.
     """
+    skipped = {SKIPPED_EVENT} if strict else {SKIPPED_EVENT, *PREP_KINDS}
     signature = []
     for event in json.loads(row.process_events_json):
-        if event["kind"] == SKIPPED_EVENT:
+        if event["kind"] in skipped:
             continue
         temperature = None
         if event["temperature"]:
@@ -142,13 +166,14 @@ def _same_test_temperature(extracted: GroundTruthRow, expert: GroundTruthRow, st
 
 
 def _same_process(extracted: GroundTruthRow, expert: GroundTruthRow, strict: bool) -> bool:
-    """The process signatures are equal. When lenient, an event temperature that is None on either side matches.
+    """The process signatures are equal. When lenient, the signatures leave out the preparation steps, and an event
+    temperature that is None on either side matches.
 
     Worked example: an expert annealing without a temperature matches an extracted annealing at 700 °C when lenient,
     but not when strict. An extracted homogenization in place of the annealing is a miss either way, because the
-    event kinds must be the same in order.
+    event kinds must be the same in order. So is an extracted chain without the expert's annealing step.
     """
-    a, b = process_signature(extracted), process_signature(expert)
+    a, b = process_signature(extracted, strict), process_signature(expert, strict)
     if strict:
         return a == b
     if [kind for kind, _ in a] != [kind for kind, _ in b]:
@@ -404,11 +429,16 @@ missing field is not a wrong label, so the lenient match does not count it as a 
   temperature against an empty one is still a miss, so 25 °C against an empty test temperature does not match.
 - An event temperature that is empty on either side matches. The event kinds must still be the same and in the same
   order, and two given temperatures must still agree to 1 K.
+- The process also leaves out sample and surface preparation steps: {prep_kinds}. These steps cut a sample out, or
+  grind, polish, etch, clean or dry its surface. They prepare a sample's surface and do not change the bulk alloy, so
+  the values belong to the same material whether a chain names these steps or not. A step that changes the alloy,
+  such as an annealing, is never left out: a chain without the expert's annealing is still a miss.
 
 The lenient match never forgives a value that is given on both sides and differs. The strict match is the spec's
-literal rule: an empty field matches only an empty field. **The stop rule uses the lenient precision.** The strict
-numbers are shown next to it, so you can see how much the leniency adds.
-"""
+literal rule: an empty field matches only an empty field, and the process keeps the preparation steps (it leaves
+out only Cut steps and a first Mixing step). **The stop rule uses the lenient precision.** The strict numbers are
+shown next to it, so you can see how much the leniency adds.
+""".format(prep_kinds=", ".join(PREP_KINDS))
 
 _REASON_EXPLANATION = """\
 Each extracted row that matches nothing is counted once, under one reason. "composition" means no expert row has

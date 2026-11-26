@@ -10,6 +10,7 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+from litxbench.core.enums import ProcessKind
 from litxbench.litxalloy import papers
 
 from alloy_rag.data.compositions import composition_key
@@ -19,6 +20,7 @@ from alloy_rag.questions import select_rows
 from alloy_rag.silver import extract
 from alloy_rag.silver.calibrate import (
     PRECISION_STOP,
+    PREP_KINDS,
     calibration_report,
     compare_rows,
     differing_fields,
@@ -152,6 +154,46 @@ def test_another_event_kind_is_a_process_miss_even_when_lenient():
     one_more = row(process_events_json=events(event("ArcMelting"), event("Annealing", "700"), event("WaterQuenching")))
     assert miss_reason(other_kind, [row()]) == "process"
     assert miss_reason(one_more, [row()]) == "process"
+
+
+# --- Preparation steps (ruling R14) ---
+
+
+def test_every_preparation_step_is_a_litxbench_process_kind():
+    assert set(PREP_KINDS) <= {kind.name for kind in ProcessKind}
+
+
+def test_preparation_steps_leave_the_signature_only_when_lenient():
+    with_prep = row(
+        process_events_json=events(
+            event("Grinding"), event("ArcMelting"), event("Polishing"), event("Annealing", "700")
+        )
+    )
+    assert process_signature(with_prep) == (("ArcMelting", None), ("Annealing", 973.0))
+    assert process_signature(with_prep, strict=True) == (
+        ("Grinding", None),
+        ("ArcMelting", None),
+        ("Polishing", None),
+        ("Annealing", 973.0),
+    )
+
+
+def test_an_expert_chain_with_preparation_steps_matches_only_when_lenient():
+    expert = row(
+        process_events_json=events(event("ArcMelting"), event("AsCast"), event("Grinding"), event("Polishing"))
+    )
+    extracted = row(process_events_json=events(event("ArcMelting"), event("AsCast")))
+    assert rows_match(extracted, expert)
+    assert not rows_match(extracted, expert, strict=True)
+    assert miss_reason(extracted, [expert], strict=True) == "process"
+
+
+def test_a_missing_annealing_step_is_a_process_miss_in_both_modes():
+    # The expert chain is arc melting, annealing at 700 °C, then grinding; the extracted chain has no annealing.
+    expert = row(process_events_json=events(event("ArcMelting"), event("Annealing", "700"), event("Grinding")))
+    extracted = row(process_events_json=events(event("ArcMelting"), event("Grinding")))
+    assert miss_reason(extracted, [expert]) == "process"
+    assert miss_reason(extracted, [expert], strict=True) == "process"
 
 
 def test_no_expert_row_with_the_alloy_is_a_composition_miss():
@@ -362,3 +404,4 @@ def test_the_report_shows_both_matches_and_holds_no_source_text(data_v2):
     assert "Strict" in markdown and "23 °C" in markdown
     assert "| value | 2 |" in markdown
     assert "LitXBench was published in April 2026" in markdown
+    assert all(kind in markdown for kind in PREP_KINDS)
