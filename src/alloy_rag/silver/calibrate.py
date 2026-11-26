@@ -7,23 +7,32 @@ number decides whether the extractor runs on the candidate papers, which costs m
 
 When does an extracted row match an expert row? Both must belong to the same paper and have the same composition key
 and the same property. The extracted value, converted into the expert's unit, must be within the scorer's tolerance
-of the expert value (0.5 % for an exact expert value, 2 % for an approximate one). The test temperature and the
-process must also agree. There are two ways to compare these last two fields (controller ruling R11):
+of the expert value (0.5 % for an exact expert value, 2 % for an approximate one). Three more fields must agree,
+because a silver question prints them (questions.py writes "annealed at 700 °C for 72 h, tested at 77 K, upper end of
+the reported range"):
+- the test temperature, in kelvin, within 0.5 K;
+- the process: the event kinds in order, each event's temperature in kelvin rounded to 1 K, and each event's duration
+  in hours within 1 % (ruling R15). Cut steps and a first Mixing step are left out (see process_signature);
+- the statistic: the pair (statistic, percentile), such as ("upper", None) or ("percentile", 90.0) (ruling R15).
+
+There are two ways to compare these three fields (controller rulings R11, R14 and R15):
 
 - Lenient, the default, which the stop rule uses. The experts often left a field empty where the paper gives it:
   the test temperature of many room-temperature tests, and many process temperatures. The extractor writes these in
   (23 °C for room temperature). A missing field is not a wrong label, so the lenient match forgives it:
   - An empty test temperature on one side matches 23 °C on the other side (LitXBench's ROOM_TEMPERATURE, 296.15 K,
     within 0.5 K). Any other temperature against an empty one is still a miss: 25 °C against empty is a miss.
-  - An event temperature that is empty on either side matches. The event kinds must still be the same, in the same
-    order, and two given temperatures must still be equal after rounding to 1 K.
+  - An event temperature or an event duration that is empty on either side matches. The event kinds must still be
+    the same, in the same order, two given temperatures must still be equal after rounding to 1 K, and two given
+    durations must still be within 1 %. So 72 h against 24 h is a miss, and 72 h against no duration matches.
+  - An empty statistic on either side matches. Two given statistics must be the same, and so must their
+    percentiles. So "upper" against "lower" is a miss, and "mean" against no statistic matches.
   - The process leaves out sample and surface preparation steps, such as Grinding, Polishing and UltrasonicBath
-    (PREP_KINDS, controller ruling R14). They prepare a sample's surface and do not change the bulk alloy, so a
-    chain that names them and one that does not describe the same material.
-- Strict, the spec's literal rule: an empty test temperature matches only an empty one, and the process signatures
-  (see process_signature) must be exactly equal, so an empty event temperature matches only an empty one, and a
-  preparation step on one side only is a miss.
-Both modes leave Cut steps and a first Mixing step out of the process.
+    (PREP_KINDS, ruling R14). They prepare a sample's surface and do not change the bulk alloy, so a chain that
+    names them and one that does not describe the same material.
+- Strict, the spec's literal rule: an empty field matches only an empty field. An empty test temperature, event
+  temperature, event duration or statistic matches only an empty one, and a preparation step on one side only is a
+  miss. Two given values must agree with the same tolerances as above.
 The report shows both, so the owner can see how much the leniency adds.
 
 Precision is the share of extracted rows that match some expert row; a row that matches nothing is a wrong label.
@@ -35,8 +44,13 @@ match. Precision is 16/18 = 0.89 and recall is 16/20 = 0.80. The totals add up t
 dividing, so a paper with many rows weighs more than a paper with few. A paper that the extractor did not finish
 adds no extracted row, but all its expert rows count for recall, and it is listed as a failure.
 
-The stop rule: when the total lenient precision is under 0.80, the pipeline stops before any candidate paper.
-silver/extract.py checks the "precision" of silver/calibration.json before it runs a candidate.
+The stop rule. The calibration passes only when it is complete and its total lenient precision is at least 0.80.
+It is complete when every gold paper has a finished extraction (ruling R16): a paper with no extract line
+("not_run"), an ok line whose annotation file is gone ("annotation_missing") or a last line "api_error" makes it
+incomplete. Worked example: a gold run that the budget stopped after 2 papers has precision 1.0 on those 2 papers,
+but 17 papers are "not_run", so it does not pass. Other stops, such as "turn_limit" or "refusal", are real failures
+of the extractor: they lower recall and do not block a pass. silver/extract.py refuses the candidate papers unless
+silver/calibration.json says "passed": true and its precision is at least 0.80.
 
 The report holds numbers, paper ids and field names only. It never holds paper text, event descriptions or quote
 sources, so its markdown can be committed.
@@ -55,9 +69,16 @@ from litxbench.core.units import ureg
 
 from alloy_rag.data.gold import gold_paper_ids
 from alloy_rag.data.ground_truth import GroundTruthRow, build_ground_truth
-from alloy_rag.questions import select_rows
+from alloy_rag.questions import _split_measurement_group, select_rows
 from alloy_rag.scoring import is_match
-from alloy_rag.silver.extract import ANNOTATION_DIR, CALIBRATION_FILE, EXTRACT_FILE, MIN_CALIBRATION_PRECISION
+from alloy_rag.silver.extract import (
+    ANNOTATION_DIR,
+    CALIBRATION_FILE,
+    EXTRACT_FILE,
+    MIN_CALIBRATION_PRECISION,
+    calibration_incomplete_text,
+    share_text,
+)
 from alloy_rag.silver.ledger import latest_by, read_jsonl, silver_path, spent_usd, write_json
 from alloy_rag.silver.schema import silver_rows
 from alloy_rag.units import to_gold_unit
@@ -66,12 +87,16 @@ from alloy_rag.units import to_gold_unit
 PRECISION_STOP = MIN_CALIBRATION_PRECISION  # 0.80
 
 # The fields that can differ between two rows of the same alloy and property, in the order a miss reason names them.
-FIELDS = ("value", "test_temperature", "process")
+FIELDS = ("value", "test_temperature", "process", "statistic")
 
 # Two test temperatures are the same when they are at most 0.5 K apart, so 23 °C (296.15 K) and 296.5 K are the same.
 TEST_TEMPERATURE_TOLERANCE_K = 0.5
 # LitXBench's own room temperature, 23 °C, in kelvin (296.15 K), converted the same way as in LitXBench's scorer.
 ROOM_TEMPERATURE_K = float(ureg.Quantity(ROOM_TEMPERATURE.numeric_value, ROOM_TEMPERATURE.unit).to("kelvin").magnitude)
+# Two event durations are the same when they are at most 1 % apart, relative to the expert's duration (ruling R15).
+# Worked example: against an expert 72 h, 72.5 h (0.7 % off) and 4320 minutes (exactly 72 h) are the same, and 73 h
+# (1.4 % off) is not.
+DURATION_TOLERANCE = 0.01
 
 # Process events that the signature leaves out (the brief's rule). A cut only shapes a sample, and a first mixing
 # step only prepares the raw materials, so neither one tells two states of an alloy apart. A mixing step later in
@@ -82,7 +107,7 @@ SKIPPED_FIRST_EVENT = "Mixing"
 # a sample out, or grind, polish, etch, clean or dry its surface. So they do not change the bulk state of the alloy,
 # and the values measured before and after them belong to the same material. The strict signature keeps them.
 # Worked example: an expert chain ArcMelting, AsCast, Grinding, Polishing and an extracted chain ArcMelting, AsCast
-# have the same lenient signature, (("ArcMelting", None), ("AsCast", None)).
+# have the same lenient signature, (("ArcMelting", None, None), ("AsCast", None, None)).
 PREP_KINDS = (
     "ElectricalDischargeMachining",
     "Grinding",
@@ -98,6 +123,9 @@ PREP_KINDS = (
 # The stop of a gold paper that has no line in extract.jsonl, and of an ok line whose annotation file is missing.
 NOT_RUN = "not_run"
 ANNOTATION_MISSING = "annotation_missing"
+# The stops that mean a gold paper has no finished extraction yet, so the calibration is incomplete and cannot pass
+# (ruling R16). An "api_error" paper got no reply, and the extraction driver runs it again on a rerun.
+INCOMPLETE_STOPS = (NOT_RUN, ANNOTATION_MISSING, "api_error")
 
 
 # --- One row against another ---
@@ -108,14 +136,21 @@ def _kelvin(value: str, unit: str) -> float:
     return float(ureg.Quantity(float(value), unit).to("kelvin").magnitude)
 
 
-def process_signature(row: GroundTruthRow, strict: bool = False) -> tuple[tuple[str, float | None], ...]:
-    """The process of a row as (event kind, temperature in kelvin rounded to 1 K, or None) per event, in order.
+def _hours(value: str, unit: str) -> float:
+    """A duration as the row builder writes it, such as ("30", "minute"), in hours (0.5)."""
+    return float(ureg.Quantity(float(value), unit).to("hour").magnitude)
 
-    Cut events are left out, and so is a Mixing event that comes first once the other steps are left out. When
-    lenient (the default), the preparation steps of PREP_KINDS are left out too; strict keeps them.
-    Worked example: Mixing, ArcMelting, Cut, then Annealing at 700 °C gives
-    (("ArcMelting", None), ("Annealing", 973.0)) in both modes, because 700 °C is 973.15 K, which rounds to 973 K.
-    Grinding, ArcMelting, then Polishing gives (("ArcMelting", None),) when lenient, and all three events when strict.
+
+def process_signature(row: GroundTruthRow, strict: bool = False) -> tuple[tuple[str, float | None, float | None], ...]:
+    """The process of a row as (event kind, temperature, duration) per event, in order.
+
+    The temperature is in kelvin rounded to 1 K, and the duration is in hours (not rounded); each is None when the
+    event has none. Cut events are left out, and so is a Mixing event that comes first once the other steps are left
+    out. When lenient (the default), the preparation steps of PREP_KINDS are left out too; strict keeps them.
+    Worked example: Mixing, ArcMelting, Cut, then Annealing at 700 °C for 72 h gives
+    (("ArcMelting", None, None), ("Annealing", 973.0, 72.0)) in both modes, because 700 °C is 973.15 K, which rounds
+    to 973 K. Grinding, ArcMelting, then Polishing gives (("ArcMelting", None, None),) when lenient, and all three
+    events when strict.
     """
     skipped = {SKIPPED_EVENT} if strict else {SKIPPED_EVENT, *PREP_KINDS}
     signature = []
@@ -125,7 +160,8 @@ def process_signature(row: GroundTruthRow, strict: bool = False) -> tuple[tuple[
         temperature = None
         if event["temperature"]:
             temperature = float(round(_kelvin(event["temperature"], event["temperature_unit"])))
-        signature.append((event["kind"], temperature))
+        duration = _hours(event["duration"], event["duration_unit"]) if event["duration"] else None
+        signature.append((event["kind"], temperature, duration))
     if signature and signature[0][0] == SKIPPED_FIRST_EVENT:
         signature = signature[1:]
     return tuple(signature)
@@ -165,24 +201,65 @@ def _same_test_temperature(extracted: GroundTruthRow, expert: GroundTruthRow, st
     return abs(given - ROOM_TEMPERATURE_K) <= TEST_TEMPERATURE_TOLERANCE_K
 
 
-def _same_process(extracted: GroundTruthRow, expert: GroundTruthRow, strict: bool) -> bool:
-    """The process signatures are equal. When lenient, the signatures leave out the preparation steps, and an event
-    temperature that is None on either side matches.
+def _same_or_missing(extracted, expert, strict: bool, same) -> bool:
+    """Compare two optional values: both given and same(extracted, expert) is true, or both missing.
 
-    Worked example: an expert annealing without a temperature matches an extracted annealing at 700 °C when lenient,
-    but not when strict. An extracted homogenization in place of the annealing is a miss either way, because the
-    event kinds must be the same in order. So is an extracted chain without the expert's annealing step.
+    When lenient, a value that is missing on one side also matches any value on the other side.
+    """
+    if extracted is None or expert is None:
+        return (extracted is None and expert is None) or not strict
+    return same(extracted, expert)
+
+
+def _same_duration(extracted_hours: float, expert_hours: float) -> bool:
+    return abs(extracted_hours - expert_hours) <= DURATION_TOLERANCE * abs(expert_hours)
+
+
+def _same_process(extracted: GroundTruthRow, expert: GroundTruthRow, strict: bool) -> bool:
+    """The event kinds are the same in order, and so is each event's temperature and duration.
+
+    Two given temperatures must be equal after rounding to 1 K, and two given durations must be within 1 %. When
+    lenient, the signatures leave out the preparation steps, and a temperature or a duration that is None on either
+    side matches. When strict, None matches only None.
+    Worked example: an expert annealing without a temperature or a duration matches an extracted annealing at 700 °C
+    for 72 h when lenient, but not when strict. An extracted annealing for 72 h against an expert one for 24 h is a
+    miss either way. So is an extracted homogenization in place of the annealing, because the event kinds must be the
+    same in order, and so is an extracted chain without the expert's annealing step.
     """
     a, b = process_signature(extracted, strict), process_signature(expert, strict)
-    if strict:
-        return a == b
-    if [kind for kind, _ in a] != [kind for kind, _ in b]:
+    if [kind for kind, _, _ in a] != [kind for kind, _, _ in b]:
         return False
-    return all(ta is None or tb is None or ta == tb for (_, ta), (_, tb) in zip(a, b, strict=True))
+    return all(
+        _same_or_missing(ta, tb, strict, lambda x, y: x == y) and _same_or_missing(da, db, strict, _same_duration)
+        for (_, ta, da), (_, tb, db) in zip(a, b, strict=True)
+    )
+
+
+def _statistic(row: GroundTruthRow) -> tuple[str | None, float | None]:
+    """The row's (statistic, percentile), such as ("upper", None), ("percentile", 90.0) or (None, None).
+
+    The row builder keeps a percentile in measurement_group, as "p90" after the method name when there is one, as in
+    "ASTM E-112 optical comparison;p90". It is read with the same function that writes the question text, so the
+    calibration compares exactly what a question prints.
+    """
+    _, percentile = _split_measurement_group(row.measurement_group)
+    return (row.statistic or None, float(percentile) if percentile else None)
+
+
+def _same_statistic(extracted: GroundTruthRow, expert: GroundTruthRow, strict: bool) -> bool:
+    """The (statistic, percentile) pairs are equal. When lenient, a row without a statistic on either side matches.
+
+    Worked example: "upper" against "lower" is a miss in both modes, and so is the 90th percentile against the 50th.
+    "mean" against no statistic matches when lenient, but not when strict.
+    """
+    a, b = _statistic(extracted), _statistic(expert)
+    if not strict and (a[0] is None or b[0] is None):
+        return True
+    return a == b
 
 
 def differing_fields(extracted: GroundTruthRow, expert: GroundTruthRow, strict: bool = False) -> list[str]:
-    """The fields among value, test_temperature and process in which two rows differ, in that order.
+    """The fields among value, test_temperature, process and statistic in which two rows differ, in that order.
 
     It is meant for two rows of the same alloy and property. Worked example: an extracted 500 MPa annealed at
     750 °C, against an expert 400 MPa annealed at 700 °C, gives ["value", "process"].
@@ -191,6 +268,7 @@ def differing_fields(extracted: GroundTruthRow, expert: GroundTruthRow, strict: 
         "value": _same_value(extracted, expert),
         "test_temperature": _same_test_temperature(extracted, expert, strict),
         "process": _same_process(extracted, expert, strict),
+        "statistic": _same_statistic(extracted, expert, strict),
     }
     return [field for field in FIELDS if not same[field]]
 
@@ -323,9 +401,12 @@ def calibration_report(data_dir: Path) -> dict:
     It reads the kind "gold" lines of silver/extract.jsonl (the last line of each paper counts) and the annotations
     in silver/annotations/. Both sides go through select_rows. The report has, at the top level, the totals of the
     lenient match (precision, recall, matched counts, miss_reasons), the same with the strict match (keys ending in
-    _strict), passed (lenient total precision >= 0.80; False when there is no extracted row), precision_stop, the
+    _strict), n_incomplete (the gold papers whose stop is in INCOMPLETE_STOPS), passed, precision_stop, the
     extraction cost (cost_usd, the sum over all gold lines, retried ones included), the failures as
     [{"paper_id", "stop"}], and papers: the same numbers for each gold paper, with its ok, stop and cost_usd.
+    passed is True only when n_incomplete is 0 and the lenient total precision is at least 0.80 (ruling R16). So a
+    gold run cut short after 2 papers does not pass, even with precision 1.0 on those 2 papers. A paper that ended
+    with a real extractor failure, such as "refusal", lowers recall but does not block a pass.
     """
     lines = [line for line in read_jsonl(silver_path(data_dir, EXTRACT_FILE)) if line["kind"] == "gold"]
     last_lines = latest_by(lines)
@@ -349,49 +430,43 @@ def calibration_report(data_dir: Path) -> dict:
 
     totals = _totals(papers.values())
     precision = totals["precision"]
-    return {
+    n_incomplete = sum(1 for entry in papers.values() if entry["stop"] in INCOMPLETE_STOPS)
+    report = {
         "precision": precision,
         "recall": totals["recall"],
-        "passed": precision is not None and precision >= PRECISION_STOP,
+        "passed": n_incomplete == 0 and precision is not None and precision >= PRECISION_STOP,
         "precision_strict": totals["precision_strict"],
         "recall_strict": totals["recall_strict"],
         "precision_stop": PRECISION_STOP,
-        **{key: value for key, value in totals.items() if key not in ("precision", "recall")},
-        "cost_usd": spent_usd(lines),
-        "n_papers": len(gold_ids),
-        "failures": failures,
-        "papers": papers,
+        "n_incomplete": n_incomplete,
     }
+    # The other totals follow, each key once: the keys above are not written a second time.
+    report |= {key: value for key, value in totals.items() if key not in report}
+    return report | {"cost_usd": spent_usd(lines), "n_papers": len(gold_ids), "failures": failures, "papers": papers}
 
 
 # --- The markdown report and the command ---
 
 
-def _share_text(share: float) -> str:
-    """Write a share with two decimals, or with more when two decimals would round it up to the stop value.
-
-    So a STOP line never says "0.80 is under 0.80". Worked example: 0.75 is "0.75", 0.8 is "0.80", and 239/300
-    (0.79667) is "0.797", because "0.80" would hide that it is under 0.80.
-    """
-    for digits in range(2, 7):
-        text = f"{share:.{digits}f}"
-        if share >= PRECISION_STOP or float(text) < PRECISION_STOP:
-            return text
-    return repr(share)
-
-
 def verdict_line(report: dict) -> str:
-    """The one-line decision: "PASS", or a STOP line such as "STOP: precision 0.74 is under 0.80; do not run candidates"."""
+    """The one-line decision: "PASS", or a STOP line such as "STOP: precision 0.74 is under 0.80; do not run candidates".
+
+    An incomplete calibration comes first, because running the missing gold papers is the next step either way:
+    "STOP: calibration incomplete: 17 of 19 gold papers have no finished extraction; run the gold extraction again".
+    A share is written by extract.share_text, so 239/300 is "0.797", never "0.80 is under 0.80".
+    """
     if report["passed"]:
         return "PASS"
+    if report["n_incomplete"]:
+        return f"STOP: {calibration_incomplete_text(report['n_incomplete'], report['n_papers'])}"
     if report["precision"] is None:
         return "STOP: there is no extracted row, so there is no precision; do not run candidates"
-    return f"STOP: precision {_share_text(report['precision'])} is under {PRECISION_STOP:.2f}; do not run candidates"
+    return f"STOP: precision {share_text(report['precision'])} is under {PRECISION_STOP:.2f}; do not run candidates"
 
 
 def _ratio_text(share: float | None, part: int, whole: int) -> str:
     """A share with its counts, such as "0.89 (16/18)", or "none (0/0)" when there is no row to divide by."""
-    return f"none ({part}/{whole})" if share is None else f"{_share_text(share)} ({part}/{whole})"
+    return f"none ({part}/{whole})" if share is None else f"{share_text(share)} ({part}/{whole})"
 
 
 def _precision_text(entry: dict, suffix: str = "") -> str:
@@ -413,9 +488,13 @@ An extracted row matches an expert row of the same paper when all of these are t
 - the alloy (the composition key) and the property;
 - the value, after converting the extracted value into the expert's unit, within the scorer's tolerance: 0.5 % of an
   exact expert value, or 2 % of an approximate one;
-- the test temperature;
-- the process: the event kinds in order, with their temperatures in kelvin rounded to 1 K. Cut steps and a first
-  Mixing step are left out.
+- the test temperature, in kelvin, within 0.5 K;
+- the process: the event kinds in order, each event's temperature in kelvin rounded to 1 K, and each event's
+  duration in hours within 1 %. Cut steps and a first Mixing step are left out;
+- the statistic: lower, upper, mean or a percentile, with the percentile's number (the 90th is not the 50th).
+
+These are the fields that a silver question prints, as in "annealed at 700 °C for 72 h, tested at 77 K, upper end of
+the reported range", so a row that gets one of them wrong would make a question with a wrong label.
 
 Precision is the share of extracted rows that match some expert row. A row that matches nothing is a wrong label.
 Recall is the share of expert rows that some extracted row matches. Low recall only means fewer questions.
@@ -427,24 +506,28 @@ missing field is not a wrong label, so the lenient match does not count it as a 
 
 - An empty test temperature on one side matches 23 °C (296.15 K, within 0.5 K) on the other side. Any other
   temperature against an empty one is still a miss, so 25 °C against an empty test temperature does not match.
-- An event temperature that is empty on either side matches. The event kinds must still be the same and in the same
-  order, and two given temperatures must still agree to 1 K.
+- An event temperature or an event duration that is empty on either side matches. The event kinds must still be
+  the same and in the same order, two given temperatures must still agree to 1 K, and two given durations must still
+  agree within 1 %. So an annealing for 72 h against one for 24 h is a miss, and 72 h against no duration matches.
+- A statistic that is empty on either side matches. Two given statistics must still be the same, and so must their
+  percentiles. So "upper" against "lower" is a miss, and "mean" against no statistic matches.
 - The process also leaves out sample and surface preparation steps: {prep_kinds}. These steps cut a sample out, or
   grind, polish, etch, clean or dry its surface. They prepare a sample's surface and do not change the bulk alloy, so
   the values belong to the same material whether a chain names these steps or not. A step that changes the alloy,
   such as an annealing, is never left out: a chain without the expert's annealing is still a miss.
 
 The lenient match never forgives a value that is given on both sides and differs. The strict match is the spec's
-literal rule: an empty field matches only an empty field, and the process keeps the preparation steps (it leaves
-out only Cut steps and a first Mixing step). **The stop rule uses the lenient precision.** The strict numbers are
+literal rule: an empty field matches only an empty field (a test temperature, an event temperature, an event
+duration or a statistic), and the process keeps the preparation steps (it leaves out only Cut steps and a first
+Mixing step). Two given values must agree with the same tolerances in both modes. **The stop rule uses the lenient precision.** The strict numbers are
 shown next to it, so you can see how much the leniency adds.
 """.format(prep_kinds=", ".join(PREP_KINDS))
 
 _REASON_EXPLANATION = """\
 Each extracted row that matches nothing is counted once, under one reason. "composition" means no expert row has
 this alloy. "property" means expert rows have this alloy, but none with this property. Otherwise the reason names
-the fields (value, test_temperature, process) in which the row differs from the closest expert row of the same alloy
-and property, joined by "+".
+the fields (value, test_temperature, process, statistic) in which the row differs from the closest expert row of the
+same alloy and property, joined by "+".
 """
 
 _RISK_NOTE = """\
@@ -460,8 +543,8 @@ def format_report(report: dict) -> str:
     stop = f"{PRECISION_STOP:.2f}"
     if report["passed"]:
         decision = (
-            f"**PASS**: the total lenient precision {_share_text(report['precision'])} is at least {stop}, so the"
-            " candidate papers may run."
+            f"**PASS**: every gold paper has a finished extraction, and the total lenient precision"
+            f" {share_text(report['precision'])} is at least {stop}, so the candidate papers may run."
         )
     else:
         decision = f"**{verdict_line(report)}**"
@@ -470,8 +553,9 @@ def format_report(report: dict) -> str:
         "",
         decision,
         "",
-        f"The stop rule: when the total lenient precision is under {stop}, the pipeline stops before any candidate",
-        "paper.",
+        f"The stop rule: the pipeline stops before any candidate paper when the total lenient precision is under {stop},",
+        "or when the calibration is incomplete: when a gold paper has no finished extraction (its stop is not_run,",
+        "annotation_missing or api_error).",
         "",
         "## Totals",
         "",
@@ -486,7 +570,10 @@ def format_report(report: dict) -> str:
         "## Per paper",
         "",
         'The stop "submitted" means the paper was extracted. Any other stop is a failure: the paper adds no extracted',
-        'row, but its expert rows count for recall. "not_run" means the paper has no line in extract.jsonl.',
+        'row, but its expert rows count for recall. "not_run" (no line in extract.jsonl), "annotation_missing" (an ok',
+        'line without its annotation file) and "api_error" (no reply yet) mean the extraction is not finished, so the',
+        "calibration is incomplete and cannot pass. Other stops, such as turn_limit or refusal, are real failures of",
+        "the extractor: they lower recall and do not block a pass.",
         "",
         "| Paper | Stop | Extracted rows | Expert rows | Precision | Recall | Strict precision | Strict recall | Cost |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -526,7 +613,7 @@ def _summary_line(report: dict, out: Path) -> str:
     """One line with the numbers, such as "precision 0.89 (strict 0.70), recall 0.80 (strict 0.60), ..."."""
 
     def text(share: float | None) -> str:
-        return "none" if share is None else _share_text(share)
+        return "none" if share is None else share_text(share)
 
     return (
         f"precision {text(report['precision'])} (strict {text(report['precision_strict'])}), "

@@ -53,8 +53,11 @@ def add_scores(data_dir, candidates):
         candidate_file.write_text(text, encoding="utf-8")
 
 
-def write_calibration(data_dir, precision):
-    silver_path(data_dir, CALIBRATION_FILE).write_text(json.dumps({"precision": precision}), encoding="utf-8")
+def write_calibration(data_dir, precision, passed=None, **more):
+    """Write a minimal calibration.json. passed is precision >= 0.80 unless it is given."""
+    passed = precision >= 0.80 if passed is None else passed
+    data = {"precision": precision, "passed": passed, **more}
+    silver_path(data_dir, CALIBRATION_FILE).write_text(json.dumps(data), encoding="utf-8")
 
 
 def test_a_gold_run_writes_one_line_and_one_annotation_per_paper(data_v2):
@@ -166,6 +169,14 @@ def test_candidates_are_refused_without_a_passing_calibration(data_v2, capsys, m
         extract.main(args)
     assert built == []
 
+    # A precision over 0.80 is still refused when the calibration did not pass, for example when it is incomplete.
+    write_calibration(data_v2, 0.85, passed=False)
+    assert calibration_problem(data_v2) is not None
+    with pytest.raises(SystemExit):
+        extract.main(args)
+    assert "refused" in capsys.readouterr().out
+    assert built == []
+
     write_calibration(data_v2, 0.80)
     assert calibration_problem(data_v2) is None
     extract.main(args)
@@ -204,3 +215,15 @@ def test_dry_run_calls_nothing_and_prints_the_plan(data_v2, capsys, monkeypatch)
 def test_budget_flag_is_required_without_dry_run(data_v2):
     with pytest.raises(SystemExit):
         extract.main(["--data", str(data_v2), "--gold"])
+
+
+def test_the_calibration_reason_names_the_problem(data_v2):
+    # 239 of 300 is 0.7967, which two decimals would write as "0.80 is under 0.80".
+    write_calibration(data_v2, 239 / 300)
+    assert calibration_problem(data_v2) == "calibration precision 0.797 is under 0.80"
+    write_calibration(data_v2, 1.0, passed=False, n_incomplete=17, n_papers=19)
+    assert calibration_problem(data_v2) == (
+        "calibration incomplete: 17 of 19 gold papers have no finished extraction; run the gold extraction again"
+    )
+    write_calibration(data_v2, 0.85, passed=False)
+    assert calibration_problem(data_v2) == "the calibration did not pass (passed is false in calibration.json)"

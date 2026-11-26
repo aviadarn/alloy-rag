@@ -573,6 +573,30 @@ CALIBRATION_FILE = "calibration.json"
 MIN_CALIBRATION_PRECISION = 0.80
 SKIPPED_STOP = "skipped_collision_cost"
 
+
+def share_text(share: float) -> str:
+    """Write a share with two decimals, or with more when two decimals would round it up to the stop value 0.80.
+
+    So a refusal or a STOP line never says "0.80 is under 0.80". Worked example: 0.75 is "0.75", 0.8 is "0.80", and
+    239/300 (0.79667) is "0.797", because "0.80" would hide that it is under 0.80. calibrate.py writes its shares with
+    this function too.
+    """
+    for digits in range(2, 7):
+        text = f"{share:.{digits}f}"
+        if share >= MIN_CALIBRATION_PRECISION or float(text) < MIN_CALIBRATION_PRECISION:
+            return text
+    return repr(share)
+
+
+def calibration_incomplete_text(n_incomplete: int, n_papers: int) -> str:
+    """The reason for an incomplete calibration, such as "calibration incomplete: 17 of 19 gold papers have no
+    finished extraction; run the gold extraction again". calibrate.py prints the same words in its STOP line."""
+    return (
+        f"calibration incomplete: {n_incomplete} of {n_papers} gold papers have no finished extraction; run the gold"
+        " extraction again"
+    )
+
+
 # A function that annotates one paper: (paper_id, paper_text) -> (record, annotation). Tests pass a fake one,
 # and a real run passes a lambda that calls run_extractor with a client.
 Extractor = Callable[[str, str], tuple[dict, dict | None]]
@@ -620,18 +644,30 @@ def candidate_plan(data_dir: Path) -> list[dict]:
 
 
 def calibration_problem(data_dir: Path) -> str | None:
-    """Why candidates may not run yet, or None when the calibration is good enough.
+    """Why candidates may not run yet, or None when the calibration passed.
 
-    silver/calibration.json must exist and its precision must be at least 0.80. Precision 0.79 is refused.
+    silver/calibration.json must exist, its precision must be at least 0.80, and it must say "passed": true.
+    calibrate.py writes passed true only when every gold paper has a finished extraction and the precision is at
+    least 0.80 (rulings R3 and R16). The reason names the problem that applies, checked in this order: the file is
+    missing; the calibration is incomplete ("n_incomplete" above 0); there is no precision; the precision is under
+    0.80; passed is not true. Worked examples: precision 0.79 is refused, and so is precision 0.85 with passed false,
+    which is what a gold run cut short by the budget after 2 papers gives.
     """
     path = silver_path(data_dir, CALIBRATION_FILE)
     if not path.exists():
         return f"{path} is missing: run the gold papers and the calibration first"
-    precision = json.loads(path.read_text(encoding="utf-8")).get("precision")
+    calibration = json.loads(path.read_text(encoding="utf-8"))
+    if calibration.get("n_incomplete"):
+        return calibration_incomplete_text(
+            calibration["n_incomplete"], calibration.get("n_papers", len(gold_paper_ids()))
+        )
+    precision = calibration.get("precision")
     if precision is None:
         return f"{path} has no precision"
     if precision < MIN_CALIBRATION_PRECISION:
-        return f"calibration precision {precision:.2f} is under {MIN_CALIBRATION_PRECISION:.2f}"
+        return f"calibration precision {share_text(precision)} is under {MIN_CALIBRATION_PRECISION:.2f}"
+    if calibration.get("passed") is not True:
+        return f"the calibration did not pass (passed is {json.dumps(calibration.get('passed'))} in {CALIBRATION_FILE})"
     return None
 
 

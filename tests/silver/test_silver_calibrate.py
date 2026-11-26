@@ -39,14 +39,17 @@ PAPER_A = "doi_10_3390__e21050448"  # 7 question rows
 PAPER_B = "doi_10_3390__e21030288"  # 8 question rows
 
 
-def event(kind: str, temperature: str = "", unit: str = "degree_Celsius") -> dict:
-    """One process event as the row builder writes it. An event without a temperature has no unit either."""
+def event(
+    kind: str, temperature: str = "", unit: str = "degree_Celsius", duration: str = "", hours: str = "hour"
+) -> dict:
+    """One process event as the row builder writes it. An event without a temperature or a duration has no unit for
+    it either. The duration unit is given by `hours`, such as "hour" or "minute"."""
     return {
         "kind": kind,
         "temperature": temperature,
         "temperature_unit": unit if temperature else "",
-        "duration": "",
-        "duration_unit": "",
+        "duration": duration,
+        "duration_unit": hours if duration else "",
         "description": "",
     }
 
@@ -78,8 +81,8 @@ BASE_ROW = GroundTruthRow(
 
 
 def row(**changes) -> GroundTruthRow:
-    """One material-level EXACT row: CoCrFeNi, a yield strength of 400 megapascal, arc melted and annealed at 700 °C,
-    with no test temperature. The keyword arguments change single fields."""
+    """One material-level EXACT row: CoCrFeNi, a yield strength of 400 megapascal, arc melted and annealed at 700 °C
+    (no duration), with no test temperature and no statistic. The keyword arguments change single fields."""
     return replace(BASE_ROW, **changes)
 
 
@@ -124,7 +127,7 @@ def test_two_given_test_temperatures_must_agree_within_half_a_kelvin():
 
 
 def test_a_cut_step_and_a_first_mixing_step_do_not_change_the_process_signature():
-    assert process_signature(row()) == (("ArcMelting", None), ("Annealing", 973.0))
+    assert process_signature(row()) == (("ArcMelting", None, None), ("Annealing", 973.0, None))
     with_cut = row(
         process_events_json=events(event("Mixing"), event("ArcMelting"), event("Cut"), event("Annealing", "700"))
     )
@@ -134,7 +137,11 @@ def test_a_cut_step_and_a_first_mixing_step_do_not_change_the_process_signature(
 
 def test_a_mixing_step_that_is_not_first_stays_in_the_signature():
     mixing_later = row(process_events_json=events(event("ArcMelting"), event("Mixing"), event("Annealing", "700")))
-    assert process_signature(mixing_later) == (("ArcMelting", None), ("Mixing", None), ("Annealing", 973.0))
+    assert process_signature(mixing_later) == (
+        ("ArcMelting", None, None),
+        ("Mixing", None, None),
+        ("Annealing", 973.0, None),
+    )
 
 
 def test_an_event_temperature_is_compared_in_kelvin_rounded_to_one_kelvin():
@@ -169,12 +176,12 @@ def test_preparation_steps_leave_the_signature_only_when_lenient():
             event("Grinding"), event("ArcMelting"), event("Polishing"), event("Annealing", "700")
         )
     )
-    assert process_signature(with_prep) == (("ArcMelting", None), ("Annealing", 973.0))
+    assert process_signature(with_prep) == (("ArcMelting", None, None), ("Annealing", 973.0, None))
     assert process_signature(with_prep, strict=True) == (
-        ("Grinding", None),
-        ("ArcMelting", None),
-        ("Polishing", None),
-        ("Annealing", 973.0),
+        ("Grinding", None, None),
+        ("ArcMelting", None, None),
+        ("Polishing", None, None),
+        ("Annealing", 973.0, None),
     )
 
 
@@ -196,6 +203,59 @@ def test_a_missing_annealing_step_is_a_process_miss_in_both_modes():
     assert miss_reason(extracted, [expert], strict=True) == "process"
 
 
+# --- Durations and statistics (ruling R15) ---
+
+
+def annealed_for(duration: str, hours: str = "hour") -> GroundTruthRow:
+    return row(
+        process_events_json=events(event("ArcMelting"), event("Annealing", "700", duration=duration, hours=hours))
+    )
+
+
+def test_an_event_duration_is_part_of_the_signature_in_hours():
+    assert process_signature(annealed_for("72")) == (("ArcMelting", None, None), ("Annealing", 973.0, 72.0))
+    assert process_signature(annealed_for("30", hours="minute"))[1] == ("Annealing", 973.0, 0.5)
+
+
+def test_another_annealing_duration_is_a_process_miss_in_both_modes():
+    assert miss_reason(annealed_for("72"), [annealed_for("24")]) == "process"
+    assert miss_reason(annealed_for("72"), [annealed_for("24")], strict=True) == "process"
+
+
+def test_two_durations_agree_within_one_percent_in_any_unit():
+    # 4320 minutes is 72 h, and 72.5 h is 0.7 % from 72 h; 73 h is 1.4 % from it.
+    assert rows_match(annealed_for("4320", hours="minute"), annealed_for("72"), strict=True)
+    assert rows_match(annealed_for("72.5"), annealed_for("72"), strict=True)
+    assert not rows_match(annealed_for("73"), annealed_for("72"))
+
+
+def test_a_missing_duration_matches_only_when_lenient():
+    assert rows_match(annealed_for("72"), row())
+    assert rows_match(row(), annealed_for("72"))
+    assert miss_reason(annealed_for("72"), [row()], strict=True) == "process"
+
+
+def test_another_statistic_is_a_statistic_miss_in_both_modes():
+    assert miss_reason(row(statistic="upper"), [row(statistic="lower")]) == "statistic"
+    assert miss_reason(row(statistic="upper"), [row(statistic="lower")], strict=True) == "statistic"
+
+
+def test_a_missing_statistic_matches_only_when_lenient():
+    assert rows_match(row(statistic="mean"), row())
+    assert rows_match(row(), row(statistic="mean"))
+    assert not rows_match(row(statistic="mean"), row(), strict=True)
+    assert differing_fields(row(statistic="mean"), row(), strict=True) == ["statistic"]
+
+
+def test_another_percentile_is_a_statistic_miss_in_both_modes():
+    # The row builder keeps the percentile in measurement_group, after the method name when there is one.
+    p90 = row(statistic="percentile", measurement_group="ASTM E-112 optical comparison;p90")
+    p50 = row(statistic="percentile", measurement_group="ASTM E-112 optical comparison;p50")
+    assert miss_reason(p90, [p50]) == "statistic"
+    assert miss_reason(p90, [p50], strict=True) == "statistic"
+    assert rows_match(p90, row(statistic="percentile", measurement_group="p90"), strict=True)
+
+
 def test_no_expert_row_with_the_alloy_is_a_composition_miss():
     other_alloy = row(composition="CoCrFeNiMn", composition_key=composition_key("CoCrFeNiMn"))
     assert miss_reason(other_alloy, [row()]) == "composition"
@@ -211,9 +271,12 @@ def test_the_closest_expert_row_names_the_fields():
     assert miss_reason(row(), [row(value_num=500.0, **hot_test), row(value_num=500.0)]) == "value"
     # Both expert rows differ in one field, so the first one in file order is taken.
     assert miss_reason(row(), [row(**hot_test), row(value_num=500.0)]) == "test_temperature"
-    # Two fields of one row are joined by "+", in the order value, test_temperature, process.
+    # Fields of one row are joined by "+", in the order value, test_temperature, process, statistic.
     hotter_and_higher = row(value_num=500.0, process_events_json=events(event("ArcMelting"), event("Annealing", "750")))
     assert miss_reason(hotter_and_higher, [row()]) == "value+process"
+    assert miss_reason(replace(hotter_and_higher, statistic="upper"), [row(statistic="lower")]) == (
+        "value+process+statistic"
+    )
 
 
 # --- What the lenient match forgives (ruling R11) ---
@@ -283,7 +346,7 @@ def expert_rows(paper_id: str) -> list[GroundTruthRow]:
     return [r for r in select_rows(build_ground_truth()) if r.paper_id == paper_id]
 
 
-def test_writer_annotations_calibrate_perfectly(data_v2):
+def test_writer_annotations_calibrate_perfectly_but_two_papers_are_an_incomplete_calibration(data_v2):
     write_extraction(data_v2, PAPER_A, writer_annotation(PAPER_A), cost=0.5)
     write_extraction(data_v2, PAPER_B, writer_annotation(PAPER_B), cost=0.75)
 
@@ -299,8 +362,41 @@ def test_writer_annotations_calibrate_perfectly(data_v2):
     n_expert = sum(len(expert_rows(paper_id)) for paper_id in gold_paper_ids())
     assert report["n_expert"] == n_expert == 311
     assert report["precision"] == 1.0 and report["recall"] == pytest.approx(15 / 311)
-    assert report["passed"] is True
     assert report["cost_usd"] == pytest.approx(1.25)
+    # 17 gold papers have no extract line, so a precision of 1.0 still does not pass (ruling R16).
+    assert report["n_incomplete"] == 17 and report["passed"] is False
+    assert verdict_line(report) == (
+        "STOP: calibration incomplete: 17 of 19 gold papers have no finished extraction; run the gold extraction again"
+    )
+
+
+def every_gold_paper(data_dir, annotations=None, stops=None):
+    """Write one extract line for every gold paper: the writer annotation, unless annotations or stops say otherwise."""
+    annotations, stops = annotations or {}, stops or {}
+    for paper_id in gold_paper_ids():
+        stop = stops.get(paper_id, "submitted")
+        annotation = annotations.get(paper_id, writer_annotation(paper_id)) if stop == "submitted" else None
+        write_extraction(data_dir, paper_id, annotation, stop=stop)
+
+
+def test_real_extractor_failures_count_against_recall_and_do_not_block_a_pass(data_v2):
+    every_gold_paper(data_v2, stops={PAPER_A: "turn_limit", PAPER_B: "refusal"})
+
+    report = calibration_report(data_v2)
+
+    assert report["n_incomplete"] == 0 and report["passed"] is True
+    assert report["precision"] == 1.0 and report["recall"] == pytest.approx((311 - 15) / 311)
+    assert {failure["stop"] for failure in report["failures"]} == {"turn_limit", "refusal"}
+    assert verdict_line(report) == "PASS"
+
+
+def test_an_api_error_paper_makes_the_calibration_incomplete(data_v2):
+    every_gold_paper(data_v2, stops={PAPER_A: "api_error"})
+
+    report = calibration_report(data_v2)
+
+    assert report["precision"] == 1.0 and report["passed"] is False
+    assert verdict_line(report).startswith("STOP: calibration incomplete: 1 of 19 gold papers")
 
 
 def test_a_failed_paper_counts_its_expert_rows_and_its_cost(data_v2):
@@ -331,6 +427,7 @@ def test_an_ok_line_without_its_annotation_file_is_a_failure(data_v2):
 
     assert {"paper_id": PAPER_A, "stop": "annotation_missing"} in report["failures"]
     assert report["papers"][PAPER_A]["n_extracted"] == 0
+    assert report["n_incomplete"] == 19 and report["passed"] is False
 
 
 def two_wrong_values(paper_id: str) -> dict:
@@ -343,8 +440,10 @@ def two_wrong_values(paper_id: str) -> dict:
 
 
 def test_the_stop_rule_and_the_json_file(data_v2, tmp_path, capsys):
-    # PAPER_B has 8 question rows and 2 of them get a wrong value, so precision is 6/8 = 0.75.
-    write_extraction(data_v2, PAPER_B, two_wrong_values(PAPER_B))
+    # PAPER_B has 8 question rows and 2 of them get a wrong value. Every other gold paper ends with a real extractor
+    # failure, so the calibration is complete and precision is 6/8 = 0.75.
+    stops = {paper_id: "turn_limit" for paper_id in gold_paper_ids() if paper_id != PAPER_B}
+    every_gold_paper(data_v2, annotations={PAPER_B: two_wrong_values(PAPER_B)}, stops=stops)
     out = tmp_path / "results" / "silver-calibration.md"
 
     main(["--data", str(data_v2), "--out", str(out)])
@@ -374,16 +473,17 @@ def test_a_perfect_calibration_passes_and_opens_the_gate(data_v2, tmp_path, caps
 
 
 def test_no_extracted_row_at_all_is_a_stop():
-    report = {"precision": None, "passed": False}
+    report = {"precision": None, "passed": False, "n_incomplete": 0, "n_papers": 19}
     assert verdict_line(report) == "STOP: there is no extracted row, so there is no precision; do not run candidates"
 
 
 def test_the_stop_line_never_rounds_a_share_up_to_the_stop_value():
     # 239 of 300 is 0.7967, which two decimals would write as 0.80.
-    assert verdict_line({"precision": 239 / 300, "passed": False}) == (
+    complete = {"n_incomplete": 0, "n_papers": 19}
+    assert verdict_line({"precision": 239 / 300, "passed": False} | complete) == (
         "STOP: precision 0.797 is under 0.80; do not run candidates"
     )
-    assert verdict_line({"precision": 0.80, "passed": True}) == "PASS"
+    assert verdict_line({"precision": 0.80, "passed": True} | complete) == "PASS"
 
 
 def test_the_report_shows_both_matches_and_holds_no_source_text(data_v2):
@@ -405,3 +505,4 @@ def test_the_report_shows_both_matches_and_holds_no_source_text(data_v2):
     assert "| value | 2 |" in markdown
     assert "LitXBench was published in April 2026" in markdown
     assert all(kind in markdown for kind in PREP_KINDS)
+    assert "duration" in markdown and "statistic" in markdown and "percentile" in markdown
