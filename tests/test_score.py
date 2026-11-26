@@ -9,7 +9,8 @@ import alloy_rag.retrieval
 from alloy_rag import run_slice
 from alloy_rag.chunking import corpus_hash, load_corpus
 from alloy_rag.run_slice import data_fingerprint
-from alloy_rag.score import closed_book_warning, corpus_warning, main
+from alloy_rag.score import closed_book_warning, corpus_warning, format_comparison, main
+from alloy_rag.splits import MIXED_WARNING, SILVER_NOTE
 
 GOLD_A = """## Annealing of CoCrFeNiMo0.2
 
@@ -856,3 +857,55 @@ def test_a_v2_run_with_neighbours_is_scored_from_its_first_k_only(data_dir, monk
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     assert (summary["retriever"], summary["k"]) == ("v2", 1)
     assert summary["by_split"]["dev"]["hit@1"] == 0.5
+
+
+def test_a_test2_summary_is_labelled_silver_and_its_table_says_so(data_dir, capsys):
+    path = data_dir / "questions.jsonl"
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    path.write_text("".join(json.dumps(r | {"split": "test2"}) + "\n" for r in records), encoding="utf-8")
+    lines = [answer("q1", [GOLD_TABLE, GOLD_TEXT, DISTRACTOR_TEXT], 350.0, "HV", [GOLD_TABLE])]
+    run_dir = make_run(data_dir, "silver", 3, lines, split="test2")
+    score(run_dir, data_dir)
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["split"] == "test2" and summary["labels"] == "silver"
+    assert SILVER_NOTE in capsys.readouterr().out
+
+
+def test_a_dev_summary_is_labelled_litxbench(bm25_run, data_dir, capsys):
+    score(bm25_run, data_dir)
+    summary = json.loads((bm25_run / "summary.json").read_text(encoding="utf-8"))
+    assert summary["labels"] == "litxbench" and SILVER_NOTE not in capsys.readouterr().out
+
+
+def test_compare_warns_when_silver_and_litxbench_runs_share_a_table():
+    def summary(name, split):
+        return {
+            "run": name,
+            "retriever": "bm25",
+            "k": 10,
+            "split": split,
+            "cost_usd": None,
+            "warnings": [],
+            "by_split": {split: {"n": 1}},
+        }
+
+    text = format_comparison([summary("a", "test"), summary("b", "test2")])
+    assert MIXED_WARNING in text and SILVER_NOTE in text
+    assert MIXED_WARNING not in format_comparison([summary("a", "test"), summary("c", "dev")])
+    only_silver = format_comparison([summary("b", "test2")])
+    assert SILVER_NOTE in only_silver and MIXED_WARNING not in only_silver
+
+
+def test_paired_and_aa_tables_of_test2_runs_carry_the_silver_note(data_dir, capsys):
+    path = data_dir / "questions.jsonl"
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    path.write_text("".join(json.dumps(r | {"split": "test2"}) + "\n" for r in records), encoding="utf-8")
+    lines = [answer("q1", [GOLD_TABLE, GOLD_TEXT, DISTRACTOR_TEXT], 350.0, "HV", [GOLD_TABLE])]
+    runs = [make_run(data_dir, name, 3, lines, split="test2") for name in ("s1", "s2")]
+    for run_dir in runs:
+        score(run_dir, data_dir)
+    capsys.readouterr()
+    main(["--paired", str(runs[0]), str(runs[1]), "--data", str(data_dir)])
+    assert SILVER_NOTE in capsys.readouterr().out
+    main(["--aa", str(runs[0]), str(runs[1]), "--data", str(data_dir)])
+    assert SILVER_NOTE in capsys.readouterr().out

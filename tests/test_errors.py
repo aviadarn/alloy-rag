@@ -22,6 +22,7 @@ from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
 from alloy_rag.run_slice import data_fingerprint
 from alloy_rag.score import main as score_main
 from alloy_rag.scoring import WRITTEN_NUMBER, score_answer
+from alloy_rag.splits import SILVER_NOTE
 
 GOLD_A = """## Annealing of CoCrFeNiMo0.2
 
@@ -515,11 +516,13 @@ def data_dir(tmp_path: Path) -> Path:
     return data
 
 
-def make_run(data_dir: Path, run_id: str, lines: list[dict], retriever: str = "bm25", k: int = 3) -> Path:
+def make_run(
+    data_dir: Path, run_id: str, lines: list[dict], retriever: str = "bm25", k: int = 3, split: str = "dev"
+) -> Path:
     """A run folder as run_slice writes it, scored by score.py."""
     run_dir = data_dir.parent / "runs" / run_id
     run_dir.mkdir(parents=True)
-    args = {"run_id": run_id, "split": "dev", "k": k, "retriever": retriever, "chunking": "section"}
+    args = {"run_id": run_id, "split": split, "k": k, "retriever": retriever, "chunking": "section"}
     config = {"args": args, "data_sha256": data_fingerprint(data_dir), "model": "claude-opus-5-5"}
     (run_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (run_dir / "answers.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
@@ -541,6 +544,23 @@ def run_errors(run_dir: Path, data_dir: Path, *extra: str) -> tuple[dict, str]:
     main(["--run", str(run_dir), "--data", str(data_dir), *extra])
     report = json.loads((run_dir / "errors.json").read_text(encoding="utf-8"))
     return report, (run_dir / "errors.md").read_text(encoding="utf-8")
+
+
+def test_a_test2_report_is_labelled_silver_in_all_three_outputs(data_dir, capsys):
+    path = data_dir / "questions.jsonl"
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    path.write_text("".join(json.dumps(r | {"split": "test2"}) + "\n" for r in records), encoding="utf-8")
+    run_dir = make_run(data_dir, "silver", small_run_lines(), split="test2")
+    capsys.readouterr()
+    report, markdown = run_errors(run_dir, data_dir)
+    assert report["labels"] == "silver" and SILVER_NOTE in markdown and SILVER_NOTE in capsys.readouterr().out
+
+
+def test_a_dev_report_is_labelled_litxbench_and_has_no_silver_note(data_dir, capsys):
+    run_dir = make_run(data_dir, "small", small_run_lines())
+    capsys.readouterr()
+    report, markdown = run_errors(run_dir, data_dir)
+    assert report["labels"] == "litxbench" and SILVER_NOTE not in markdown + capsys.readouterr().out
 
 
 def test_a_run_report_counts_each_headline_failure_once(data_dir, capsys):

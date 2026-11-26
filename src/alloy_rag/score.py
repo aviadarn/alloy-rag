@@ -44,6 +44,7 @@ from alloy_rag.gold_chunks import chunks_by_paper
 # The hash of questions.jsonl and the papers that run_slice records in config.json, to check a run's data.
 from alloy_rag.run_slice import data_fingerprint
 from alloy_rag.scoring import locate_gold_chunks, score_answer, summarize, summarize_by_source_type, summary_metrics
+from alloy_rag.splits import MIXED_WARNING, SILVER_NOTE, SILVER_SPLITS, silver_lines, split_labels
 
 # D12: the highest closed-book accuracy on answerable dev questions that passes without a warning.
 CLOSED_BOOK_GATE = 0.15
@@ -223,6 +224,7 @@ def run_summary(run_dir: Path, config: dict, scored: list[dict], questions: dict
         "retriever": retriever,
         "k": config["args"]["k"],
         "split": config["args"]["split"],
+        "labels": split_labels(config["args"]["split"]),
         "closed_book": retriever == "none",
         "cost_usd": _read_json(cost_path)["est_usd"] if cost_path.exists() else None,
         "by_split": summarize(headline),
@@ -391,7 +393,19 @@ def paired_report(dir_a: Path, dir_b: Path, aa_dirs: list[Path] | None, data_dir
     loo_lines, loo_notes = _leave_one_out_lines(run_a, run_b, paper_of, results[PRIMARY_METRIC], gaps, loo)
     notes = _notes(_skipped_notes("B - A", results) + loo_notes)
     warnings = _data_warnings(data_dir, runs) + aa_warnings
-    return "\n".join([intro, CI_NOTE_PAIRED, gap_note, "", *_table(header, rows), *loo_lines, *notes, *_loud(warnings)])
+    return "\n".join(
+        [
+            intro,
+            CI_NOTE_PAIRED,
+            gap_note,
+            "",
+            *_table(header, rows),
+            *loo_lines,
+            *notes,
+            *silver_lines(run_a["split"]),
+            *_loud(warnings),
+        ]
+    )
 
 
 def _leave_one_out_lines(
@@ -463,7 +477,9 @@ def aa_report(dir_x: Path, dir_x2: Path, data_dir: Path) -> str:
     warning = _aa_warning(x, x2)
     warnings = _data_warnings(data_dir, [x, x2]) + ([warning] if warning else [])
     notes = _notes(_skipped_notes("X2 - X", results))
-    return "\n".join([intro, CI_NOTE_PAIRED, "", *_table(header, rows), *notes, *_loud(warnings)])
+    return "\n".join(
+        [intro, CI_NOTE_PAIRED, "", *_table(header, rows), *notes, *silver_lines(x["split"]), *_loud(warnings)]
+    )
 
 
 def load_scored(run_dir: Path, paper_of: dict[str, str]) -> dict:
@@ -563,7 +579,7 @@ def format_run(summary: dict) -> str:
         rows = [[name, _show(headline.get(name)), _show(figure_only.get(name))] for name in RUN_METRICS]
         lines += _table(["metric", "headline", "figure_only"], rows)
         lines += ["", *_source_type_table(by_source_type)]
-    return "\n".join(lines + _loud(summary["warnings"]))
+    return "\n".join(lines + silver_lines(summary["split"]) + _loud(summary["warnings"]))
 
 
 def _source_type_table(by_source_type: dict[str, dict]) -> list[str]:
@@ -590,7 +606,12 @@ def format_comparison(summaries: list[dict], ci: bool = False) -> str:
         skipped += _skipped_notes(summary["run"], intervals)
     notes = ["", CI_NOTE, *skipped] if ci else []
     warnings = [warning for summary in summaries for warning in summary["warnings"]]
-    return "\n".join(_table(header, rows) + notes + _loud(warnings))
+    silver = [summary["split"] in SILVER_SPLITS for summary in summaries]
+    if any(silver) and not all(silver):
+        # Example: a test run and a test2 run in one table. The reader must not compare their numbers directly.
+        warnings = [MIXED_WARNING, *warnings]
+    silver_note = [SILVER_NOTE] if any(silver) else []
+    return "\n".join(_table(header, rows) + notes + silver_note + _loud(warnings))
 
 
 def _paper_intervals(summary: dict) -> dict[str, dict]:

@@ -15,6 +15,7 @@ from alloy_rag.answer import Answer
 from alloy_rag.chunking import chunk_paper, chunk_paper_fixed, corpus_hash, load_corpus
 from alloy_rag.contextualize import body_sha
 from alloy_rag.run_slice import cost_summary, format_summary, main, parse_args, run
+from alloy_rag.splits import SILVER_NOTE
 
 GOLD_A = """## Hardness of CoCrFeNiMo0.2 after annealing
 
@@ -1121,3 +1122,70 @@ def test_a_resume_with_a_changed_prereg_is_refused(data_dir, tmp_path, fake_enco
 def test_other_runs_record_no_prereg(data_dir):
     run(parse_args(args_for(data_dir, "--run-id", "no-prereg")))
     assert read_config(data_dir, "no-prereg")["prereg"] is None
+
+
+# --- the test2 split (silver labels): guarded exactly like test ---
+
+TEST2_PREREG_TEXT = PREREG_TEXT + "split = test2\n"
+
+
+def add_test2_question(data_dir: Path) -> None:
+    """Add one question of the test2 split, q4, to the fixture's questions.jsonl."""
+    path = data_dir / "questions.jsonl"
+    extra = question("q4", "gold_b", "What is the hardness of Al0.5CoCrFeNi after casting?", split="test2")
+    path.write_text(path.read_text(encoding="utf-8") + json.dumps(extra) + "\n", encoding="utf-8")
+
+
+def test_a_dry_run_on_test2_reads_only_the_test2_questions(data_dir):
+    add_test2_question(data_dir)
+    run(parse_args(args_for(data_dir, "--split", "test2", "--run-id", "dry-test2")))
+    lines = read_lines(data_dir.parent / "runs" / "dry-test2" / "answers.jsonl")
+    assert [line["qid"] for line in lines] == ["q4"]
+
+
+def test_the_test_preregistration_does_not_open_test2(data_dir, tmp_path, capsys):
+    prereg = committed_prereg(tmp_path)  # holds the settings and "k = 10", but no "split = test2"
+    argv = [a if a != "test" else "test2" for a in gated_args(data_dir, prereg)]
+    assert 'has no line "split = test2"' in refusal(capsys, argv)
+
+
+def test_a_test2_preregistration_with_its_split_line_opens_test2(data_dir, tmp_path, fake_encoder):
+    add_test2_question(data_dir)
+    prereg = committed_prereg(tmp_path, TEST2_PREREG_TEXT)
+    argv = [a if a != "test" else "test2" for a in gated_args(data_dir, prereg, "--run-id", "v2-test2")]
+    run(parse_args(argv))
+    config = read_config(data_dir, "v2-test2")
+    assert config["prereg"]["path"] == str(prereg)
+    lines = read_lines(data_dir.parent / "runs" / "v2-test2" / "answers.jsonl")
+    assert [line["qid"] for line in lines] == ["q4"]
+
+
+def test_a_test2_preregistration_also_opens_test(data_dir, tmp_path):
+    # The extra line only adds a condition for test2; the test split keeps its old checks.
+    prereg = committed_prereg(tmp_path, TEST2_PREREG_TEXT)
+    assert parse_args(gated_args(data_dir, prereg)).split == "test"
+
+
+def test_v2_on_test2_without_a_prereg_is_refused(data_dir, capsys):
+    argv = [a if a != "test" else "test2" for a in gated_args(data_dir, None)]
+    err = refusal(capsys, argv)
+    assert DEV_ONLY in err and "--prereg" in err
+
+
+def test_the_gate_on_test2_is_checked_again_when_the_run_starts(data_dir, tmp_path):
+    args = parse_args(args_for(data_dir, "--split", "test2"))  # a non-v2 row needs no gate
+    args.retriever, args.prereg = "v2", None
+    with pytest.raises(SystemExit, match="dev-only"):
+        run(args)
+
+
+def test_a_test2_summary_ends_with_the_silver_note(data_dir):
+    add_test2_question(data_dir)
+    args = parse_args(args_for(data_dir, "--split", "test2", "--run-id", "note-test2"))
+    text = format_summary(run(args), args)
+    assert text.splitlines()[-1] == SILVER_NOTE
+
+
+def test_a_dev_summary_has_no_silver_note(data_dir):
+    args = parse_args(args_for(data_dir, "--run-id", "note-dev"))
+    assert SILVER_NOTE not in format_summary(run(args), args)

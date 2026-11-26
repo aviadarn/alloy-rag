@@ -54,6 +54,14 @@ DEEP_DEPTH = 200
 PREVIEW_WORDS = 12
 GOLD_PREVIEW_WORDS = 25
 TEST_BANNER = "TEST SPLIT — look, do not tune (see analysis/PREREGISTRATION.md)"
+TEST2_BANNER = "TEST2 SPLIT, silver labels — look, do not tune (see analysis/PREREGISTRATION-test2.md)"
+
+
+def banner(split: str) -> str | None:
+    """The warning banner for a guarded split, or None for dev. Example: banner("test2") is TEST2_BANNER."""
+    return {"test": TEST_BANNER, "test2": TEST2_BANNER}.get(split)
+
+
 # The retrievers whose search reads BM25 tokens, so the token overlap explains part of their ranking.
 BM25_RETRIEVERS = ("bm25", "hybrid", "hybrid_rerank")
 # The rank bins of the failures summary. The first bin is the run's own top k.
@@ -74,7 +82,8 @@ def main(argv: list[str] | None = None) -> None:
         qids = list(inspection.answers) if args.all else failed_qids(inspection)
     views = [question_view(inspection, qid, deep) for qid in qids]
 
-    lines = [TEST_BANNER] if inspection.split == "test" else []
+    top_banner = banner(inspection.split)
+    lines = [top_banner] if top_banner else []
     lines += [f"note: {note}" for note in inspection.notes]
     if args.html is not None:
         path = Path(args.html) if args.html else args.run / "inspect.html"
@@ -757,8 +766,8 @@ def render_html(inspection: Inspection, views: list[dict]) -> str:
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         f"<title>Inspect {_e(run)}</title><style>{CSS}</style></head><body>",
     ]
-    if inspection.split == "test":
-        parts.append(f'<p class="banner">{_e(TEST_BANNER)}</p>')
+    if banner(inspection.split):
+        parts.append(f'<p class="banner">{_e(banner(inspection.split))}</p>')
     parts.append(f"<h1>Inspect run {_e(run)}</h1>")
     parts.append(
         f'<p class="muted">retriever {_e(inspection.retriever)}, k {inspection.k}, split {_e(inspection.split)}, '

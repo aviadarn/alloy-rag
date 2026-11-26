@@ -38,6 +38,7 @@ from alloy_rag.scoring import (
     read_number,
     score_answer,
 )
+from alloy_rag.splits import silver_lines, split_labels
 from alloy_rag.units import to_gold_unit
 
 # An answer within 5 % of the gold value, but outside the D10 tolerance, is a near miss.
@@ -766,6 +767,7 @@ def _describe(run: RunErrors) -> dict:
         "k": args["k"],
         "model": run.config.get("model"),
         "split": args["split"],
+        "labels": split_labels(args["split"]),
         "closed_book": run.ctx.closed_book,
     }
 
@@ -812,6 +814,10 @@ def report_markdown(run: RunErrors, examples: int = DEFAULT_EXAMPLES) -> str:
         "",
         METHOD_NOTE,
     ]
+    silver = silver_lines(run.config["args"]["split"])
+    if silver:
+        # The silver note comes right after the split line, before the method note.
+        lines[3:3] = ["", *silver]
     lines += [f"\n**Warning:** {warning}." for warning in run.warnings]
     if run.ctx.closed_book:
         lines += ["", _closed_book_note()]
@@ -1037,6 +1043,7 @@ def summary_text(run: RunErrors) -> str:
             f"{len(headline)} headline questions, {len(failures)} failed; figure-only apart: "
             f"{len(run.figure_only)}, {figure_failures} failed"
         ),
+        *silver_lines(run.config["args"]["split"]),
         "",
         *_text_table(["type", "count", "% of failures", "% of headline"], rows),
     ]

@@ -36,6 +36,7 @@ from pathlib import Path
 
 from alloy_rag.retrieval_v2 import DEV_ONLY, V2Settings
 from alloy_rag.run_slice import data_fingerprint
+from alloy_rag.splits import SPLITS
 from alloy_rag.sweep_metrics import BOOTSTRAP_B, BOOTSTRAP_SEED, COMPARED_METRICS, compare, load_inputs, run_row
 
 K = 10
@@ -129,7 +130,7 @@ def main(argv: list[str] | None = None) -> None:
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", type=Path, required=True, help="folder with papers/ and questions.jsonl")
-    parser.add_argument("--split", choices=["dev", "test"], default="dev", help="dev only: test is refused")
+    parser.add_argument("--split", choices=SPLITS, default="dev", help="dev only: test and test2 are refused")
     parser.add_argument("--contexts", type=Path, default=None, help="the contexts file, for the rows that index it")
     parser.add_argument("--cache-dir", type=Path, default=None, help="default <data>/cache/embeddings")
     parser.add_argument("--device", choices=["cpu", "mps"], default="cpu", help="where the models run")

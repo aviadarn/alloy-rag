@@ -241,6 +241,14 @@ def test_the_test_split_is_refused(data_dir, contexts, tmp_path, capsys):
         run_sweep(data_dir, contexts, None, "cpu", tmp_path / "out", split="test")
 
 
+def test_the_test2_split_is_refused(data_dir, contexts, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        parse_args(sweep_args(data_dir, contexts, tmp_path / "out", "--split", "test2"))
+    assert "v2 is exploratory and dev-only; see analysis/EXPLORATORY-retrieval-v2.md" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="dev-only"):
+        run_sweep(data_dir, contexts, None, "cpu", tmp_path / "out", split="test2")
+
+
 def test_an_unknown_row_is_refused(data_dir, contexts, tmp_path, capsys):
     with pytest.raises(SystemExit):
         parse_args(sweep_args(data_dir, contexts, tmp_path / "out", "--rows", "R0,S9"))

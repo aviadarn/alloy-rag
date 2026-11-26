@@ -49,6 +49,7 @@ from alloy_rag.chunking import CHUNKING_STRATEGIES, Chunk, corpus_hash, load_cor
 from alloy_rag.contextualize import load_contexts, matching_contexts, with_contexts
 from alloy_rag.retrieval import RETRIEVER_NAMES, QuestionAwareRetriever, Retriever, make_retriever, truncated_chunks
 from alloy_rag.retrieval_v2 import DEV_ONLY, V2Retriever, V2Settings
+from alloy_rag.splits import SPLITS, TEST_SPLITS, silver_lines
 
 # A rerun that resumes a run must keep these, the same data files and the same code, or answers.jsonl would mix
 # two runs.
@@ -88,6 +89,8 @@ CODE_FILES_THAT_CHANGE_ANSWERS = (
 # A v2 run on the test split must be pre-registered with this k, and its file must hold this line (see prereg_problem).
 PREREG_K = 10
 PREREG_K_LINE = f"k = {PREREG_K}"
+# A test2 run also needs this line, so the pre-registration of the test split cannot open test2 by accident.
+PREREG_SPLIT_LINE = "split = test2"
 # --contexts stops the run when fewer chunks than this share have a non-empty context. A file written for another
 # corpus, or a context run that did not finish, would otherwise mix chunks with and without context.
 MIN_CONTEXT_COVERAGE = 0.99
@@ -102,7 +105,7 @@ def main(argv: list[str] | None = None) -> None:
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", type=Path, required=True, help="folder with papers/ and questions.jsonl")
-    parser.add_argument("--split", choices=["dev", "test"], default="dev")
+    parser.add_argument("--split", choices=SPLITS, default="dev")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions of the split")
     parser.add_argument("--k", type=int, default=10, help="chunks retrieved per question")
     parser.add_argument(
@@ -171,14 +174,17 @@ def _check_v2_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         settings = V2Settings.parse(args.v2 or "")
     except ValueError as error:
         parser.error(f"--v2: {error}")
-    if args.split == "test":
+    if args.split in TEST_SPLITS:
         if args.prereg is None:
-            parser.error(f"{DEV_ONLY}. A test run needs --prereg PATH, a committed pre-registration of its settings")
-        problem = prereg_problem(args.prereg, settings.as_string(), args.k)
+            parser.error(
+                f"{DEV_ONLY}. A run on a test split (test or test2) needs --prereg PATH, "
+                "a committed pre-registration of its settings"
+            )
+        problem = prereg_problem(args.prereg, settings.as_string(), args.k, args.split)
         if problem:
             parser.error(f"--prereg: {problem}")
     elif args.prereg is not None:
-        parser.error("--prereg goes with --split test: a dev run is exploratory and needs no pre-registration")
+        parser.error("--prereg goes with --split test or test2: a dev run is exploratory and needs no pre-registration")
     if args.chunking != "section":
         parser.error("--retriever v2 needs --chunking section: neighbours and table rows follow the section chunks")
     if args.dense_weight != 1.0:
@@ -192,13 +198,15 @@ def _check_v2_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     args.v2 = settings.as_string()
 
 
-def prereg_problem(path: Path, settings: str, k: int) -> str | None:
+def prereg_problem(path: Path, settings: str, k: int, split: str = "test") -> str | None:
     """Why this pre-registration does not open the test split for this v2 run, or None when it does.
 
     It opens it only when all of these hold: the run's k is PREREG_K (10); git tracks the file, and the file has no
     uncommitted change, staged or not; and the file holds the run's settings string, exactly in the fixed spelling
     run_slice stores (V2Settings.as_string), and a line that reads "k = 10". So a test run can only use settings that
     were committed before it, word for word.
+    For the test2 split the file must also hold a line that reads "split = test2". So the pre-registration of the
+    test split, which has no such line, does not open test2.
     Example: --v2 "neighbours=1" is stored as "embedder=small,context_in=both,neighbours=1,fusion=rrf,table_rows=0,
     query_expansion=0", and that whole string must be in the file.
     """
@@ -222,6 +230,8 @@ def prereg_problem(path: Path, settings: str, k: int) -> str | None:
         return f"{path} does not hold this run's settings {settings!r}, in that exact spelling"
     if PREREG_K_LINE not in (line.strip() for line in lines):
         return f'{path} has no line "{PREREG_K_LINE}"'
+    if split == "test2" and PREREG_SPLIT_LINE not in (line.strip() for line in lines):
+        return f'{path} has no line "{PREREG_SPLIT_LINE}"'
     return None
 
 
@@ -241,11 +251,11 @@ def run(args: argparse.Namespace, client=None) -> dict:
         # This builds even with no API key. A missing key fails at the first request, with an error that
         # answer_question does not catch, so the run stops before it writes a line for that question.
         client = anthropic.Anthropic()
-    if args.retriever == "v2" and args.split != "dev":
+    if args.retriever == "v2" and args.split in TEST_SPLITS:
         # parse_args stops this too; this guard also covers args built another way, and a file changed since then.
         if args.prereg is None:
             raise SystemExit(DEV_ONLY)
-        problem = prereg_problem(args.prereg, V2Settings.parse(args.v2 or "").as_string(), args.k)
+        problem = prereg_problem(args.prereg, V2Settings.parse(args.v2 or "").as_string(), args.k, args.split)
         if problem:
             raise SystemExit(f"--prereg: {problem}")
     run_dir = args.runs_dir / args.run_id
@@ -465,6 +475,7 @@ def format_summary(summary: dict, args: argparse.Namespace) -> str:
     )
     lines.append(f"cost: ${cost['est_usd']:.4f} ({tokens})")
     lines.append(f"written to {args.runs_dir / args.run_id}")
+    lines += silver_lines(args.split)
     return "\n".join(lines)
 
 
