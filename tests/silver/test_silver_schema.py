@@ -165,12 +165,43 @@ def test_the_validator_names_the_field_that_is_wrong(change, message):
         changed(("measurements", 0, "value", 10**400)),
         changed(("measurements", 0, "value", float("nan"))),
         changed(("measurements", 0, "value", True)),
+        # Pint would compute these number powers with Python ints and never return, so they must be refused first.
+        changed(("measurements", 0, "unit", "meter*10**10**10")),
+        changed(("measurements", 0, "unit", "10**99999999 meter")),
+        changed(("process", 0, "temperature_unit", "degC ** 99 ** 99 ** 99")),
     ],
 )
 def test_any_json_gets_errors_and_never_raises(annotation):
     errors = validate_annotation(annotation)
     assert errors
     assert all(re.match(r"^(annotation|materials)[\w\[\].]*: ", e) for e in errors), errors
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "gram / centimeter ** 3",
+        "megapascal",
+        "degC",
+        "HV",
+        "percent",
+        "micrometer",
+        "megapascal * meter ** 0.5",
+        "second ** -1",
+        "(meter / second) ** 2",
+        "m^2",
+        "µm",
+        "%",
+    ],
+)
+def test_ordinary_unit_spellings_are_accepted(unit):
+    assert validate_annotation(changed(("measurements", 0, "unit", unit))) == []
+
+
+@pytest.mark.parametrize("unit", ["meter*10**10**10", "10**99999999 meter", "meter ** 2 ** 3", "1/s", "m²"])
+def test_a_unit_with_a_number_outside_a_short_power_is_refused(unit):
+    errors = validate_annotation(changed(("measurements", 0, "unit", unit)))
+    assert len(errors) == 1 and errors[0].startswith("materials[0].measurements[0].unit: cannot read"), errors
 
 
 def test_an_unbalanced_composition_needs_the_flag():

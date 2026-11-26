@@ -28,10 +28,12 @@ This module has four parts:
 - `ANNOTATION_SCHEMA` is the JSON schema of the format, used as the input schema of the extractor's tools.
 
 The model's JSON is only ever read as data. Units are read by pint's unit parser and compositions by pymatgen's
-formula parser, and nothing the model writes is run as Python.
+formula parser, and nothing the model writes is run as Python. A unit must first pass a strict pattern (see
+_SAFE_UNIT), because pint would otherwise compute a number such as 10**10**10 and never return.
 """
 
 import math
+import re
 import sys
 import warnings
 from decimal import Decimal
@@ -84,6 +86,20 @@ _PERCENT_TOLERANCE = 0.2001
 
 _TEMPERATURE = ureg.kelvin.dimensionality
 _TIME = ureg.second.dimensionality
+
+# Pint reads a unit as an expression and computes number powers with Python ints, so a unit such as
+# "meter*10**10**10" makes it build a number with ten billion digits, and it never returns. So a unit must pass this
+# pattern before pint sees it: unit names joined by "*", "/", spaces and brackets, where a name or a closing bracket
+# may carry one short power, with at most two digits on each side of the point. There is no number outside a power,
+# and a power never follows another power, so pint never computes a large number.
+# Worked examples that pass: "gram / centimeter ** 3", "megapascal * meter ** 0.5", "second ** -1", "degC", "HV",
+# "%", "µm". Worked examples that are refused: "meter*10**10**10", "10**99999999 meter", "meter ** 2 ** 3", "1/s".
+# The quantifiers are possessive (*+, ++, ?+), so the pattern never backtracks and checks any text in linear time.
+_UNIT_NAME = r"[A-Za-z_°%µμΩÅ]++"
+_UNIT_POWER = r"(?:\*\*|\^)\s*+-?\d{1,2}(?:\.\d{1,2})?+(?![\d.])"
+_UNIT_TOKEN = rf"(?:{_UNIT_NAME}|\))(?:\s*+{_UNIT_POWER})?+|[(*/]"
+_SAFE_UNIT = re.compile(rf"\s*+(?:(?:{_UNIT_TOKEN})\s*+)++", re.ASCII)
+_MAX_UNIT_LENGTH = 100
 
 
 # --- The tool input schema ---
@@ -174,8 +190,19 @@ def _experiment(material: dict) -> AlloyExperiment:
     )
 
 
+def _parse_unit(text: str):
+    """Read a unit with LitXBench's pint registry, after checking that the text is safe to give to pint."""
+    if not text.strip():
+        raise ValueError('a unit cannot be empty; write "dimensionless" for a value without a unit')
+    if len(text) > _MAX_UNIT_LENGTH or not _SAFE_UNIT.fullmatch(text):
+        raise ValueError(
+            "write unit names joined by *, / and spaces, with at most one short power such as ** 3 or ** -1"
+        )
+    return ureg.Unit(text)
+
+
 def _quantity(value: float | None, unit: str | None) -> Quantity | None:
-    return None if value is None else Quantity(value=value, unit=ureg.Unit(unit))
+    return None if value is None else Quantity(value=value, unit=_parse_unit(unit))
 
 
 def _event(entry: dict) -> ProcessEvent:
@@ -195,7 +222,7 @@ def _measurement(entry: dict) -> Measurement:
     return Measurement(
         kind=_PROPERTY_KINDS.get(entry["property"], entry["property"]),
         value=value,
-        unit=ureg.Unit(entry["unit"]),
+        unit=_parse_unit(entry["unit"]),
         source=entry["source"],
         temperature=_quantity(entry["test_temperature"], entry["test_temperature_unit"]),
         measurement_statistic=None if statistic is None else MeasurementStatistic[statistic],
@@ -317,16 +344,18 @@ def validate_annotation(annotation: dict) -> list[str]:
     """Return every error of the annotation, each starting with the path of the field; `[]` means valid.
 
     The checks run in this order: the JSON shape (types, required fields, no unknown fields, allowed names); every
-    unit parses with LitXBench's pint registry; a temperature unit is a temperature and a duration unit is a time;
-    a temperature or duration and its unit are given together; a percentile only with the statistic "percentile";
-    every composition parses with pymatgen into real elements; every measurement has a non-empty source.
+    unit passes the safety pattern and parses with LitXBench's pint registry; a temperature unit is a temperature
+    and a duration unit is a time; a temperature or duration and its unit are given together; a percentile only
+    with the statistic "percentile"; every composition parses with pymatgen into real elements; every measurement
+    has a non-empty source.
     Only when all of these pass is each material built on its own, and an error from LitXBench's own checks
     becomes "materials[i]: <message>". Worked example of an error:
     "materials[2].measurements[0].unit: cannot read 'megapascalz' as a unit ('megapascalz' is not defined ...)".
     """
     errors = _shape_errors(annotation, ANNOTATION_SCHEMA, "")
-    errors += _unit_parse_errors(annotation)
-    errors += _unit_dimension_errors(annotation)
+    units = _read_units(annotation)
+    errors += _unit_parse_errors(units)
+    errors += _unit_dimension_errors(units)
     errors += _pair_errors(annotation)
     errors += _percentile_errors(annotation)
     errors += _composition_errors(annotation)
@@ -477,33 +506,28 @@ def _unit_fields(annotation):
             yield f"{m_path}.test_temperature_unit", m.get("test_temperature_unit"), _TEMPERATURE
 
 
-def _read_unit(text: str):
-    """Return (unit, None) when pint can read the text, or (None, the reason) when it cannot."""
-    if not text.strip():
-        return None, 'a unit cannot be empty; write "dimensionless" for a value without a unit'
-    try:
-        return ureg.Unit(text), None
-    except Exception as exc:  # noqa: BLE001 - pint raises several kinds of errors for text it cannot read
-        return None, _short(exc)
-
-
-def _unit_parse_errors(annotation) -> list[str]:
-    errors = []
-    for path, text, _ in _unit_fields(annotation):
-        if isinstance(text, str):
-            _, problem = _read_unit(text)
-            if problem is not None:
-                errors.append(f"{path}: cannot read {text!r} as a unit ({problem})")
-    return errors
-
-
-def _unit_dimension_errors(annotation) -> list[str]:
-    errors = []
+def _read_units(annotation) -> list[tuple]:
+    """Read every unit string once: (path, text, dimensionality it must have or None, unit or None, problem or None)."""
+    readings = []
     for path, text, dimensionality in _unit_fields(annotation):
-        if dimensionality is None or not isinstance(text, str):
-            continue
-        unit, _ = _read_unit(text)  # a unit that cannot be read was already reported by _unit_parse_errors
-        if unit is not None and unit.dimensionality != dimensionality:
+        if not isinstance(text, str):
+            continue  # a unit of the wrong type already has its shape error
+        try:
+            readings.append((path, text, dimensionality, _parse_unit(text), None))
+        except Exception as exc:  # noqa: BLE001 - pint raises several kinds of errors for text it cannot read
+            readings.append((path, text, dimensionality, None, _short(exc)))
+    return readings
+
+
+def _unit_parse_errors(units: list[tuple]) -> list[str]:
+    return [f"{path}: cannot read {text!r} as a unit ({problem})" for path, text, _, _, problem in units if problem]
+
+
+def _unit_dimension_errors(units: list[tuple]) -> list[str]:
+    errors = []
+    for path, text, dimensionality, unit, _ in units:
+        # A unit that could not be read has no dimensionality to check, and was already reported.
+        if dimensionality is not None and unit is not None and unit.dimensionality != dimensionality:
             word = "temperature" if dimensionality == _TEMPERATURE else "time"
             errors.append(f"{path}: {text!r} is not a {word} unit")
     return errors
