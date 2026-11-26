@@ -9,7 +9,7 @@ import json
 import random
 import re
 from collections import Counter, defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -282,14 +282,20 @@ def _formula_text(composition: Composition | str) -> str:
     return composition if isinstance(composition, str) else display_formula(composition)
 
 
-def _alloy_names(rows: list[GroundTruthRow]) -> dict[tuple[str, str], tuple[str, str]]:
-    """Name every alloy of every paper, as (name, how). One name per alloy, so all of its rows agree."""
+def _alloy_names(
+    rows: list[GroundTruthRow], paper_text: Callable[[str], str] = gold_paper_text
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """Name every alloy of every paper, as (name, how). One name per alloy, so all of its rows agree.
+
+    `paper_text(paper_id)` returns the markdown in which the alloy names are looked up. It is the gold paper
+    for LitXBench papers, and any other function for papers that LitXBench does not hold.
+    """
     alloys_by_paper: dict[str, dict[str, str]] = defaultdict(dict)  # paper_id -> {composition_key: formula}
     for row in rows:
         alloys_by_paper[row.paper_id].setdefault(row.composition_key, row.composition)
     names = {}
     for paper_id, alloys in alloys_by_paper.items():
-        text = gold_paper_text(paper_id)
+        text = paper_text(paper_id)
         for key, formula in alloys.items():
             names[(paper_id, key)] = paper_alloy_name(
                 formula, text, other_alloys=alloys.keys() - {key}, paper_id=paper_id
@@ -316,15 +322,24 @@ class _Lookup:
 # --- Building all records ---
 
 
-def build_question_records(rows: list[GroundTruthRow], seed: int) -> tuple[list[dict], list[dict]]:
+def build_question_records(
+    rows: list[GroundTruthRow],
+    seed: int,
+    paper_text: Callable[[str], str] = gold_paper_text,
+    strict_unanswerable: bool = True,
+) -> tuple[list[dict], list[dict]]:
     """Build every question: one per usable ground-truth row, plus about 10% unanswerable ones.
+
+    `paper_text(paper_id)` returns the paper markdown that names the alloys. With `strict_unanswerable` true,
+    a builder that cannot make its requested number of unanswerable questions raises a ValueError. With it
+    false, the builder returns the questions it did make, so the count can come out lower than 10%.
 
     Returns (records, dropped). Each dropped item is {row_id, reason}. The row_id is the row's index in `rows`,
     which is also its line in data/ground_truth.csv. The `split` field stays empty here: split_papers and
     assign_split fill it in, because the split needs the finished records.
     """
     in_scope = [(row_id, row) for row_id, row in enumerate(rows) if _in_scope(row)]
-    lookup = _Lookup(all_rows=rows, in_scope_rows=[row for _, row in in_scope], names=_alloy_names(rows))
+    lookup = _Lookup(all_rows=rows, in_scope_rows=[row for _, row in in_scope], names=_alloy_names(rows, paper_text))
     reasons = _drop_reasons(in_scope, lookup)
     kept = [row for row_id, row in in_scope if row_id not in reasons]
 
@@ -332,7 +347,7 @@ def build_question_records(rows: list[GroundTruthRow], seed: int) -> tuple[list[
     # so a system can still answer with it by mistake.
     answerable = [_answerable_record(row, lookup) for row in kept]
     n_unanswerable = round(UNANSWERABLE_SHARE * len(answerable))
-    unanswerable = _unanswerable_records(kept, n_unanswerable, random.Random(seed), lookup)
+    unanswerable = _unanswerable_records(kept, n_unanswerable, random.Random(seed), lookup, strict_unanswerable)
 
     # Number the questions after a seeded shuffle, so the unanswerable ones are not one block at the end.
     records = answerable + unanswerable
@@ -433,7 +448,9 @@ def _sibling(row: GroundTruthRow) -> dict:
 # --- Unanswerable questions ---
 
 
-def _unanswerable_records(kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup) -> list[dict]:
+def _unanswerable_records(
+    kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup, strict: bool = True
+) -> list[dict]:
     """Make n questions that look real but have no answer: half move a process temperature, half swap the property.
 
     Each one starts from a real question and changes one thing. Its material_id keeps the material it was made
@@ -441,15 +458,22 @@ def _unanswerable_records(kept: list[GroundTruthRow], n: int, rng: random.Random
     not checked: the collision rule only drops a paper that mentions a gold alloy 5 or more times, so a gold
     alloy can still appear in a few distractors (the distractor_alloy_mentions field counts them). Such a paper
     normally describes the alloy in another state, but it could, rarely, hold an answer to a made-up question.
+
+    With strict false, a builder that finds too few candidates returns what it made instead of raising.
     """
     n_shift = n // 2
-    shifted = _temperature_shift_records(kept, n_shift, rng, lookup)
-    swapped = _property_swap_records(kept, n - n_shift, rng, lookup)
+    shifted = _temperature_shift_records(kept, n_shift, rng, lookup, strict)
+    swapped = _property_swap_records(kept, n - n_shift, rng, lookup, strict)
     return shifted + swapped
 
 
-def _temperature_shift_records(kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup) -> list[dict]:
-    """Make n temperature-shift questions from different materials. Fails loudly if there are too few candidates."""
+def _temperature_shift_records(
+    kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup, strict: bool = True
+) -> list[dict]:
+    """Make n temperature-shift questions from different materials.
+
+    With too few candidates it raises a ValueError when strict, and returns the fewer questions otherwise.
+    """
     candidates = [row for row in kept if _shiftable_temperatures(_events(row))]
     records: list[dict] = []
     for row in _one_row_per_material(candidates, rng):
@@ -461,13 +485,18 @@ def _temperature_shift_records(kept: list[GroundTruthRow], n: int, rng: random.R
         record = _temperature_shift_record(row, new_events, lookup)
         if not _same_question_exists(record, records):
             records.append(record)
-    if len(records) < n:
+    if strict and len(records) < n:
         raise ValueError(f"Only {len(records)} temperature-shift questions are possible, but {n} are needed")
     return records
 
 
-def _property_swap_records(kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup) -> list[dict]:
-    """Make n property-swap questions from different materials. Fails loudly if there are too few candidates."""
+def _property_swap_records(
+    kept: list[GroundTruthRow], n: int, rng: random.Random, lookup: _Lookup, strict: bool = True
+) -> list[dict]:
+    """Make n property-swap questions from different materials.
+
+    With too few candidates it raises a ValueError when strict, and returns the fewer questions otherwise.
+    """
     records: list[dict] = []
     for row in _one_row_per_material(kept, rng):
         if len(records) == n:
@@ -480,7 +509,7 @@ def _property_swap_records(kept: list[GroundTruthRow], n: int, rng: random.Rando
         record = _property_swap_record(row, rng.choice(unmeasured), lookup)
         if not _same_question_exists(record, records):
             records.append(record)
-    if len(records) < n:
+    if strict and len(records) < n:
         raise ValueError(f"Only {len(records)} property-swap questions are possible, but {n} are needed")
     return records
 
@@ -637,10 +666,10 @@ def assign_split(records: list[dict], dev_paper_ids: set[str]) -> None:
 # --- Outputs ---
 
 
-def count_summary(records: list[dict], dropped: list[dict]) -> dict:
-    """The counts for questions_meta.json and the printed summary."""
+def count_summary(records: list[dict], dropped: list[dict], splits: tuple[str, ...] = ("dev", "test")) -> dict:
+    """The counts for questions_meta.json and the printed summary, with one block of counts per split in `splits`."""
     summary = {}
-    for split in ("dev", "test"):
+    for split in splits:
         in_split = [r for r in records if r["split"] == split]
         summary[split] = {
             "answerable": sum(r["answerable"] for r in in_split),

@@ -3,10 +3,12 @@ import json
 import re
 from collections import Counter
 from dataclasses import replace
+from functools import cache
 
 import pytest
 from pymatgen.core import Composition
 
+from alloy_rag import questions
 from alloy_rag.data.compositions import composition_key
 from alloy_rag.data.ground_truth import build_ground_truth
 from alloy_rag.questions import (
@@ -18,6 +20,7 @@ from alloy_rag.questions import (
     build_question_records,
     condition_text,
     count_distractor_mentions,
+    count_summary,
     gold_paper_text,
     paper_alloy_name,
     process_text,
@@ -517,3 +520,43 @@ def test_distractor_alloy_mentions_count_papers_by_formula_or_name(rows):
 def test_distractor_alloy_mentions_is_unknown_until_counted(rows):
     records, _ = build_question_records(rows, seed=0)
     assert {r["distractor_alloy_mentions"] for r in records} == {None}
+
+
+@cache
+def _all_rows():
+    return build_ground_truth()
+
+
+def rows_for(paper_id):
+    """The ground-truth rows of one paper."""
+    return [r for r in _all_rows() if r.paper_id == paper_id]
+
+
+def test_alloy_names_come_from_the_paper_text_it_is_given():
+    rows = [replace(r, paper_id="PMC1") for r in rows_for(E21050448)]
+    text = "The CoCrFeNiMo0.20 alloy. CoCrFeNiMo0.20 was extruded."
+    records, _ = build_question_records(rows, seed=0, paper_text=lambda paper_id: text)
+    assert {(r["composition"], r["alloy_name_source"]) for r in records} == {("CoCrFeNiMo0.20", "exact")}
+
+
+def test_a_lenient_build_makes_fewer_unanswerable_questions_instead_of_failing(monkeypatch):
+    monkeypatch.setattr(questions, "UNANSWERABLE_SHARE", 1.0)  # asks for 7 on this paper; only 2 shifts exist
+    with pytest.raises(ValueError, match="temperature-shift"):
+        build_question_records(rows_for(E21050448), seed=0)
+    records, _ = build_question_records(rows_for(E21050448), seed=0, strict_unanswerable=False)
+    assert 0 < sum(not r["answerable"] for r in records) < 7
+
+
+def test_count_summary_counts_the_splits_it_is_given():
+    records = [
+        {
+            "split": "test2",
+            "answerable": True,
+            "figure_only": False,
+            "unanswerable_kind": "",
+            "wording": "template",
+            "alloy_name_source": "exact",
+            "distractor_alloy_mentions": 0,
+        }
+    ]
+    assert count_summary(records, [], splits=("test2",))["test2"]["answerable"] == 1
