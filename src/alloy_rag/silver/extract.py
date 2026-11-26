@@ -53,7 +53,16 @@ Errors and endings. A reply that was received is final and is never asked for ag
   200. Or the connection may drop while the stream is read, which the SDK raises as an httpx2 transport error
   that it does not wrap. Both are retried in the same way. An error event of another type, such as
   "invalid_request_error", is raised (see _may_retry).
-- Any other API error, such as a bad key, would fail every paper, so it is raised and stops the run.
+- Rarer stream failures are retried in the same way too (_STREAM_READ_ERRORS): a body that cannot be decoded
+  (httpx2.DecodingError), a 200 stream that sent no event at all (get_final_message then fails an assert), and
+  events that the SDK's accumulator cannot put together (a ValueError or a RuntimeError). They are caught only
+  around the stream calls, so the same error raised by our own code is never mistaken for one of them.
+- A 200 stream can also end before its message_stop event. The SDK then gives a message whose stop_reason is None,
+  and its last tool call may be cut off. It is treated as no reply: its tools are not run, it is not a turn, and
+  the request is tried once more.
+- Any other API error, such as a bad key, would fail every paper, so it is raised and stops the run. Turns before
+  it were paid for, so the error carries the record of the paper so far as partial_record, with stop "api_error".
+  run_extraction writes that record before it lets the error go on, so its cost counts for the budget.
 - A refusal ends the paper with stop "refusal". A reply cut off at max_tokens ends it with stop "max_tokens",
   because a cut-off tool call cannot be run. An empty reply ends it with stop "empty_reply"; it is not sent back,
   because the API rejects an empty assistant message.
@@ -121,6 +130,7 @@ INSTRUCTION = (
 NO_TOOL_CALL = "Please call validate, or submit when the annotation passes."
 BUDGET_USED_UP = f"The validate budget is used up ({MAX_VALIDATIONS} calls). Call submit with your final annotation."
 CUT_OFF = "the reply stopped at max_tokens, so its tool calls could not be run"
+NO_MESSAGE_STOP = "IncompleteStream: the stream ended before message_stop, so the reply has no stop_reason"
 
 VALIDATE_TOOL = {
     "name": "validate",
@@ -366,6 +376,8 @@ def run_extractor(client, paper_text: str, example_ids: tuple[str, str]) -> tupl
     - counts: the materials, measurements and process events of the submitted annotation, or None;
     - the four token counts summed over every turn, and cost_usd computed from them with OPUS_PRICES;
     - error: why the paper failed, or None. A refusal has no error, as in agent.py.
+    An API error that would fail every paper, such as a bad key, is raised. It carries the record of the paper so
+    far as its attribute partial_record, with stop "api_error" and the cost of the turns before it.
     """
     record = {
         "model": MODEL,
@@ -384,7 +396,12 @@ def run_extractor(client, paper_text: str, example_ids: tuple[str, str]) -> tupl
     paper = {"type": "text", "text": f"<paper>\n{paper_text}\n</paper>", "cache_control": {"type": "ephemeral"}}
     messages = [{"role": "user", "content": [paper, {"type": "text", "text": INSTRUCTION}]}]
     while record["n_turns"] < MAX_TURNS:
-        response, error = _create(client, system, messages)
+        try:
+            response, error = _create(client, system, messages)
+        except Exception as caught:
+            # An error that would fail every paper. The turns so far were paid for, so their record goes with it.
+            caught.partial_record = _finish(record, "api_error", describe_error(caught))
+            raise
         if response is None:
             return _finish(record, "api_error", error), None
         _add_turn(record, response)
@@ -421,10 +438,12 @@ def run_extractor(client, paper_text: str, example_ids: tuple[str, str]) -> tupl
 
 
 def _create(client, system: list[dict], messages: list[dict]):
-    """One model turn: (response, None), or (None, error) when a retryable error failed twice. Other errors raise.
+    """One model turn: (response, None), or (None, error) when no reply came twice. Other errors raise.
 
-    The request streams, and the reply is the stream's final message. A retry sends exactly the same request,
-    because a call that raised added nothing to the messages.
+    The request streams, and the reply is the stream's final message. No reply came when a retryable error was
+    raised (see _may_retry), or when the final message has no stop_reason because the stream ended before its
+    message_stop event. A retry sends exactly the same request, because a call that got no reply added nothing to
+    the messages. Only the stream calls are inside the try, so an error of our own code is never retried.
     """
     request = {
         "model": MODEL,
@@ -441,11 +460,15 @@ def _create(client, system: list[dict], messages: list[dict]):
         try:
             with client.messages.stream(**request) as stream:
                 response = stream.get_final_message()
-            return response, None
-        except (anthropic.APIError, httpx2.TransportError) as caught:
+        except (anthropic.APIError, *_STREAM_READ_ERRORS) as caught:
             if not _may_retry(caught):
                 raise
             error = describe_error(caught)
+            continue
+        if response.stop_reason is None:
+            error = NO_MESSAGE_STOP
+            continue
+        return response, None
     return None, error
 
 
@@ -453,6 +476,15 @@ def _create(client, system: list[dict], messages: list[dict]):
 # its side. They mean the same as the statuses 429, 5xx and 529 that answer.is_retryable retries before a stream
 # starts. Any other error type inside a stream is raised.
 _STREAM_RETRYABLE_TYPES = {"overloaded_error", "api_error", "rate_limit_error", "timeout_error"}
+# The errors that the SDK raises, unwrapped, while it reads a stream that has already started. Each one means that no
+# complete reply came, so each is retried:
+# - httpx2.TransportError: the connection dropped or timed out while the stream was read;
+# - httpx2.DecodingError: the body could not be decoded, such as a broken gzip stream;
+# - AssertionError: get_final_message found no message, because a 200 stream sent no event at all;
+# - ValueError and RuntimeError: the SDK's accumulator got events it cannot put together, such as a delta before
+#   message_start.
+# _create catches them only around the stream calls, never around our own code.
+_STREAM_READ_ERRORS = (httpx2.TransportError, httpx2.DecodingError, AssertionError, ValueError, RuntimeError)
 
 
 def _may_retry(error: Exception) -> bool:
@@ -464,8 +496,9 @@ def _may_retry(error: Exception) -> bool:
       of type "overloaded_error" is retried, and one of type "invalid_request_error" is raised.
     - A transport error of httpx2 (the SDK's HTTP library) while the stream is read, such as a dropped connection.
       The SDK wraps such an error as APIConnectionError only while it opens the stream, not while it reads it.
+    - Any other of _STREAM_READ_ERRORS, the rare failures of the SDK's stream reader.
     """
-    if isinstance(error, httpx2.TransportError):
+    if isinstance(error, _STREAM_READ_ERRORS):
         return True
     if isinstance(error, anthropic.APIStatusError) and error.status_code == 200:
         return error.type in _STREAM_RETRYABLE_TYPES
@@ -781,7 +814,13 @@ def run_extraction(
             if spent >= budget_usd:
                 stopped = "budget"
                 break
-            record, annotation = extractor(paper_id, text)
+            try:
+                record, annotation = extractor(paper_id, text)
+            except Exception as caught:
+                partial = getattr(caught, "partial_record", None)
+                if partial is not None:
+                    append_jsonl(extract_path, {"paper_id": paper_id, "kind": kind, **partial})
+                raise
             n_run += 1
             spent += record["cost_usd"]
             if record["ok"] and annotation is not None:

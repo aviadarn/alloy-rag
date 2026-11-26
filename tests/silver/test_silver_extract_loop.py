@@ -16,6 +16,7 @@ from alloy_rag.silver import extract
 from alloy_rag.silver.extract import (
     BUDGET_USED_UP,
     EXAMPLE_PAPER_IDS,
+    EXTRACT_FILE,
     INSTRUCTION,
     MAX_TURNS,
     MAX_VALIDATIONS,
@@ -23,10 +24,11 @@ from alloy_rag.silver.extract import (
     SUBMIT_TOOL,
     VALIDATE_TOOL,
     example_ids_for,
+    run_extraction,
     run_extractor,
     system_prompt,
 )
-from alloy_rag.silver.ledger import OPUS_PRICES, cost_usd
+from alloy_rag.silver.ledger import OPUS_PRICES, cost_usd, read_jsonl, silver_path
 from alloy_rag.silver.schema import (
     ANNOTATION_SCHEMA,
     KNOWN_PROPERTIES,
@@ -442,6 +444,12 @@ def test_a_retryable_error_once_is_tried_again_with_the_same_messages(error):
         stream_error_event("api_error"),
         httpx2.ReadError("peer closed connection without sending complete message body"),
         httpx2.ReadTimeout("the read timed out"),
+        # The rare failures of the SDK's stream reader (B2): a body that cannot be decoded, a 200 stream that sent
+        # no event (get_final_message asserts that it has a message), and events out of order or with a bad delta.
+        httpx2.DecodingError("Error -3 while decompressing data: incorrect header check"),
+        AssertionError(),
+        RuntimeError('Unexpected event order, got content_block_delta before "message_start"'),
+        ValueError("Unexpected event type for a content block delta"),
     ],
 )
 def test_a_stream_that_fails_after_it_opened_is_tried_again_and_then_is_api_error(error):
@@ -462,6 +470,71 @@ def test_an_error_event_of_another_type_inside_a_stream_raises():
     with pytest.raises(anthropic.APIStatusError):
         run_extractor(client, PAPER, EXAMPLES)
     assert len(client.messages.calls) == 1
+
+
+def test_a_value_error_of_our_own_code_is_raised_and_not_retried(monkeypatch):
+    # The stream errors above are caught only around the stream calls. A bug in our own code, here the validator,
+    # must raise at once and never look like a stream that gave no reply.
+    def broken(annotation):
+        raise ValueError("a bug in the validator")
+
+    monkeypatch.setattr(extract, "validate_annotation", broken)
+    client = FakeClient([reply(validate(VALID, "t1")), reply(submit(VALID, "t2"))])
+    with pytest.raises(ValueError, match="a bug in the validator"):
+        run_extractor(client, PAPER, EXAMPLES)
+    assert len(client.messages.calls) == 1
+
+
+def test_a_stream_that_ends_before_message_stop_is_no_reply_and_its_tools_never_run():
+    # A 200 stream that stops before message_stop gives a message whose stop_reason is None (B3). Its tool calls
+    # may be cut off, so they are not run, and the same request is sent again.
+    partial = reply(submit(VALID, "cut"), stop_reason=None)
+    client, record, result = run([reply(validate(BAD_UNIT, "t1")), partial, reply(submit(VALID, "t2"))])
+    assert len(client.messages.calls) == 3
+    assert client.messages.calls[1]["messages"] == client.messages.calls[2]["messages"]
+    assert (record["stop"], record["n_turns"], record["n_submits"], result) == ("submitted", 2, 1, VALID)
+
+    client, record, result = run([reply(validate(BAD_UNIT, "t1")), partial, partial])
+    assert (record["stop"], record["n_turns"], record["n_submits"], record["n_validations"], result) == (
+        "api_error", 1, 0, 1, None
+    )  # fmt: skip
+    assert "message_stop" in record["error"]
+    assert record["cost_usd"] == pytest.approx(turn_cost(1))
+
+
+def test_an_error_that_fails_every_paper_keeps_the_record_of_the_paid_turns():
+    # Two turns were paid for, then the key stops working (B1). The error still stops the run, and it carries the
+    # record of the two turns, so the driver can count their cost.
+    bad_key = status_error(anthropic.AuthenticationError, 401)
+    client = FakeClient([reply(validate(BAD_UNIT, "t1")), reply(validate(BAD_UNIT, "t2")), bad_key])
+    with pytest.raises(anthropic.AuthenticationError) as raised:
+        run_extractor(client, PAPER, EXAMPLES)
+    partial = raised.value.partial_record
+    assert list(partial) == RECORD_KEYS
+    assert (partial["ok"], partial["stop"], partial["n_turns"], partial["n_validations"]) == (False, "api_error", 2, 2)
+    assert partial["cost_usd"] == pytest.approx(turn_cost(2)) and partial["input_tokens"] == 2000
+    assert partial["error"].startswith("AuthenticationError")
+
+
+def test_the_driver_writes_the_partial_record_then_raises(data_v2):
+    jobs = [("PMC300", PAPER), ("PMC301", PAPER)]
+    bad_key = status_error(anthropic.AuthenticationError, 401)
+    client = FakeClient([reply(validate(BAD_UNIT, "t1")), reply(validate(BAD_UNIT, "t2")), bad_key])
+
+    def extractor(paper_id, text):
+        return run_extractor(client, text, EXAMPLES)
+
+    with pytest.raises(anthropic.AuthenticationError):
+        run_extraction(jobs, "candidate", data_v2, 100.0, extractor)
+    (line,) = read_jsonl(silver_path(data_v2, EXTRACT_FILE))
+    assert (line["paper_id"], line["kind"], line["stop"], line["n_turns"]) == ("PMC300", "candidate", "api_error", 2)
+    assert line["cost_usd"] == pytest.approx(turn_cost(2))
+
+    # The cost counts for the budget of the next run, and the paper is tried again, because it got no final reply.
+    client = FakeClient([reply(submit(VALID, "t3")), reply(submit(VALID, "t4"))])
+    summary = run_extraction(jobs, "candidate", data_v2, 100.0, extractor)
+    assert [line["paper_id"] for line in summary["new_lines"]] == ["PMC300", "PMC301"]
+    assert summary["total_usd"] == pytest.approx(turn_cost(4))
 
 
 def test_every_stream_is_closed():
