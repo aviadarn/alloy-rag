@@ -1,0 +1,503 @@
+"""Step 2 of the silver pipeline: Claude Opus 5.5 reads one whole paper and writes its ground truth.
+
+The model writes the paper's values in the small JSON format of silver/schema.py. This annotation later becomes the
+gold labels of new questions, so label quality matters most, and the system prompt is the main lever on it: it holds
+the format with every field explained, LitXBench's annotation rules in plain words, and two worked examples.
+
+How one paper runs (run_extractor). The first user message is the whole paper, then one instruction. The model has
+two tools, and both take a whole annotation {"materials": [...]} as input:
+- validate runs our validator (schema.validate_annotation) and returns its errors. Each error starts with the path
+  of the field that is wrong, such as "materials[2].measurements[0].unit: cannot read 'megapascalz' as a unit".
+  When there is no error, it says that the annotation is valid and gives its counts.
+- submit runs the same check. A valid annotation ends the paper with stop "submitted". An invalid one is not
+  submitted: its errors go back to the model, and the loop goes on.
+Each turn, the model's reply is added to the messages, its tool calls are run in order, and their results go back
+in one user message. This repeats until a valid submit, or until a limit or an ending stops it:
+- At most 6 validate calls (MAX_VALIDATIONS). A seventh one is not run. Its result says the budget is used up and
+  asks for submit. Worked example: a model that validates 7 times has n_validations 6, and only 6 lists of errors.
+- At most 12 model turns (MAX_TURNS). Past that, the paper fails with stop "turn_limit".
+
+Why the loop is written here, and not left to the SDK's tool runner or to Managed Agents (as in agent.py):
+- exact control of the budget: the loop decides what a seventh validate call gets back;
+- exact cost accounting: the tokens of every turn are added up in one place, and the cost is computed from them;
+- tests with a fake client that returns scripted replies, with no network.
+
+The model's output is JSON only. The validator reads it as data: units go through a strict pattern and then pint's
+unit parser, and compositions go through pymatgen's formula parser. Nothing the model writes is ever run as Python.
+
+The messages are append-only. Each reply goes back exactly as the API returned it (response.content), thinking
+blocks included, and an earlier turn is never edited. Opus 5.5 can only read back its earlier thinking when
+everything before it is unchanged, and the prompt cache also needs an unchanged start. The request has three cache
+breakpoints:
+- the system prompt. It caches the tools and the system prompt, which are the same for every paper that has the
+  same two examples, so a new paper reads them from the cache;
+- the paper, the first block of the first message;
+- the automatic one (cache_control at the top level), which moves to the end of the conversation as it grows. Each
+  turn sends the whole conversation again, so this lets a turn read the earlier turns from the cache.
+
+Errors and endings. A reply that was received is final and is never asked for again (ruling R10):
+- A retryable API error (a dropped connection, a rate limit, a server error) got no reply, so it is tried once
+  more. If it fails again, the paper ends with stop "api_error", and the cost of the turns before it stays in the
+  record. The driver may run such a paper again later.
+- Any other API error, such as a bad key, would fail every paper, so it is raised and stops the run.
+- A refusal ends the paper with stop "refusal". A reply cut off at max_tokens ends it with stop "max_tokens",
+  because a cut-off tool call cannot be run. An empty reply ends it with stop "empty_reply"; it is not sent back,
+  because the API rejects an empty assistant message.
+"""
+
+import functools
+import json
+
+import anthropic
+from litxbench.core.enums import CASTING_KINDS, MELTING_KINDS, ProcessKind
+from litxbench.litxalloy import papers as litxbench_papers
+
+from alloy_rag.answer import describe_error, is_retryable
+from alloy_rag.silver.ledger import OPUS_PRICES, USAGE_KEYS, cost_usd, usage_of
+from alloy_rag.silver.schema import (
+    ANNOTATION_SCHEMA,
+    KNOWN_PROPERTIES,
+    PROCESS_KINDS,
+    annotation_counts,
+    annotation_from_experiments,
+    validate_annotation,
+)
+
+MODEL = "claude-opus-5-5"
+EFFORT = "medium"
+MAX_TOKENS = 16000  # per turn, thinking included
+MAX_VALIDATIONS = 6
+MAX_TURNS = 12
+MAX_ATTEMPTS = 2  # one call and one retry, for a retryable API error only
+# How much of each failed check the record keeps: the first 20 errors, each cut to 300 characters. The model itself
+# always gets every error, uncut.
+MAX_RECORDED_ERRORS = 20
+MAX_RECORDED_ERROR_CHARS = 300
+
+# The LitXBench papers whose expert annotations are the worked examples of the prompt (controller ruling R8). Each one
+# passes validate_annotation with no error, because the experts gave every one of its question rows a source.
+EXAMPLE_PAPER_IDS = ("doi_10_3390__e21030288", "doi_10_3390__e21050448", "doi_10_1038__s41598_017_16509_9")
+
+INSTRUCTION = (
+    "Annotate this paper in the JSON format of the system prompt. Call validate to check your annotation, "
+    "fix every error it reports, then call submit."
+)
+NO_TOOL_CALL = "Please call validate, or submit when the annotation passes."
+BUDGET_USED_UP = f"The validate budget is used up ({MAX_VALIDATIONS} calls). Call submit with your final annotation."
+CUT_OFF = "the reply stopped at max_tokens, so its tool calls could not be run"
+
+VALIDATE_TOOL = {
+    "name": "validate",
+    "description": (
+        "Check an annotation without submitting it. Send the whole annotation every time. It returns every error, "
+        "each starting with the path of the field that is wrong, or says that the annotation is valid and gives "
+        f"its counts. You have at most {MAX_VALIDATIONS} validate calls."
+    ),
+    "input_schema": ANNOTATION_SCHEMA,
+}
+SUBMIT_TOOL = {
+    "name": "submit",
+    "description": (
+        "Submit your final annotation. Send the whole annotation. It runs the same check as validate: a valid "
+        "annotation ends the task, and an invalid one is not submitted and comes back with its errors."
+    ),
+    "input_schema": ANNOTATION_SCHEMA,
+}
+TOOLS = [VALIDATE_TOOL, SUBMIT_TOOL]
+
+# Short notes on the known property names whose meaning is not plain from the name. The notes follow the comments of
+# LitXBench's AlloyMeasurementKind. A name without a note means what it says.
+PROPERTY_NOTES = {
+    "vickers_hardness": "Vickers hardness, with the unit HV",
+    "yield_strength_tension": "yield strength or 0.2% offset yield stress in a tensile test",
+    "ultimate_tensile_strength": "UTS, tensile strength, the highest stress in a tensile test",
+    "ultimate_strain_tension": "the strain at the ultimate tensile strength",
+    "fracture_strain_tension": "elongation, elongation at fracture, failure strain or ductility in a tensile test",
+    "fracture_strength_tension": "the stress at fracture in a tensile test",
+    "yield_strength_compression": "yield strength in a compression test",
+    "ultimate_compressive_strength": "UCS, compressive strength, the highest stress in a compression test",
+    "ultimate_strain_compression": "the strain at the ultimate compressive strength",
+    "fracture_strain_compression": "the strain at fracture in a compression test, compressive ductility",
+    "fracture_strength_compression": "the stress at fracture in a compression test",
+    "youngs_modulus": "Young's modulus, elastic modulus",
+    "grain_size": "the grain size of the whole material",
+    "crystallite_size": "the crystallite size, for example from the broadening of XRD peaks",
+}
+
+
+def example_ids_for(paper_id: str) -> tuple[str, str]:
+    """The two example papers for this paper: the first two of EXAMPLE_PAPER_IDS that are not the paper itself.
+
+    So a gold paper is never its own example. Worked example: "PMC123" gets the first two examples, and
+    "doi_10_3390__e21030288" (the first example) gets the second and the third.
+    """
+    others = [example_id for example_id in EXAMPLE_PAPER_IDS if example_id != paper_id]
+    return others[0], others[1]
+
+
+# --- The system prompt ---
+
+
+def _names_in_order(kinds) -> str:
+    """Some LitXBench process kinds as a list of names, in the order of PROCESS_KINDS.
+
+    The kinds come as a set, whose order can change from one Python process to the next. A fixed order keeps the
+    prompt the same bytes in every run, which the prompt cache needs.
+    """
+    names = [name for name in PROCESS_KINDS if ProcessKind[name] in kinds]
+    return ", ".join(names[:-1]) + " or " + names[-1]
+
+
+def _property_lines() -> list[str]:
+    lines = []
+    for name in KNOWN_PROPERTIES:
+        note = PROPERTY_NOTES.get(name)
+        lines.append(f"  - {name}: {note}" if note else f"  - {name}")
+    return lines
+
+
+def _example_block(paper_id: str) -> str:
+    """One worked example: the writer's JSON of the experts' annotation of one LitXBench paper."""
+    example = annotation_from_experiments(litxbench_papers[paper_id])
+    return f'<example paper="{paper_id}">\n{json.dumps(example, ensure_ascii=False, indent=1)}\n</example>'
+
+
+@functools.cache
+def system_prompt(example_ids: tuple[str, str]) -> str:
+    """The extractor's system prompt: the task, the format, the rules, the names and two worked examples.
+
+    It is cached, so every turn and every paper with the same two examples sends exactly the same text.
+    """
+    melting = _names_in_order(MELTING_KINDS)
+    casting = _names_in_order(CASTING_KINDS)
+    lines = [
+        "You annotate one scientific paper about alloys. You read the whole paper, then write every value that it",
+        "reports for the alloys that it made and tested, in the JSON format below. Your annotation becomes the ground",
+        "truth of questions about this paper. So each value must be exactly what the paper says, for exactly the alloy",
+        "and the processing that the paper gives it for.",
+        "",
+        "# How to work",
+        "- Write the whole annotation and call validate with it. validate checks the annotation and returns every",
+        "  error. Each error starts with the path of the field that is wrong, for example",
+        '  "materials[2].measurements[0].unit: ...".',
+        "- Fix every error, then call validate again with the whole corrected annotation.",
+        f"- You have at most {MAX_VALIDATIONS} validate calls, so check your annotation well before each one.",
+        "- When validate says that the annotation is valid, call submit with the same annotation. submit runs the same",
+        "  check, and a valid annotation ends the task.",
+        "",
+        "# The format",
+        'An annotation is one JSON object: {"materials": [...]}. Every field below is required. Write null where the',
+        "paper does not give the value. Do not add other fields.",
+        "",
+        "Each material has these fields:",
+        '- name: the paper\'s own label for this sample, such as "as_extruded" or "HT700", or null when it has none.',
+        "- composition: the formula of the alloy (see the rules).",
+        "- allow_unbalanced_composition: true or false (see the rules).",
+        "- process: the list of process events that made this material, in order (see the rules).",
+        "- measurements: the list of values that the paper reports for this material. It may be empty.",
+        "",
+        "Each process event has these fields:",
+        "- kind: one of the process kind names listed below.",
+        '- temperature and temperature_unit: the temperature of the step, such as 1200 and "degree_Celsius", or null',
+        "  and null.",
+        '- duration and duration_unit: how long the step took, such as 72 and "hour", or null and null.',
+        "- description: at most one short sentence with a detail of the step that the other fields do not hold, such",
+        '  as "Cold rolled to a thickness reduction of 70%.", or null.',
+        "",
+        "Each measurement has these fields:",
+        '- property: the name of the property, such as "yield_strength_tension" (see the rules).',
+        "- value: one number, as the paper writes it.",
+        '- qualifier: "EXACT" or "APPROXIMATE".',
+        "- unit: the unit of the value, spelled as the rules say.",
+        '- test_temperature and test_temperature_unit: the temperature of the test, such as 23 and "degree_Celsius",',
+        "  or null and null.",
+        "- statistic: one of mean, median, lower, upper and percentile, or null.",
+        '- percentile: a number from 0 to 100, such as 90, only when statistic is "percentile". Otherwise null.',
+        "- measurement_group: a short name for a condition that sets this value apart from other values of the same",
+        '  material and property, such as "EBSD", or null.',
+        "- source: where in the paper the value is (see the rules).",
+        "",
+        "# The rules",
+        "",
+        "## Materials",
+        "- One material is one processing state of one composition. The same alloy as cast and after annealing at",
+        "  700 °C is two materials. Two alloys made in the same way are two materials too.",
+        "- For an alloy family such as AlxCoCrFeNi, write one material for each value of x that the paper tests, such",
+        '  as "Al0.3CoCrFeNi".',
+        "- Write only the alloys and values of the paper's own work. Leave out the alloys and values that the paper",
+        "  cites from other work, such as the rows of a comparison table that carry a reference.",
+        "- composition: the nominal formula, written as the paper names the alloy. Write element symbols, each",
+        '  followed by its amount, and leave out an amount of 1. For example "CoCrFeNiMo0.2", "Al0.5CoCrFeNi" or',
+        '  "Fe50Mn30Co10Cr10". Do not use a measured composition.',
+        "- allow_unbalanced_composition: false. A formula whose amounts add up to more than 50 is read as atomic",
+        "  percent, and the check requires it to sum to 100. Set this field to true only when the paper's own",
+        "  percentages do not sum to 100.",
+        "",
+        "## Process",
+        "- List every process step in order, starting from the raw material. For example: arc melting, casting, cold",
+        "  rolling, then annealing. When a material is made from another material, such as a sample annealed after",
+        "  rolling, write all the steps of the first material, then the new ones.",
+        "- Give a step's temperature and duration when the paper gives them, with the paper's own numbers and units.",
+        f"- A melting step ({melting}) must be directly followed by a casting step ({casting}).",
+        "  Use AsCast when the ingot solidified where it was melted, such as an arc-melted button. Use",
+        "  CastingUnspecified when the melt was cast in a way that the paper does not name.",
+        "- Use the kind that names the paper's own word for the step: Homogenization when the paper says homogenized,",
+        "  Annealing when it says annealed. When no kind fits a step, use the closest one and say what the step was",
+        '  in its description, such as Annealing with "Aged at 600 °C.".',
+        "",
+        "## Values",
+        "- Write only values of the whole material. Leave out the values of one phase, region or precipitate, such as",
+        "  the hardness of the dendrites or the composition of a phase.",
+        "- Write every value of a whole material that the paper reports, in its text and in its tables. Write each",
+        "  value once, even when the paper repeats it.",
+        "- value is a number written in the paper. Never compute, average or convert a value. If the paper writes",
+        '  1.2 GPa, write 1.2 with the unit "gigapascal", not 1200 megapascal. For a value with an uncertainty, such',
+        "  as 840 ± 12 MPa, write the central value, 840.",
+        '- qualifier is "APPROXIMATE" when the paper writes "about", "~", "≈" or "approximately" with the value.',
+        '  Otherwise it is "EXACT".',
+        '- Leave out bounds, such as ">500 MPa" or "less than 5%", because a bound is not one value. A range such as',
+        '  "45–57%" is two measurements: 45 with statistic "lower", and 57 with statistic "upper".',
+        "- Leave out values that follow from the composition by a formula alone, such as the mixing entropy, the",
+        "  mixing enthalpy, the atomic size difference or the valence electron concentration.",
+        "",
+        "## Units",
+        "- Write units in the spelling of the pint library, with full names. For example:",
+        '  "megapascal", "gigapascal", "HV", "percent", "micrometer", "nanometer", "gram / centimeter ** 3",',
+        '  "megapascal * meter ** 0.5", "degree_Celsius", "kelvin", "hour", "minute" and "second".',
+        '- Write "dimensionless" for a value without a unit, such as a Poisson\'s ratio.',
+        "- A unit is unit names joined by *, / and spaces, with at most one short power such as ** 3 or ** -1.",
+        '- No number may come before a unit name: write "second ** -1", not "1/s".',
+        '- Do not use superscripts such as m², or middle dots such as MPa·m: write "meter ** 2" and',
+        '  "megapascal * meter".',
+        "- A unit has at most 100 characters.",
+        '- Write "HV" for every Vickers hardness, also when the paper writes the load, such as HV0.5.',
+        "",
+        "## Test conditions",
+        "- Give the test temperature when the paper states one, with the paper's own number and unit. Room",
+        '  temperature is 23 "degree_Celsius". When the paper states no test temperature, write null and null.',
+        '- statistic: "mean" when the paper calls the value an average or a mean, "median" when it calls it a',
+        '  median, "lower" and "upper" for the two ends of a range, and "percentile" for a percentile such as D90',
+        "  (with percentile 90). Otherwise null.",
+        "- measurement_group: null, unless the paper names a condition that sets apart several values of the same",
+        '  material and property, such as two grain sizes, one measured by "EBSD" and one by "optical microscopy".',
+        "",
+        "## Properties",
+        "- Use one of these names when one fits. Some names have a note on what they mean:",
+        *_property_lines(),
+        '- When no name fits, write a short name in lower case with underscores, such as "corrosion_potential" or',
+        '  "friction_coefficient".',
+        "",
+        "## Sources",
+        "- Every measurement needs a source: where the value is in the paper, so that it can be found again. Use the",
+        "  first of these that fits:",
+        '  1. "Table N" when the value is in table N, such as "Table 2". Start it with the word "Table".',
+        "  2. A short exact quote: words copied exactly from the sentence that gives the value, at most about 25",
+        '     words. Do not start a quote with "Table" or "Fig".',
+        "  3. The heading of the section that gives the value, written exactly as in the paper, with its number when",
+        '     it has one, such as "3.2. Mechanical Properties".',
+        '  4. "Figure N", only when the paper gives the value in figure N and nowhere in its text.',
+        "",
+        "# Process kind names",
+        ", ".join(PROCESS_KINDS),
+        "",
+        "# Worked examples",
+        "The two examples below are expert annotations of two other papers, written in this format. You do not see",
+        "those papers. The examples show the shape of an annotation and its level of detail. A few of their",
+        "descriptions are longer than one sentence, and a few of their sources hold an expert's note after a quote.",
+        "In your annotation, follow the rules above instead.",
+        "",
+        "\n\n".join(_example_block(example_id) for example_id in example_ids),
+    ]
+    return "\n".join(lines)
+
+
+# --- The loop ---
+
+
+def run_extractor(client, paper_text: str, example_ids: tuple[str, str]) -> tuple[dict, dict | None]:
+    """Let the model annotate one paper, and return (record, annotation).
+
+    The annotation is {"materials": [...]} when a valid submit ended the paper, and None otherwise. The record is one
+    line of extract.jsonl:
+    - model, and ok (True only after a valid submit);
+    - stop: how the paper ended, one of "submitted", "turn_limit", "refusal", "max_tokens", "empty_reply" and
+      "api_error";
+    - n_turns (replies received; a failed API call is not a turn), n_validations (validate calls that ran) and
+      n_submits (submit calls, valid or not);
+    - validator_errors: one list for each check that failed, in order, each list cut to its first 20 errors of at
+      most 300 characters each;
+    - counts: the materials, measurements and process events of the submitted annotation, or None;
+    - the four token counts summed over every turn, and cost_usd computed from them with OPUS_PRICES;
+    - error: why the paper failed, or None. A refusal has no error, as in agent.py.
+    """
+    record = {
+        "model": MODEL,
+        "ok": False,
+        "stop": None,
+        "n_turns": 0,
+        "n_validations": 0,
+        "n_submits": 0,
+        "validator_errors": [],
+        "counts": None,
+        **dict.fromkeys(USAGE_KEYS, 0),
+        "cost_usd": 0.0,
+        "error": None,
+    }
+    system = [{"type": "text", "text": system_prompt(example_ids), "cache_control": {"type": "ephemeral"}}]
+    paper = {"type": "text", "text": f"<paper>\n{paper_text}\n</paper>", "cache_control": {"type": "ephemeral"}}
+    messages = [{"role": "user", "content": [paper, {"type": "text", "text": INSTRUCTION}]}]
+    while record["n_turns"] < MAX_TURNS:
+        response, error = _create(client, system, messages)
+        if response is None:
+            return _finish(record, "api_error", error), None
+        _add_turn(record, response)
+        if response.stop_reason == "refusal":
+            return _finish(record, "refusal"), None
+        if response.stop_reason == "max_tokens":
+            return _finish(record, "max_tokens", CUT_OFF), None
+        if not response.content:
+            # The API rejects an empty assistant message. Sending this reply back would fail with a bad request,
+            # which stops the whole run, so the paper ends here.
+            return _finish(record, "empty_reply", "empty reply"), None
+        messages.append({"role": "assistant", "content": response.content})
+        calls = [block for block in response.content if block.type == "tool_use"]
+        if not calls:
+            messages.append({"role": "user", "content": NO_TOOL_CALL})
+            continue
+        results = []
+        for call in calls:
+            if call.name == "validate":
+                results.append(_run_validate(call, record))
+                continue
+            if call.name != "submit":
+                text = f"There is no tool called {call.name}. The tools are validate and submit."
+                results.append(_tool_result(call.id, text, is_error=True))
+                continue
+            record["n_submits"] += 1
+            errors = _check(call.input, record)
+            if not errors:
+                return _finish(record, "submitted", annotation=call.input), call.input
+            next_step = "The annotation was not submitted, because it is not valid."
+            results.append(_tool_result(call.id, _errors_text(errors, next_step, "call submit again"), is_error=True))
+        messages.append({"role": "user", "content": results})
+    return _finish(record, "turn_limit", f"no valid submit within {MAX_TURNS} turns"), None
+
+
+def _create(client, system: list[dict], messages: list[dict]):
+    """One model turn: (response, None), or (None, error) when a retryable error failed twice. Other errors raise.
+
+    A retry sends exactly the same request, because a call that raised added nothing to the messages.
+    """
+    error = None
+    for _ in range(MAX_ATTEMPTS):
+        try:
+            response = client.messages.create(
+                model=MODEL,
+                max_tokens=MAX_TOKENS,
+                thinking={"type": "adaptive"},
+                output_config={"effort": EFFORT},
+                system=system,
+                tools=TOOLS,
+                messages=messages,
+                cache_control={"type": "ephemeral"},
+            )
+            return response, None
+        except anthropic.APIError as caught:
+            if not is_retryable(caught):
+                raise
+            error = describe_error(caught)
+    return None, error
+
+
+def _add_turn(record: dict, response) -> None:
+    """Count one turn, and add its model and its tokens to the record."""
+    record["n_turns"] += 1
+    record["model"] = getattr(response, "model", MODEL)
+    for key, n in usage_of(response).items():
+        record[key] += n
+
+
+def _finish(record: dict, stop: str, error: str | None = None, annotation: dict | None = None) -> dict:
+    """Close the record with its stop, its error, the counts of a submitted annotation and the cost of every turn.
+
+    The cost is computed once from the summed tokens, so no rounding piles up from turn to turn.
+    """
+    usage = {key: record[key] for key in USAGE_KEYS}
+    return record | {
+        "ok": stop == "submitted",
+        "stop": stop,
+        "counts": annotation_counts(annotation) if annotation is not None else None,
+        "cost_usd": cost_usd(usage, OPUS_PRICES),
+        "error": error,
+    }
+
+
+def _run_validate(call, record: dict) -> dict:
+    """Run one validate call and return its tool_result. A call past the budget is not run."""
+    if record["n_validations"] >= MAX_VALIDATIONS:
+        return _tool_result(call.id, BUDGET_USED_UP, is_error=True)
+    record["n_validations"] += 1
+    left = MAX_VALIDATIONS - record["n_validations"]
+    errors = _check(call.input, record)
+    if errors:
+        text = _errors_text(errors, "The annotation is not valid.", "call validate again")
+        return _tool_result(call.id, f"{text}\nValidate calls left: {left}.", is_error=True)
+    counts = annotation_counts(call.input)
+    text = (
+        f"The annotation is valid: {_count(counts['materials'], 'material')}, "
+        f"{_count(counts['measurements'], 'measurement')} and {_count(counts['events'], 'process event')}. "
+        f"If it holds every value of the paper, call submit with this same annotation. Validate calls left: {left}."
+    )
+    return _tool_result(call.id, text)
+
+
+def _check(annotation, record: dict) -> list[str]:
+    """Check one tool input as data, and keep the errors of a failed check in the record.
+
+    A tool input that is not a JSON object gets one error here. validate_annotation itself reports an object that
+    lacks "materials" ("materials: is missing; ...") and every other problem, and never raises on JSON data.
+    """
+    if isinstance(annotation, dict):
+        errors = validate_annotation(annotation)
+    else:
+        found = _JSON_WORDS.get(type(annotation), type(annotation).__name__)
+        errors = [f'annotation: must be an object such as {{"materials": [...]}}, not {found}']
+    if errors:
+        kept = errors[:MAX_RECORDED_ERRORS]
+        record["validator_errors"].append([error[:MAX_RECORDED_ERROR_CHARS] for error in kept])
+    return errors
+
+
+# The JSON names of the Python types that a tool input can have, for the error about an input that is not an object.
+_JSON_WORDS = {
+    list: "a list",
+    str: "a string",
+    int: "a number",
+    float: "a number",
+    bool: "true or false",
+    type(None): "null",
+}
+
+
+def _errors_text(errors: list[str], first_line: str, next_step: str) -> str:
+    """The result of a failed check: what happened, then every error on its own line.
+
+    Worked example, for one unreadable unit:
+        The annotation is not valid. Fix this 1 error, then call validate again with the whole annotation.
+        - materials[0].measurements[0].unit: cannot read 'megapascalz' as a unit (...)
+    """
+    fix = "this 1 error" if len(errors) == 1 else f"each of these {len(errors)} errors"
+    header = f"{first_line} Fix {fix}, then {next_step} with the whole annotation."
+    return "\n".join([header, *(f"- {error}" for error in errors)])
+
+
+def _count(n: int, word: str) -> str:
+    """A count with its word, such as "1 material" or "3 materials"."""
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def _tool_result(call_id: str, content: str, is_error: bool = False) -> dict:
+    result = {"type": "tool_result", "tool_use_id": call_id, "content": content}
+    if is_error:
+        result["is_error"] = True
+    return result

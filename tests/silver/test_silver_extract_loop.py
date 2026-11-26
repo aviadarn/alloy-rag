@@ -1,0 +1,582 @@
+"""Tests for the extractor's agent loop (step 2 of the silver pipeline), with a fake client and no network."""
+
+import copy
+import json
+import re
+from itertools import pairwise
+from types import SimpleNamespace
+
+import anthropic
+import httpx
+import pytest
+from litxbench.litxalloy import papers
+
+from alloy_rag.silver import extract
+from alloy_rag.silver.extract import (
+    BUDGET_USED_UP,
+    EXAMPLE_PAPER_IDS,
+    INSTRUCTION,
+    MAX_TURNS,
+    MAX_VALIDATIONS,
+    NO_TOOL_CALL,
+    SUBMIT_TOOL,
+    VALIDATE_TOOL,
+    example_ids_for,
+    run_extractor,
+    system_prompt,
+)
+from alloy_rag.silver.ledger import OPUS_PRICES, cost_usd
+from alloy_rag.silver.schema import (
+    ANNOTATION_SCHEMA,
+    KNOWN_PROPERTIES,
+    PROCESS_KINDS,
+    STATISTICS,
+    annotation_from_experiments,
+    validate_annotation,
+)
+
+PAPER = "# Precipitation in CoCrFeNiMo0.2\n\nAfter hot extrusion the yield strength was about 400 MPa (Table 2)."
+EXAMPLES = ("doi_10_3390__e21030288", "doi_10_3390__e21050448")
+RECORD_KEYS = [
+    "model",
+    "ok",
+    "stop",
+    "n_turns",
+    "n_validations",
+    "n_submits",
+    "validator_errors",
+    "counts",
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "cost_usd",
+    "error",
+]
+
+
+# --- Annotations: one valid material, and changed copies of it ---
+
+
+def measurement(**changes) -> dict:
+    """One approximate yield strength of 400 megapascal, with the given fields changed."""
+    entry = {
+        "property": "yield_strength_tension",
+        "value": 400,
+        "qualifier": "APPROXIMATE",
+        "unit": "megapascal",
+        "test_temperature": 23,
+        "test_temperature_unit": "degree_Celsius",
+        "statistic": None,
+        "percentile": None,
+        "measurement_group": None,
+        "source": "Table 2",
+    }
+    return entry | changes
+
+
+def annotation(*measurements: dict) -> dict:
+    """One hot extruded and water quenched material, with the given measurements."""
+    event = {"temperature": None, "temperature_unit": None, "duration": None, "duration_unit": None}
+    return {
+        "materials": [
+            {
+                "name": "as_extruded",
+                "composition": "CoCrFeNiMo0.2",
+                "allow_unbalanced_composition": False,
+                "process": [
+                    {"kind": "HotExtrusion", **event, "description": "Extruded with a ratio of 6."},
+                    {"kind": "WaterQuenching", **event, "description": None},
+                ],
+                "measurements": list(measurements),
+            }
+        ]
+    }
+
+
+VALID = annotation(measurement())
+# "megapascalz" is not a unit, so the validator reports "materials[0].measurements[0].unit: cannot read ...".
+BAD_UNIT = annotation(measurement(unit="megapascalz"))
+
+
+# --- Fakes, as in tests/test_agent.py ---
+
+
+class FakeMessages:
+    """Stands in for client.messages: returns or raises the given replies in order.
+
+    It records a deep copy of every call, so a later change to the messages list cannot hide what was sent.
+    """
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(copy.deepcopy(kwargs))
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+
+class FakeClient:
+    def __init__(self, replies):
+        self.messages = FakeMessages(replies)
+
+
+def reply(*blocks, stop_reason="tool_use", input_tokens=1000, output_tokens=100, cache_write=0, cache_read=0):
+    """A reply as messages.create returns it. The API reports cache tokens as 0, or None, when nothing was cached."""
+    usage = SimpleNamespace(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_creation_input_tokens=cache_write,
+        cache_read_input_tokens=cache_read,
+    )
+    return SimpleNamespace(model="claude-opus-5-5", stop_reason=stop_reason, content=list(blocks), usage=usage)
+
+
+def tool_call(name, tool_input, call_id):
+    return SimpleNamespace(type="tool_use", id=call_id, name=name, input=tool_input)
+
+
+def validate(tool_input, call_id="toolu_validate"):
+    return tool_call("validate", copy.deepcopy(tool_input), call_id)
+
+
+def submit(tool_input, call_id="toolu_submit"):
+    return tool_call("submit", copy.deepcopy(tool_input), call_id)
+
+
+def thinking(text):
+    return SimpleNamespace(type="thinking", thinking=text, signature=f"signature of {text}")
+
+
+def text(words):
+    return SimpleNamespace(type="text", text=words)
+
+
+def last_message(call):
+    return call["messages"][-1]
+
+
+def turn_cost(n_turns: int) -> float:
+    """The cost of n turns of the default reply: 1000 input and 100 output tokens each."""
+    return cost_usd({"input_tokens": 1000 * n_turns, "output_tokens": 100 * n_turns}, OPUS_PRICES)
+
+
+REQUEST = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+
+
+def status_error(error_class, status: int):
+    return error_class("error", response=httpx.Response(status, request=REQUEST), body=None)
+
+
+def run(replies, paper=PAPER):
+    client = FakeClient(replies)
+    record, result = run_extractor(client, paper, EXAMPLES)
+    return client, record, result
+
+
+# --- A normal paper ---
+
+
+def test_validate_then_submit_gives_the_annotation_counts_and_summed_cost():
+    client, record, result = run(
+        [
+            reply(thinking("write the annotation"), validate(VALID, "t1"), cache_write=1200),
+            reply(submit(VALID, "t2"), output_tokens=60, cache_read=3000),
+        ]
+    )
+    assert result == VALID
+    assert len(client.messages.calls) == 2
+    assert list(record) == RECORD_KEYS
+    assert record == {
+        "model": "claude-opus-5-5",
+        "ok": True,
+        "stop": "submitted",
+        "n_turns": 2,
+        "n_validations": 1,
+        "n_submits": 1,
+        "validator_errors": [],
+        "counts": {"materials": 1, "measurements": 1, "events": 2},
+        "input_tokens": 2000,
+        "output_tokens": 160,
+        "cache_creation_input_tokens": 1200,
+        "cache_read_input_tokens": 3000,
+        # 2000 input tokens at $4, 160 output tokens at $20, 1200 cache writes at $5 and 3000 cache reads at $0.20,
+        # per million tokens: (8000 + 3200 + 6000 + 600) / 1,000,000 = $0.0178.
+        "cost_usd": pytest.approx(0.0178),
+        "error": None,
+    }
+
+
+def test_a_valid_validate_says_so_with_the_counts():
+    client, _record, _result = run([reply(validate(VALID, "t1")), reply(submit(VALID, "t2"))])
+    [result] = last_message(client.messages.calls[1])["content"]
+    assert result["tool_use_id"] == "t1" and "is_error" not in result
+    assert (
+        "valid" in result["content"] and "1 material" in result["content"] and "2 process events" in result["content"]
+    )
+    assert "submit" in result["content"] and result["content"].endswith("Validate calls left: 5.")
+
+
+def test_a_failed_validation_sends_the_errors_back():
+    client, record, result = run([reply(validate(BAD_UNIT, "t1")), reply(submit(VALID, "t2"))])
+    [tool_result] = last_message(client.messages.calls[1])["content"]
+    assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "t1"
+    assert tool_result["is_error"] is True
+    assert "materials[0].measurements[0].unit" in tool_result["content"]
+    assert "megapascalz" in tool_result["content"]
+    assert tool_result["content"].endswith("Validate calls left: 5.")
+    # One list per failed check, holding that check's errors.
+    [errors] = record["validator_errors"]
+    assert errors == validate_annotation(BAD_UNIT)
+    assert errors[0].startswith("materials[0].measurements[0].unit:")
+    assert (record["n_validations"], record["ok"], result) == (1, True, VALID)
+
+
+def test_a_seventh_validate_is_not_run():
+    replies = [reply(validate(BAD_UNIT, f"t{n}")) for n in range(1, 8)]
+    client, record, result = run([*replies, reply(submit(VALID, "t8"))])
+    assert len(client.messages.calls) == 8
+    [budget] = last_message(client.messages.calls[7])["content"]
+    assert budget == {"type": "tool_result", "tool_use_id": "t7", "content": BUDGET_USED_UP, "is_error": True}
+    assert BUDGET_USED_UP == "The validate budget is used up (6 calls). Call submit with your final annotation."
+    # The seventh call was not checked, so it left no list of errors.
+    assert record["n_validations"] == MAX_VALIDATIONS == 6
+    assert len(record["validator_errors"]) == 6
+    assert (record["stop"], result) == ("submitted", VALID)
+
+
+def test_an_invalid_submit_continues_and_a_valid_one_ends():
+    client, record, result = run(
+        [reply(submit(BAD_UNIT, "t1")), reply(submit(VALID, "t2")), reply(submit(VALID, "never sent"))]
+    )
+    assert len(client.messages.calls) == 2
+    [refused] = last_message(client.messages.calls[1])["content"]
+    assert refused["tool_use_id"] == "t1" and refused["is_error"] is True
+    assert "not submitted" in refused["content"] and "materials[0].measurements[0].unit" in refused["content"]
+    assert (record["n_submits"], record["n_validations"], len(record["validator_errors"])) == (2, 0, 1)
+    assert (record["ok"], record["stop"], result) == (True, "submitted", VALID)
+
+
+def test_a_tool_input_that_is_not_an_object_or_lacks_materials_gets_an_error_result():
+    client, record, result = run(
+        [
+            reply(validate(["not", "an", "object"], "t1")),
+            reply(validate({}, "t2")),
+            reply(submit("not an object either", "t3")),
+            reply(submit(VALID, "t4")),
+        ]
+    )
+    results = [last_message(call)["content"][0] for call in client.messages.calls[1:]]
+    assert [r["tool_use_id"] for r in results] == ["t1", "t2", "t3"]
+    assert all(r["is_error"] is True for r in results)
+    assert "must be an object" in results[0]["content"] and "not a list" in results[0]["content"]
+    assert "materials: is missing" in results[1]["content"]
+    assert "must be an object" in results[2]["content"] and "not a string" in results[2]["content"]
+    assert (record["n_validations"], record["n_submits"], len(record["validator_errors"])) == (2, 2, 3)
+    assert result == VALID
+
+
+def test_the_recorded_errors_are_cut_to_20_of_at_most_300_characters():
+    # 25 unreadable units give 25 errors, and a 500-character qualifier gives one error longer than 300 characters.
+    many = annotation(measurement(qualifier="X" * 500), *[measurement(unit="megapascalz") for _ in range(25)])
+    client, record, _result = run([reply(validate(many, "t1")), reply(submit(VALID, "t2"))])
+    [errors] = record["validator_errors"]
+    assert len(errors) == 20 and all(len(error) <= 300 for error in errors)
+    assert len(validate_annotation(many)) == 26 and len(validate_annotation(many)[0]) > 300
+    # The model still gets every error, uncut.
+    [tool_result] = last_message(client.messages.calls[1])["content"]
+    assert tool_result["content"].count("cannot read 'megapascalz'") == 25
+    assert "X" * 500 in tool_result["content"]
+
+
+def test_a_call_to_a_tool_that_does_not_exist_gets_an_error_result():
+    client, record, result = run([reply(tool_call("fetch_paper", {"doi": "10.1/x"}, "t1")), reply(submit(VALID))])
+    [tool_result] = last_message(client.messages.calls[1])["content"]
+    assert tool_result["tool_use_id"] == "t1" and tool_result["is_error"] is True
+    assert "fetch_paper" in tool_result["content"]
+    assert (record["n_validations"], record["n_submits"], result) == (0, 1, VALID)
+
+
+def test_two_calls_in_one_reply_are_answered_in_one_message_in_order():
+    both = reply(validate(BAD_UNIT, "t1"), tool_call("search", {"query": "x"}, "t2"))
+    client, record, _result = run([both, reply(submit(VALID, "t3"))])
+    sent = last_message(client.messages.calls[1])
+    assert sent["role"] == "user"
+    assert [block["tool_use_id"] for block in sent["content"]] == ["t1", "t2"]
+    assert (record["n_turns"], record["n_validations"]) == (2, 1)
+
+
+def test_a_reply_without_a_tool_call_is_asked_to_call_validate():
+    client, record, result = run([reply(text("Here is my annotation."), stop_reason="end_turn"), reply(submit(VALID))])
+    assert last_message(client.messages.calls[1]) == {"role": "user", "content": NO_TOOL_CALL}
+    assert NO_TOOL_CALL == "Please call validate, or submit when the annotation passes."
+    assert (record["n_turns"], result) == (2, VALID)
+
+
+# --- The limits and the endings without a submit ---
+
+
+def test_the_turn_limit_fails_the_paper():
+    replies = [reply(validate(BAD_UNIT, f"t{n}")) for n in range(20)]
+    client, record, result = run(replies)
+    assert len(client.messages.calls) == MAX_TURNS == 12
+    assert result is None
+    assert (record["ok"], record["stop"], record["counts"]) == (False, "turn_limit", None)
+    assert (record["n_turns"], record["n_validations"], record["input_tokens"]) == (12, 6, 12000)
+    assert "12" in record["error"]
+    assert record["cost_usd"] == pytest.approx(turn_cost(12))
+
+
+def test_a_valid_submit_in_the_twelfth_reply_still_counts():
+    replies = [reply(validate(BAD_UNIT, f"t{n}")) for n in range(11)]
+    client, record, result = run([*replies, reply(submit(VALID, "last"))])
+    assert len(client.messages.calls) == 12
+    assert (record["stop"], record["n_turns"], result) == ("submitted", 12, VALID)
+
+
+ENDINGS = {
+    "refusal": reply(stop_reason="refusal"),
+    "max_tokens": reply(thinking("a very long thought"), stop_reason="max_tokens"),
+    "empty": reply(stop_reason="end_turn"),
+}
+
+
+@pytest.mark.parametrize(
+    "reply_kind, stop", [("refusal", "refusal"), ("max_tokens", "max_tokens"), ("empty", "empty_reply")]
+)
+def test_endings_without_a_submit(reply_kind, stop):
+    client, record, result = run([reply(validate(BAD_UNIT, "t1")), ENDINGS[reply_kind], reply(submit(VALID))])
+    assert len(client.messages.calls) == 2
+    assert result is None
+    assert (record["ok"], record["stop"], record["counts"]) == (False, stop, None)
+    # The reply that ended the paper is a turn, and its tokens are paid for.
+    assert (record["n_turns"], record["input_tokens"]) == (2, 2000)
+    assert record["cost_usd"] == pytest.approx(turn_cost(2))
+    if stop == "refusal":
+        assert record["error"] is None
+    else:
+        assert record["error"]
+    # The API rejects an empty assistant message, so an empty reply is never sent back.
+    assert all(message["content"] for call in client.messages.calls for message in call["messages"])
+
+
+def test_a_retryable_error_twice_is_api_error_and_a_bad_key_raises():
+    failure = status_error(anthropic.RateLimitError, 429)
+    client, record, result = run([reply(validate(BAD_UNIT, "t1")), failure, failure])
+    assert len(client.messages.calls) == 3
+    assert result is None
+    assert (record["ok"], record["stop"], record["n_turns"]) == (False, "api_error", 1)
+    assert record["error"].startswith("RateLimitError")
+    # The turn that got a reply is paid for, and its cost stays in the record.
+    assert record["cost_usd"] == pytest.approx(turn_cost(1)) and record["cost_usd"] > 0
+
+    bad_key = FakeClient([status_error(anthropic.AuthenticationError, 401), reply(submit(VALID))])
+    with pytest.raises(anthropic.AuthenticationError):
+        run_extractor(bad_key, PAPER, EXAMPLES)
+    assert len(bad_key.messages.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        anthropic.APIConnectionError(request=REQUEST),
+        status_error(anthropic.RateLimitError, 429),
+        status_error(anthropic.InternalServerError, 529),
+    ],
+)
+def test_a_retryable_error_once_is_tried_again_with_the_same_messages(error):
+    client, record, result = run([reply(validate(VALID, "t1")), error, reply(submit(VALID, "t2"))])
+    assert len(client.messages.calls) == 3
+    assert client.messages.calls[1]["messages"] == client.messages.calls[2]["messages"]
+    assert (record["stop"], record["n_turns"], record["error"], result) == ("submitted", 2, None, VALID)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        status_error(anthropic.PermissionDeniedError, 403),
+        status_error(anthropic.BadRequestError, 400),
+        status_error(anthropic.NotFoundError, 404),
+    ],
+)
+def test_an_error_that_would_fail_every_paper_raises(error):
+    client = FakeClient([reply(validate(VALID, "t1")), error, reply(submit(VALID))])
+    with pytest.raises(type(error)):
+        run_extractor(client, PAPER, EXAMPLES)
+    assert len(client.messages.calls) == 2
+
+
+# --- The request and the history ---
+
+
+def test_each_request_sets_adaptive_thinking_medium_effort_and_three_cache_breakpoints():
+    client, _record, _result = run(
+        [reply(validate(BAD_UNIT, "t1")), reply(validate(VALID, "t2")), reply(submit(VALID))]
+    )
+    for call in client.messages.calls:
+        assert call["model"] == "claude-opus-5-5" and call["thinking"] == {"type": "adaptive"}
+        assert call["output_config"] == {"effort": "medium"} and call["cache_control"] == {"type": "ephemeral"}
+        assert call["max_tokens"] == 16000
+        # Breakpoint 1 is the system prompt (with the tools before it), breakpoint 2 the paper, and the top-level
+        # cache_control is breakpoint 3, which moves to the end of the conversation as it grows.
+        assert call["system"] == [
+            {"type": "text", "text": system_prompt(EXAMPLES), "cache_control": {"type": "ephemeral"}}
+        ]
+        assert call["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        assert PAPER in call["messages"][0]["content"][0]["text"]
+        assert call["tools"] == [VALIDATE_TOOL, SUBMIT_TOOL]
+        assert "tool_choice" not in call and "temperature" not in call
+        assert set(call) == {
+            "model",
+            "max_tokens",
+            "thinking",
+            "output_config",
+            "system",
+            "tools",
+            "messages",
+            "cache_control",
+        }
+
+
+def test_the_first_message_is_the_cached_paper_then_the_instruction():
+    client, _record, _result = run([reply(submit(VALID))])
+    assert client.messages.calls[0]["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f"<paper>\n{PAPER}\n</paper>", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": INSTRUCTION},
+            ],
+        }
+    ]
+    assert INSTRUCTION == (
+        "Annotate this paper in the JSON format of the system prompt. Call validate to check your annotation, "
+        "fix every error it reports, then call submit."
+    )
+
+
+def test_the_messages_are_append_only():
+    replies = [
+        reply(thinking("first draft"), validate(BAD_UNIT, "t1")),
+        reply(thinking("fix the unit"), validate(VALID, "t2")),
+        reply(submit(VALID, "t3")),
+    ]
+    client, _record, _result = run(replies)
+    sent = [call["messages"] for call in client.messages.calls]
+    for before, after in pairwise(sent):
+        assert after[: len(before)] == before
+    # Each reply goes back exactly as the API returned it, thinking block included.
+    assert sent[1][1] == {"role": "assistant", "content": replies[0].content}
+    assert sent[2][3] == {"role": "assistant", "content": replies[1].content}
+    assert sent[2][3]["content"][0].type == "thinking"
+
+
+def test_the_tools_take_the_annotation_schema_and_are_not_strict():
+    for tool, name in ((VALIDATE_TOOL, "validate"), (SUBMIT_TOOL, "submit")):
+        assert tool["name"] == name and tool["description"]
+        assert tool["input_schema"] == ANNOTATION_SCHEMA
+        assert not tool.get("strict", False)
+
+
+# --- The examples and the system prompt ---
+
+
+@pytest.mark.parametrize("paper_id", [*sorted(papers), "PMC100"])
+def test_a_paper_is_never_its_own_example(paper_id):
+    assert paper_id not in example_ids_for(paper_id) and len(set(example_ids_for(paper_id))) == 2
+    assert set(example_ids_for(paper_id)) <= set(EXAMPLE_PAPER_IDS)
+
+
+def test_a_candidate_gets_the_first_two_examples():
+    assert example_ids_for("PMC100") == EXAMPLE_PAPER_IDS[:2] == EXAMPLES
+    assert example_ids_for("doi_10_3390__e21030288") == ("doi_10_3390__e21050448", "doi_10_1038__s41598_017_16509_9")
+
+
+# An example in the prompt is written as <example paper="ID">, then its JSON, then </example>.
+EXAMPLE_BLOCK = re.compile(r'<example paper="([^"]+)">\n(.*?)\n</example>', re.DOTALL)
+
+
+@pytest.mark.parametrize("paper_id", EXAMPLE_PAPER_IDS)
+def test_the_examples_in_the_prompt_are_valid_annotations(paper_id):
+    example_ids = example_ids_for(paper_id)
+    blocks = EXAMPLE_BLOCK.findall(system_prompt(example_ids))
+    assert [found_id for found_id, _ in blocks] == list(example_ids)
+    for found_id, example_json in blocks:
+        example = json.loads(example_json)
+        # Each example is the writer's JSON of the experts' annotation of that LitXBench paper.
+        assert example == json.loads(json.dumps(annotation_from_experiments(papers[found_id])))
+        assert validate_annotation(example) == []
+
+
+def test_the_system_prompt_is_the_same_text_every_time():
+    # The prompt cache needs the same bytes on every turn and for every paper with the same examples.
+    assert system_prompt(EXAMPLES) == system_prompt(tuple(EXAMPLES))
+    assert system_prompt(EXAMPLES) != system_prompt(example_ids_for(EXAMPLES[0]))
+
+
+def test_the_system_prompt_names_every_process_kind_property_and_statistic():
+    prompt = system_prompt(EXAMPLES)
+    for name in (*PROCESS_KINDS, *KNOWN_PROPERTIES, *STATISTICS):
+        assert re.search(rf"\b{name}\b", prompt), name
+    # Every property note is about a known property.
+    assert set(extract.PROPERTY_NOTES) <= set(KNOWN_PROPERTIES)
+
+
+def test_the_system_prompt_states_the_annotation_rules():
+    prompt = system_prompt(EXAMPLES)
+    assert f"at most {MAX_VALIDATIONS} validate calls" in prompt
+    assert "materials[2].measurements[0].unit" in prompt
+    assert "allow_unbalanced_composition" in prompt and "100" in prompt
+    assert "ArcMelting" in prompt and "AsCast" in prompt and "directly followed by a casting step" in prompt
+    assert '"about"' in prompt and '"~"' in prompt and '"approximately"' in prompt and "APPROXIMATE" in prompt
+    assert '">500 MPa"' in prompt
+    assert '23 "degree_Celsius"' in prompt
+    assert '"Table 2"' in prompt and "Figure N" in prompt and "exact quote" in prompt
+    assert "one short sentence" in prompt
+
+
+def test_the_system_prompt_states_the_unit_spelling_of_the_validator():
+    prompt = system_prompt(EXAMPLES)
+    assert "joined by *, / and spaces" in prompt and "** 3" in prompt and "** -1" in prompt
+    assert '"second ** -1", not "1/s"' in prompt
+    assert "m²" in prompt and "·" in prompt
+    assert "100 characters" in prompt
+
+
+# Every unit that the prompt recommends. Each one must pass the validator, so the model never wastes a validate
+# call on a spelling that the prompt itself gave it.
+PROMPT_UNITS = [
+    "megapascal",
+    "gigapascal",
+    "HV",
+    "percent",
+    "micrometer",
+    "nanometer",
+    "gram / centimeter ** 3",
+    "megapascal * meter ** 0.5",
+    "degree_Celsius",
+    "kelvin",
+    "hour",
+    "minute",
+    "second",
+    "second ** -1",
+    "dimensionless",
+    "meter ** 2",
+    "megapascal * meter",
+]
+
+
+@pytest.mark.parametrize("unit", PROMPT_UNITS)
+def test_every_unit_the_prompt_recommends_passes_the_validator(unit):
+    assert f'"{unit}"' in system_prompt(EXAMPLES)
+    assert validate_annotation(annotation(measurement(unit=unit))) == []
+
+
+@pytest.mark.parametrize("unit", ["1/s", "m²", "MPa·m", "HV0.5"])
+def test_the_spellings_the_prompt_forbids_are_refused_by_the_validator(unit):
+    [error] = validate_annotation(annotation(measurement(unit=unit)))
+    assert error.startswith("materials[0].measurements[0].unit:")
