@@ -85,3 +85,14 @@ def test_ambiguity_mostly_resolved():
     ambiguous = {k: [r.value_raw for r in v] for k, v in groups.items() if len(v) > 1}
     print(ambiguous)
     assert len(ambiguous) <= 3, ambiguous
+
+
+def test_build_ground_truth_reads_the_papers_it_is_given():
+    from dataclasses import astuple
+
+    from litxbench.litxalloy import papers
+
+    rows = build_ground_truth({"PMC1": papers["doi_10_3390__e21050448"]})
+    expert = rows_for("doi_10_3390__e21050448")
+    assert {r.paper_id for r in rows} == {"PMC1"} and rows[0].material_id == "PMC1#m0"
+    assert [astuple(r)[2:] for r in rows] == [astuple(r)[2:] for r in expert]  # all but paper_id, material_id

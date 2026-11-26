@@ -3,13 +3,14 @@
 import csv
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from enum import Enum
 from pathlib import Path
 
 from litxbench.core.eval import resolve_process_events
 from litxbench.core.models import CompMeasurement, Configuration, Measurement, ProcessEvent
-from litxbench.litxalloy import papers
+from litxbench.litxalloy import papers as litxbench_papers
 from pymatgen.core import Composition
 
 from alloy_rag.data.compositions import composition_key, display_formula
@@ -136,7 +137,15 @@ def _property_name(kind) -> str:
     return kind.name if isinstance(kind, Enum) else str(kind)
 
 
-def build_ground_truth() -> list[GroundTruthRow]:
+def build_ground_truth(papers: Mapping[str, list] | None = None) -> list[GroundTruthRow]:
+    """Build the ground-truth rows for a mapping of paper id to experiments.
+
+    With `None` (the default) the rows come from the LitXBench papers, exactly as before. The silver pipeline
+    passes its own mapping, for example `{"PMC123": build_experiments(annotation)}`, and gets rows whose
+    paper_id is "PMC123" and whose material ids look like "PMC123#m0".
+    """
+    if papers is None:
+        papers = litxbench_papers
     rows: list[GroundTruthRow] = []
     for paper_id, experiments in papers.items():
         index = 0
