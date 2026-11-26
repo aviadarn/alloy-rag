@@ -219,7 +219,9 @@ finished papers when it runs again.
 **The resume rule of every paid step.** A reply that was received is final, and it is never paid for again. Only a
 call that got no reply (a retryable API error, a dropped connection) is tried again on a rerun. A reply that cannot
 be read is tried once more, then kept as final. Every paid step needs `--budget-usd`, stops before the next item
-once the cost recorded in its own file has reached it, and prints its cost.
+once the cost recorded in its own file has reached it, and prints its cost. The budget is checked between items, so
+a run can end above `--budget-usd` by up to the cost of one item. For `extract` that item is a whole paper, and one
+Opus paper can cost up to about $11 in the worst case (12 turns of 32,000 output tokens each).
 
 ### Step 0: the pool (free)
 
@@ -275,8 +277,9 @@ recall is 16/20 = 0.80. Low recall only means fewer questions. A wrong label (lo
 The report gives two ways to match the three last fields, and both are in `results/silver-calibration.md`:
 - **Lenient** decides the stop rule. An empty test temperature matches only 23 °C (296.15 K, within 0.5 K), so
   25 °C against empty is a miss. An empty event temperature or duration on either side matches, but two given
-  temperatures must agree within 1 K and two given durations within 1 %, so 72 h against 24 h is a miss and 72 h
-  against no duration matches. An empty statistic on either side matches, but "upper" against "lower" is a miss.
+  temperatures must be equal after rounding to 1 K, and two given durations must agree within 1 %, so 72 h against
+  24 h is a miss and 72 h against no duration matches. An empty statistic on either side matches, but "upper"
+  against "lower" is a miss.
   Sample preparation steps (`ElectricalDischargeMachining`, `Grinding`, `Polishing`, `Etching`, `AquaRegia`,
   `SandBlasting`, `Degreased`, `UltrasonicBath`, `AirDrying`), `Cut` and a first `Mixing` step are left out of the
   process.
@@ -292,10 +295,19 @@ refuses to run. It also says `STOP: calibration incomplete` when a gold paper ha
 annotation missing, or an API error), so a run cut short after 2 papers cannot pass even with a precision of 1.0.
 
 **The order of candidates.** Candidates that passed step 1 are extracted in order of the fewest distractors they
-would remove, then the higher rubric total. A candidate that would remove more than 5 distractors is skipped
-without a call (`dropped_collision_cost`). Worked example: a candidate on AlCoCrFeNi would remove 19 of the 150
-distractors, so it is skipped, and one on an alloy that no distractor studies removes none and goes first.
-`--dry-run` prints this plan and an estimated cost (the mean gold cost times the planned papers) and calls nothing.
+would remove, then the higher rubric total. The estimate counts the candidate's likely alloys (each composition it
+writes 5 or more times, reference alloys included) against the distractors now in `DATA/papers/distractors`. A
+formula with no digit and no lower-case letter, such as HCP or DSC, is an abbreviation and never counts as an alloy;
+the scanner would otherwise read HCP as the "alloy" of H, C and P. Two kinds of candidates are skipped without a
+call:
+- one that studies an alloy of a paper promoted so far (`skipped_collision`, later `dropped_collision`), because
+  promote would drop it anyway;
+- one that would remove more than 5 distractors (`skipped_collision_cost`, later `dropped_collision_cost`).
+Worked example: a candidate on AlCoCrFeNi would remove 19 of the 150 distractors, so it is skipped, and one on an
+alloy that no distractor studies removes none and goes first. **A skip is not final.** Every run computes the plan
+again from the files of now, so a skipped candidate whose estimate has dropped to 5 or fewer after a promote is
+extracted in the next round. `--dry-run` prints this plan, the number of skipped papers of each kind, and an
+estimated cost (the mean gold cost times the planned papers), and calls nothing.
 
 ### Step 3: `questions`, with stable ids (Claude Opus 5.5 for the wording)
 
@@ -329,6 +341,11 @@ This check alone decides what is kept. No RAG row and no agent row takes part. T
 so the prompt also forbids running commands and reading files. That is a soft guard, and it is a risk. A Codex
 failure (a timeout, a missing answer) is an error line, never a failed question, and the question is asked again on
 the next run. Run the same command until it reports 0 errors.
+
+A verdict holds only for the exact question it checked. Each line stores the sha256 of the question text that GPT
+got, and the gold value and unit. When `questions` words a question again, or a new extraction changes its gold
+value, the old line no longer counts: `check` asks the question again, and `promote` treats its paper as `pending`
+until then.
 
 ### Step 5: `promote`, the new corpus (free)
 
@@ -368,6 +385,10 @@ still count the old 150 distractors. The test2 lines count the final distractor 
   paper. Worked example: a measurement group that reads "ingots were flipped and remelted five times to" copies 8
   words, so nothing is written until a person looks at it.
 - `test2_questions.jsonl` holds only the checked questions, each with its check verdict and a `kept` flag.
+
+`silver_ground_truth.csv` holds every row of each promoted paper, also the rows that never became a question and
+those whose question failed the check. **The checked labels are the `kept: true` lines of `test2_questions.jsonl`**,
+which are the test2 questions of `data-v2/questions.jsonl`.
 
 `data-v2/questions.jsonl`, `papers/` and `silver/` hold paper text and raw model output and are never committed.
 
@@ -517,7 +538,9 @@ chunked the way the run chunked it (`--chunking` in its `config.json`).
   the headline numbers. They are reported separately (spec §7.2).
 - **Closed-book gate (D12).** If the closed-book row is right on more than 15 % of the answerable dev questions, the
   scorer prints a loud warning: the model may have memorized the papers, and then the retrieval rows prove little.
-  If the run has no dev headline rows, it prints "closed-book gate: no dev headline rows" instead.
+  If the run has no dev headline rows, it prints "closed-book gate: no dev headline rows" instead. A closed-book run
+  on test2 is gated on its own test2 headline rows instead, with the same 15 %, because the test2 pre-registration
+  names that row as a gate.
 - **value@k (a second retrieval metric).** Among the first k retrieved chunks that come from the gold paper, does
   at least one write the gold value as a number? The numbers are read the way the citation check reads them, and
   compared with the D10 tolerance. Numbers that are labels are skipped: citations (`[17]`, `[3,4]`), figure and

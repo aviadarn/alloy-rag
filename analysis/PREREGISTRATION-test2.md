@@ -19,8 +19,8 @@ and nothing about them was tuned on test2. No retrieval number on test2 has been
 
 ## The comparison
 test2-v2-best (B) minus test2-hybrid-ctx (A) on the same headline questions of test2. Paired paper-level bootstrap,
-B = 2000, seed 0. Primary metric: accuracy. The headline questions are the answerable questions that are not
-figure-only. The unanswerable ones are scored apart, as abstention accuracy.
+B = 2000, seed 0. Primary metric: accuracy. The headline questions are the questions that are not figure-only;
+accuracy counts the answerable ones. The unanswerable ones are scored apart, as abstention accuracy.
 
 A/A guard: the hybrid + contexts row is run twice on test2 (test2-hybrid-ctx and test2-hybrid-ctx-aa). Their gap in
 accuracy is the noise floor.
@@ -40,6 +40,7 @@ Each row is one run on test2, with `--k 10`:
 test2 has about 20 papers, so its intervals should be narrower than on the 13 LitXBench test papers, but a small
 gain may still not be clear. "No clear difference" is a valid result and will be reported as it is. The closed-book
 row is a gate: if it answers many test2 questions, the questions can be answered from memory, and that is reported.
+`score` warns when the closed-book row is right on more than 15 % of the test2 headline questions.
 
 ## Rules
 - One run for each row. The only repeat is the second hybrid + contexts run, which is the A/A guard.
@@ -53,6 +54,10 @@ row is a gate: if it answers many test2 questions, the questions can be answered
 ## Disclosures
 - **Silver labels.** The gold values were written by a model, not by experts. The checked questions agree with an
   independent reader, but two models can agree on the same wrong value.
+- **The labeller is also the answerer.** The silver labels were extracted by Claude Opus 5.5, the same model that
+  answers in every row. When it misreads a value the same way as labeller and as answerer, the wrong answer is
+  scored right, so shared misreadings would raise the absolute test2 accuracy of every row. The paired comparison
+  is less affected, because both of its rows share this bias.
 - **The blind check favours clear questions.** The check keeps only questions that GPT-6.2-Astra could answer from
   the whole paper. test2 leans towards clear questions, so it is probably easier than LitXBench test. It measures
   retrieval and reading on fair questions, not on hard-to-read ones.

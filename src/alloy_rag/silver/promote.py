@@ -81,8 +81,10 @@ SILVER_GROUND_TRUTH_FILE = "silver_ground_truth.csv"
 TEST2_QUESTIONS_FILE = "test2_questions.jsonl"
 # The columns of silver/candidates.csv. removed_estimate is, for a paper skipped before extraction, the extract
 # step's estimate from its likely alloys; for a paper that reached the cost rule, how many distractors still in the
-# corpus its kept alloys remove (or would remove); and empty for every other paper. n_kept counts the paper's
-# questions in data-v2/questions.jsonl, so it is 0 unless the paper is promoted.
+# corpus its kept alloys remove (or would remove); and empty for every other paper. n_questions and n_kept are
+# empty for a paper that stopped before its questions, such as a dropped_quality paper. n_kept counts the paper's
+# questions in data-v2/questions.jsonl, so it is 0 for a paper with questions that is not promoted, such as a
+# checked paper that failed.
 CANDIDATE_COLUMNS = [
     "pmcid",
     "doi",

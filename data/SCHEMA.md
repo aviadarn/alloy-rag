@@ -557,13 +557,18 @@ later line of the same paper replaces the earlier one. A cut-off last line is dr
 The ground truth of the promoted papers, written by `promote`. It has the same columns as `ground_truth.csv`
 (section 1), one row per measurement, but text-free: every event description in `process_events_json` is empty, and
 `source` follows the rule of section 10.2. It exists so that anyone can check the test2 labels from git.
-Rebuilding it needs the paid steps again.
+Rebuilding it needs the paid steps again. Silver rows write their process as the list in `process_events_json`, so
+`process` is always empty.
+
+It holds **every** row of a promoted paper, including rows that never became a question and rows whose question
+failed the check. The checked labels are the questions of `test2_questions.jsonl` whose `kept` is `true`: those
+are the ones in `DATA/questions.jsonl`.
 
 ```json
-{"paper_id": "PMC1234567", "material_id": "PMC1234567#m0", "material_name": "", "process": "workpiece->heat_treatment",
+{"paper_id": "PMC1234567", "material_id": "PMC1234567#m0", "material_name": "", "process": "",
  "composition": "CoCrFeNiMo0.2", "composition_key": "Co0.238Cr0.238Fe0.238Mo0.048Ni0.238",
  "process_events_json": "[{\"kind\": \"Annealing\", \"temperature\": \"700\", \"temperature_unit\": \"degree_Celsius\", \"duration\": \"72\", \"duration_unit\": \"hour\", \"description\": \"\"}]",
- "level": "material", "config_name": "", "property": "yield_strength_tension", "value_raw": "400", "value_num": "400",
+ "level": "material", "config_name": "", "property": "yield_strength_tension", "value_raw": "~400", "value_num": "400",
  "qualifier": "APPROXIMATE", "unit": "megapascal", "source_type": "table", "source": "Table 2",
  "test_temperature": "23", "test_temperature_unit": "degree_Celsius", "statistic": "", "measurement_group": ""}
 ```
@@ -607,14 +612,16 @@ One row per pool candidate, written by `promote` to `DATA/silver/candidates.csv`
 | `pmcid`, `doi`, `title`, `year`, `journal`, `license`, `n_words` | The metadata of the pool line. | The same columns as `distractors.csv`, so a reader can find the paper. |
 | `rubric_total` | The Haiku total, 0 to 10, or empty. | It shows how close a dropped paper was to the threshold. |
 | `removed_estimate` | For a paper skipped before extraction: the estimate of the distractors it would remove. For a paper that reached the cost rule: the distractors still in the corpus that it removes or would remove. Empty for any other paper. | It explains `dropped_collision_cost`. |
-| `n_questions`, `n_kept` | The paper's test2 questions, and how many are in `DATA/questions.jsonl`. | `n_kept` is 0 unless the paper is promoted. |
+| `n_questions`, `n_kept` | The paper's test2 questions, and how many are in `DATA/questions.jsonl`. | Both are empty for a paper that stopped before its questions, such as a `dropped_quality` paper. `n_kept` is 0 for a paper with questions that is not promoted, such as a checked paper that failed. |
 | `status`, `reason` | The status of section 10.4 and the reason in a short sentence. | Each paper stops at the first step that fails. |
 
 ```csv
 pmcid,doi,title,year,journal,license,n_words,rubric_total,removed_estimate,n_questions,n_kept,status,reason
-PMC1234567,10.0000/example.1,<title>,2025,<journal>,CC BY,7400,9,1,24,21,promoted,21 of 24 questions kept it removes 1 distractor
-PMC7654321,10.0000/example.2,<title>,2024,<journal>,CC BY,6100,5,,,0,dropped_quality,rubric total 5 is under the gold threshold 7
+PMC1234567,10.0000/example.1,<title>,2025,<journal>,CC BY,7400,9,1,24,21,promoted,"21 of 24 questions kept, it removes 1 distractor"
+PMC7654321,10.0000/example.2,<title>,2024,<journal>,CC BY,6100,5,,,,dropped_quality,rubric total 5 is under the gold threshold 7
 ```
+
+The promoted row's `reason` holds a comma, so the CSV writer puts it in quotes.
 
 ### 10.4 The statuses
 
@@ -626,10 +633,14 @@ reply not yet received, a pool `fetch_error`, or an unfinished check. These are 
 | `dropped_quality` | Not fetched, a free rule failed, or the rubric total is under the gold threshold. |
 | `dropped_extract` | The extraction ended without a valid submit (`turn_limit`, `refusal`, `max_tokens`, `empty_reply`). |
 | `dropped_check` | Fewer than 5 answerable questions, or the paper failed the check (under 80 % passed, or fewer than 5 answerable ones passed). |
-| `dropped_collision` | It studies a LitXBench gold alloy or the alloy of an earlier promoted paper, or one of them studies its alloy (5 or more mentions). |
-| `dropped_collision_cost` | It would remove more than 5 distractors, or the removals would pass 30 in total. |
+| `dropped_collision` | It studies a LitXBench gold alloy or the alloy of an earlier promoted paper, or one of them studies its alloy (5 or more mentions). It is also the status of a paper skipped before extraction (`skipped_collision`) because it studies an alloy of a promoted paper. |
+| `dropped_collision_cost` | It would remove more than 5 distractors, or the removals would pass 30 in total. It is also the status of a paper skipped before extraction (`skipped_collision_cost`) because its likely alloys would remove more than 5. |
 | `not_needed` | It passed everything, but the target of 20 promoted papers was already reached. |
 | `promoted` | Its paper is in `DATA/papers/gold/` and its kept questions are in `DATA/questions.jsonl`. |
+
+A skip before extraction is not final: every `extract --candidates` run computes it again, and `promote` always uses
+the latest extract line. So a paper skipped as `dropped_collision` or `dropped_collision_cost` can be extracted in a
+later round, for example once promote has removed some distractors, and its status then follows its new line.
 
 ### 10.5 `DATA/papers/`, `DATA/distractors.csv` and `DATA/questions.jsonl` (not committed)
 
@@ -652,7 +663,7 @@ papers (section 3).
 | Field | Meaning |
 | --- | --- |
 | `pmcid`, `doi`, `title`, `year`, `journal`, `license` | The metadata of the candidate. |
-| `origin` | Where the candidate came from: `distractors_not_needed`, or a refreshed search. |
+| `origin` | Where the candidate came from: `distractors_not_needed`, or `europepmc_search` for a paper added by `--refresh-search`. |
 | `status` | `fetched`, `no_fulltext`, `fetch_error`, `duplicate`, `gold_doi` or `correction`. Only `fetch_error` is tried again. |
 | `n_words`, `error` | The words of the markdown (0 when not fetched), and the short error text of a `fetch_error`. |
 
@@ -692,14 +703,11 @@ One line per extraction, with `kind` `gold` or `candidate`. A later line of the 
 | Field | Meaning | Why it is this way |
 | --- | --- | --- |
 | `paper_id`, `kind` | The paper, and its kind. | The gold lines are the calibration. |
-| `ok`, `stop` | `true` only after a valid `submit`. `stop` is `submitted`, `turn_limit`, `refusal`, `max_tokens`, `empty_reply`, `api_error` or `skipped_collision_cost`. | `api_error` got no reply and is tried again. Every other stop is final. |
+| `ok`, `stop` | `true` only after a valid `submit`. `stop` is `submitted`, `turn_limit`, `refusal`, `max_tokens`, `empty_reply`, `api_error`, `skipped_collision` or `skipped_collision_cost`. | `api_error` got no reply and is tried again. The two skip stops are computed again on every run. Every other stop is final. |
 | `n_turns`, `n_validations`, `n_submits` | Replies received, `validate` calls that ran (at most 6), and `submit` calls. | They show how hard the paper was. |
 | `validator_errors` | One list per failed check, each cut to 20 errors of 300 characters. | The model itself always gets every error, uncut. |
 | `counts` | Materials, measurements and process events of the submitted annotation, or `null`. | - |
 | the four token counts, `cost_usd`, `model`, `error` | The usage, the price of all turns, and why it failed. | The budget counts `cost_usd` of every line, retried ones included. |
-
-A paper skipped before extraction has a short free line: `paper_id`, `kind`, `ok` false, `stop`
-`skipped_collision_cost`, `cost_usd` 0 and `removed_estimate`.
 
 ```json
 {"paper_id": "PMC1234567", "kind": "candidate", "model": "claude-opus-5-5", "ok": true, "stop": "submitted",
@@ -707,6 +715,22 @@ A paper skipped before extraction has a short free line: `paper_id`, `kind`, `ok
  "counts": {"materials": 6, "measurements": 31, "events": 14}, "input_tokens": 900, "output_tokens": 15000,
  "cache_creation_input_tokens": 14000, "cache_read_input_tokens": 50000, "cost_usd": 0.5, "error": null}
 ```
+
+A paper skipped before extraction has a short free line: `paper_id`, `kind`, `ok` false, `cost_usd` 0, `stop`,
+`removed_estimate` (the distractors its likely alloys would remove) and `studies_promoted` (`[alloy key, mentions]`
+when it studies an alloy of a promoted paper, else `null`). `stop` is `skipped_collision` when it studies a promoted
+alloy, else `skipped_collision_cost` when it would remove more than 5 distractors. Each run computes the skips again:
+a paper that is no longer skipped is extracted, and a paper that is still skipped gets a new line only when one of
+these three fields changed. Worked example: a paper skipped with `removed_estimate` 6 keeps its one line while the
+estimate stays 6, gets a second line at 7, and is extracted once the estimate drops to 5.
+
+```json
+{"paper_id": "PMC7654321", "kind": "candidate", "ok": false, "cost_usd": 0.0, "stop": "skipped_collision_cost",
+ "removed_estimate": 6, "studies_promoted": null}
+```
+
+An API error that stops the whole run (such as a bad key) still writes the line of its paper first, with stop
+`api_error` and the tokens and cost of the turns before the error, so the budget counts them.
 
 `annotations/<paper_id>.json` is the submitted annotation, the small JSON format of `silver/schema.py`. It holds
 `materials`; each material is one processing state of one composition, with its `process` events in order and its
@@ -764,18 +788,24 @@ names only. The JSON holds the same numbers, and `extract --candidates` reads it
 ### 10.11 `DATA/silver/check.jsonl` and `questions_dropped.csv` (steps 4 and 5)
 
 `check.jsonl` has one line per asked question. A line with an `error` is not a failed question: it is asked again.
+A line is a finished check of a question only when its `error` is `null` and its `question_sha256`, `gold_value` and
+`gold_unit` all equal those of the question as it is now. So a question that is worded again, or whose gold value
+changed after a new extraction, is asked again, and until then `promote` treats its paper as `pending`. A line
+written before `question_sha256` existed never matches.
 
 | Field | Meaning | Why it is this way |
 | --- | --- | --- |
 | `qid`, `paper_id`, `answerable`, `gold_value`, `gold_unit`, `qualifier` | The question, copied from `questions.jsonl`. | The verdict can be recomputed from this line. |
+| `question_sha256` | The sha256 (hex) of the exact question text that GPT got. | It ties the verdict to the text it checked (see above). |
 | `value`, `unit`, `not_found`, `where` | GPT's answer. | GPT never sees the gold value. |
 | `passed`, `reason` | The verdict of the project's scorer, and a short reason, such as `matches the gold value`. `passed` is `null` when `error` is set. | `null` means "not decided". |
 | `seconds`, `error` | The time of the call, and the Codex error text or `null`. | - |
 
 ```json
-{"qid": "q0322", "paper_id": "PMC1234567", "answerable": true, "gold_value": 400.0, "gold_unit": "megapascal",
- "qualifier": "APPROXIMATE", "value": 0.4, "unit": "gigapascal", "not_found": false, "where": "<place, not shown>",
- "passed": true, "reason": "matches the gold value", "seconds": 410.2, "error": null}
+{"qid": "q0322", "paper_id": "PMC1234567", "question_sha256": "<64 hex digits>", "answerable": true,
+ "gold_value": 400.0, "gold_unit": "megapascal", "qualifier": "APPROXIMATE", "value": 0.4, "unit": "gigapascal",
+ "not_found": false, "where": "<place, not shown>", "passed": true, "reason": "matches the gold value",
+ "seconds": 410.2, "error": null}
 ```
 
 `questions_dropped.csv` has one row per question of a paper that reached the check and was not kept: `qid`, `paper_id`,
@@ -786,7 +816,9 @@ the reason of the paper.
 
 `{"target", "promoted", "removed_total"}`. `promoted` lists each promoted paper in extraction order with its `paper_id`,
 its `alloys` (the composition keys of its kept questions) and `removed` (each removed distractor with the mentions of
-the alloy it studies). The score step reads it, so that a new silver alloy counts as taken.
+the alloy it studies). The score step and the extract step read it, so that a new silver alloy counts as taken: the
+score rules drop a new candidate that studies it, and `extract --candidates` skips one that passed the score
+before the alloy was promoted.
 
 ```json
 {"target": 20, "removed_total": 1,
