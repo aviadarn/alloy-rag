@@ -166,7 +166,7 @@ uv run python -m alloy_rag.contextualize --data data     # chunk contexts with C
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
-uv run pytest -q                                          # 1259 tests, no network
+uv run pytest -q                                          # 1288 tests, no network
 ```
 
 Every command, flag and cost is documented in [data/README.md](data/README.md). The numeric outputs behind this
@@ -177,7 +177,7 @@ page are in [results/](results/).
 | Path | What it holds |
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
-| `tests/` | 1259 tests with fake clients and fake encoders; no network |
+| `tests/` | 1288 tests with fake clients and fake encoders; no network |
 | `analysis/` | Pre-registrations, the v2 exploratory plan, and the full results notes |
 | `results/` | Score tables, paired comparisons, A/A, error counts and sweep tables (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
