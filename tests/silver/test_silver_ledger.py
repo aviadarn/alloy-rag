@@ -90,3 +90,31 @@ def test_cost_line_silver_path_and_write_json(tmp_path):
     assert silver_path(tmp_path, "pool.jsonl") == tmp_path / "silver" / "pool.jsonl"
     write_json(tmp_path / "n" / "x.json", {"a": 1})
     assert json.loads((tmp_path / "n" / "x.json").read_text(encoding="utf-8")) == {"a": 1}
+
+
+def test_line_separator_characters_inside_a_record_do_not_split_it(tmp_path):
+    path = tmp_path / "x.jsonl"
+    middle = {"paper_id": "a", "t": "x y z\u0085w\x0b\x0c\x1c"}
+    last = {"paper_id": "b", "t": "x y\u0085"}
+    append_jsonl(path, middle)
+    append_jsonl(path, {"paper_id": "c"})
+    append_jsonl(path, last)
+    assert " " in path.read_text(encoding="utf-8")  # the character really is written raw
+    assert read_jsonl(path) == [middle, {"paper_id": "c"}, last]
+
+
+def test_a_line_cut_inside_a_multi_byte_character_is_dropped_as_cut_off(tmp_path):
+    path = tmp_path / "x.jsonl"
+    complete = '{"paper_id": "a", "t": "é"}\n'.encode()
+    cut = '{"paper_id": "b", "t": "é"}'.encode()
+    path.write_bytes(complete + cut[: cut.index("é".encode()) + 1])  # only the first byte of é
+    with pytest.warns(UserWarning, match="cut-off"):
+        assert read_jsonl(path) == [{"paper_id": "a", "t": "é"}]
+    assert path.read_bytes() == complete
+
+
+def test_a_bad_line_in_the_middle_still_raises(tmp_path):
+    path = tmp_path / "x.jsonl"
+    path.write_text('{"a": 1}\n{"b": \n{"c": 3}\n', encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        read_jsonl(path)

@@ -33,10 +33,11 @@ def cost_usd(usage: dict, prices: dict) -> float:
     return sum(usage.get(key, 0) * prices[key] for key in USAGE_KEYS) / 1_000_000
 
 
-def _is_json(line: str) -> bool:
+def _is_json(line: bytes) -> bool:
+    """True when the line is complete JSON. A line cut inside a multi-byte character is not valid UTF-8, so not JSON."""
     try:
-        json.loads(line)
-    except json.JSONDecodeError:
+        json.loads(line.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return False
     return True
 
@@ -44,21 +45,28 @@ def _is_json(line: str) -> bool:
 def read_jsonl(path: Path) -> list[dict]:
     """Read every record of a JSONL file. A missing file has no records.
 
-    A crash while writing can leave a cut-off last line. It is dropped with a warning and the file is rewritten
-    without it, so the next append starts on a clean line. Every complete line is kept byte for byte.
-    A complete last line that only lacks its newline gets the newline, for the same reason.
+    A crash while writing can leave a cut-off last line, for example one cut in the middle of the two bytes of "é".
+    It is dropped with a warning and the file is rewritten without it, so the next append starts on a clean line.
+    Every complete line is kept byte for byte. A complete last line that only lacks its newline gets the newline.
+    A bad line that is not the last one is a real error and raises.
+
+    Lines are split only at the byte "\n". json.dumps(ensure_ascii=False) leaves characters such as U+2028 and U+0085
+    unescaped, and str.splitlines would wrongly cut a record at them.
     """
     if not path.exists():
         return []
-    lines = [line for line in path.read_bytes().decode("utf-8").splitlines(keepends=True) if line.strip()]
+    raw = path.read_bytes()
+    parts = raw.split(b"\n")
+    lines = [part + b"\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    lines = [line for line in lines if line.strip()]
     if lines and not _is_json(lines[-1]):
         warnings.warn(f"dropping the cut-off last line of {path}; that item is done again", stacklevel=2)
         lines = lines[:-1]
-        path.write_text("".join(lines), encoding="utf-8", newline="")
-    elif lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-        path.write_text("".join(lines), encoding="utf-8", newline="")
-    return [json.loads(line) for line in lines]
+        path.write_bytes(b"".join(lines))
+    elif lines and not lines[-1].endswith(b"\n"):
+        lines[-1] += b"\n"
+        path.write_bytes(b"".join(lines))
+    return [json.loads(line.decode("utf-8")) for line in lines]
 
 
 def append_jsonl(path: Path, record: dict) -> None:
