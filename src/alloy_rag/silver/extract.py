@@ -59,8 +59,11 @@ Errors and endings. A reply that was received is final and is never asked for ag
   because the API rejects an empty assistant message.
 """
 
+import argparse
 import functools
 import json
+from collections.abc import Callable
+from pathlib import Path
 
 import anthropic
 import httpx2
@@ -68,7 +71,23 @@ from litxbench.core.enums import CASTING_KINDS, MELTING_KINDS, ProcessKind
 from litxbench.litxalloy import papers as litxbench_papers
 
 from alloy_rag.answer import describe_error, is_retryable
-from alloy_rag.silver.ledger import OPUS_PRICES, USAGE_KEYS, cost_usd, usage_of
+from alloy_rag.data.distractors import _atomic_write_text
+from alloy_rag.data.gold import gold_paper_ids
+from alloy_rag.silver import collision
+from alloy_rag.silver.ledger import (
+    OPUS_PRICES,
+    USAGE_KEYS,
+    append_jsonl,
+    cost_line,
+    cost_usd,
+    latest_by,
+    read_jsonl,
+    silver_path,
+    spent_usd,
+    usage_of,
+    write_json,
+)
+from alloy_rag.silver.pool import candidate_text
 from alloy_rag.silver.schema import (
     ANNOTATION_SCHEMA,
     KNOWN_PROPERTIES,
@@ -77,6 +96,7 @@ from alloy_rag.silver.schema import (
     annotation_from_experiments,
     validate_annotation,
 )
+from alloy_rag.silver.score import SCORES_FILE, candidate_passes, gold_threshold
 
 MODEL = "claude-opus-5-5"
 EFFORT = "medium"
@@ -543,3 +563,246 @@ def _tool_result(call_id: str, content: str, is_error: bool = False) -> dict:
     if is_error:
         result["is_error"] = True
     return result
+
+
+# --- The driver: many papers, a budget, a resume and a calibration gate ---
+
+EXTRACT_FILE = "extract.jsonl"
+ANNOTATION_DIR = "annotations"
+CALIBRATION_FILE = "calibration.json"
+MIN_CALIBRATION_PRECISION = 0.80
+SKIPPED_STOP = "skipped_collision_cost"
+
+# A function that annotates one paper: (paper_id, paper_text) -> (record, annotation). Tests pass a fake one,
+# and a real run passes a lambda that calls run_extractor with a client.
+Extractor = Callable[[str, str], tuple[dict, dict | None]]
+
+
+def gold_jobs(data_dir: Path) -> list[tuple[str, str]]:
+    """The 19 gold papers as (paper_id, text), read from papers/gold/<paper_id>.md."""
+    return [
+        (paper_id, (data_dir / "papers" / "gold" / f"{paper_id}.md").read_text(encoding="utf-8"))
+        for paper_id in gold_paper_ids()
+    ]
+
+
+def _distractor_texts(data_dir: Path) -> dict[str, str]:
+    """The papers now in papers/distractors, by pmcid."""
+    folder = data_dir / "papers" / "distractors"
+    return {path.stem: path.read_text(encoding="utf-8") for path in sorted(folder.glob("*.md"))}
+
+
+def candidate_plan(data_dir: Path) -> list[dict]:
+    """The candidates that passed the quality score, in the order they should be extracted.
+
+    Each entry has paper_id, total (the rubric total), likely_alloys (sorted) and removed_estimate: how many of
+    the distractors now in papers/distractors would leave the corpus if this paper became a gold paper.
+    The order is fewest removed distractors first, then the higher rubric total, then paper_id. Worked example:
+    a candidate that removes 0 distractors goes before one that removes 1, even when its total is lower.
+    """
+    lines = list(latest_by(read_jsonl(silver_path(data_dir, SCORES_FILE))).values())
+    threshold = gold_threshold(lines)
+    distractors = _distractor_texts(data_dir)
+    plan = []
+    for line in lines:
+        if line["kind"] != "candidate" or not candidate_passes(line, threshold):
+            continue
+        alloys = collision.likely_alloys(candidate_text(data_dir, line["paper_id"]))
+        plan.append(
+            {
+                "paper_id": line["paper_id"],
+                "total": line["total"],
+                "likely_alloys": sorted(alloys),
+                "removed_estimate": len(collision.removed_distractors(alloys, distractors)),
+            }
+        )
+    return sorted(plan, key=lambda e: (e["removed_estimate"], -e["total"], e["paper_id"]))
+
+
+def calibration_problem(data_dir: Path) -> str | None:
+    """Why candidates may not run yet, or None when the calibration is good enough.
+
+    silver/calibration.json must exist and its precision must be at least 0.80. Precision 0.79 is refused.
+    """
+    path = silver_path(data_dir, CALIBRATION_FILE)
+    if not path.exists():
+        return f"{path} is missing: run the gold papers and the calibration first"
+    precision = json.loads(path.read_text(encoding="utf-8")).get("precision")
+    if precision is None:
+        return f"{path} has no precision"
+    if precision < MIN_CALIBRATION_PRECISION:
+        return f"calibration precision {precision:.2f} is under {MIN_CALIBRATION_PRECISION:.2f}"
+    return None
+
+
+def run_extraction(
+    jobs: list[tuple[str, str]],
+    kind: str,
+    data_dir: Path,
+    budget_usd: float,
+    extractor: Extractor,
+    max_new: int | None = None,
+    skip: dict[str, int] | None = None,
+) -> dict:
+    """Run the extractor over the jobs in order and return a summary.
+
+    One line {"paper_id", "kind", **record} is appended to extract.jsonl per paper, and annotations/<id>.json is
+    written when the record is ok. A reply that was received is final, so a rerun skips every paper that has a
+    line whose stop is not "api_error". The budget is the sum of cost_usd over ALL lines of this kind, including
+    old api_error lines. The run stops before the next paper once that sum reaches the budget. Worked example:
+    with budget 1.5 and papers that cost 1.0 each, two papers run (1.0 is under 1.5, 2.0 is not).
+
+    skip maps a candidate id to its estimate of removed distractors. Such a paper is not extracted. It gets a free
+    line with stop "skipped_collision_cost" and removed_estimate, and it counts neither for the budget nor for max_new.
+    max_new is the most papers sent to the extractor in this run.
+    """
+    extract_path = silver_path(data_dir, EXTRACT_FILE)
+    lines = [line for line in read_jsonl(extract_path) if line["kind"] == kind]
+    done = latest_by(lines)
+    spent_before = spent_usd(lines)
+    spent, n_run, stopped = spent_before, 0, ""
+    new_lines = []
+    for paper_id, text in jobs:
+        if paper_id in done and done[paper_id]["stop"] != "api_error":
+            continue
+        if skip is not None and paper_id in skip:
+            line = {
+                "paper_id": paper_id,
+                "kind": kind,
+                "ok": False,
+                "stop": SKIPPED_STOP,
+                "cost_usd": 0.0,
+                "removed_estimate": skip[paper_id],
+            }
+        else:
+            if max_new is not None and n_run >= max_new:
+                stopped = "max_new"
+                break
+            if spent >= budget_usd:
+                stopped = "budget"
+                break
+            record, annotation = extractor(paper_id, text)
+            n_run += 1
+            spent += record["cost_usd"]
+            if record["ok"] and annotation is not None:
+                # The annotation goes first. A crash between the two writes then leaves no line, and the paper is redone.
+                _atomic_write_text(
+                    silver_path(data_dir, f"{ANNOTATION_DIR}/{paper_id}.json"),
+                    json.dumps(annotation, indent=2, ensure_ascii=False) + "\n",
+                )
+            line = {"paper_id": paper_id, "kind": kind, **record}
+        append_jsonl(extract_path, line)
+        new_lines.append(line)
+    summary = {
+        "stopped": stopped,
+        "n_run": n_run,
+        "new_lines": new_lines,
+        "this_run_usd": spent - spent_before,
+        "total_usd": spent,
+        "budget_usd": budget_usd,
+    }
+    write_json(
+        silver_path(data_dir, f"cost_extract_{kind}.json"),
+        {k: summary[k] for k in ("this_run_usd", "total_usd", "budget_usd")},
+    )
+    return summary
+
+
+def _line_text(line: dict) -> str:
+    """One report line, such as "PMC123: submitted after 4 turns, 2 validations, $0.84"."""
+    if line["stop"] == SKIPPED_STOP:
+        return f"{line['paper_id']}: skipped, it would remove {line['removed_estimate']} distractors"
+    return (
+        f"{line['paper_id']}: {line['stop']} after {line['n_turns']} turns, "
+        f"{line['n_validations']} validations, ${line['cost_usd']:.2f}"
+    )
+
+
+def _print_dry_run(data_dir: Path, kind: str, jobs: list[tuple[str, str]], plan: list[dict], max_new: int | None):
+    """Print what a real run would do, without any API call. The estimate is the mean gold cost times the count."""
+    lines = read_jsonl(silver_path(data_dir, EXTRACT_FILE))
+    finished = {line["paper_id"] for line in lines if line["kind"] == kind and line["stop"] != "api_error"}
+    info_by_id = {entry["paper_id"]: entry for entry in plan}
+    limit = collision.MAX_REMOVED_PER_PAPER
+    planned = 0
+    print(f"plan for {kind} papers (a paper that would remove more than {limit} distractors is skipped):")
+    for paper_id, _ in jobs:
+        info = info_by_id.get(paper_id)
+        detail = f" (total {info['total']}, would remove {info['removed_estimate']})" if info else ""
+        if paper_id in finished:
+            status = "done"
+        elif info and info["removed_estimate"] > limit:
+            status = "skipped"
+        else:
+            status = "planned"
+            planned += 1
+        print(f"  {paper_id}{detail}: {status}")
+    if max_new is not None:
+        planned = min(planned, max_new)
+    gold_costs = [line["cost_usd"] for line in lines if line["kind"] == "gold"]
+    print(f"papers to extract: {planned}")
+    if gold_costs:
+        mean = sum(gold_costs) / len(gold_costs)
+        print(f"estimated cost: ${mean * planned:.2f} (${mean:.2f} mean over {len(gold_costs)} gold lines)")
+    else:
+        print("estimated cost: unknown, because there are no gold lines in extract.jsonl yet")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Silver step 2: extract the annotations of the gold and candidate papers."
+    )
+    parser.add_argument("--data", type=Path, required=True, help="the data-v2 folder")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--gold", action="store_true", help="the 19 gold papers, for calibration")
+    which.add_argument("--candidates", action="store_true", help="the candidates that passed the quality score")
+    parser.add_argument("--budget-usd", type=float, default=None, help="stop before the next paper once this is spent")
+    parser.add_argument("--max-new", type=int, default=None, help="the most papers sent to the model in this run")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan and an estimated cost, call nothing")
+    args = parser.parse_args(argv)
+    if args.budget_usd is None and not args.dry_run:
+        parser.error("--budget-usd is required unless --dry-run")
+
+    kind = "gold" if args.gold else "candidate"
+    problem = None if args.gold else calibration_problem(args.data)
+    plan: list[dict] = []
+    skip: dict[str, int] | None = None
+    if args.gold:
+        jobs = gold_jobs(args.data)
+    else:
+        plan = candidate_plan(args.data)
+        jobs = [(entry["paper_id"], candidate_text(args.data, entry["paper_id"])) for entry in plan]
+        skip = {
+            e["paper_id"]: e["removed_estimate"]
+            for e in plan
+            if e["removed_estimate"] > collision.MAX_REMOVED_PER_PAPER
+        }
+
+    if args.dry_run:
+        if problem:
+            print(f"note: candidates would be refused now: {problem}")
+        _print_dry_run(args.data, kind, jobs, plan, args.max_new)
+        return
+    if problem:
+        print(f"refused: {problem}")
+        raise SystemExit(1)
+
+    client = anthropic.Anthropic()
+    summary = run_extraction(
+        jobs,
+        kind,
+        args.data,
+        args.budget_usd,
+        lambda paper_id, text: run_extractor(client, text, example_ids_for(paper_id)),
+        max_new=args.max_new,
+        skip=skip,
+    )
+    for line in summary["new_lines"]:
+        print(_line_text(line))
+    if summary["stopped"]:
+        print(f"stopped early: {summary['stopped']}")
+    print(cost_line(summary["this_run_usd"], summary["total_usd"], summary["budget_usd"]))
+
+
+if __name__ == "__main__":
+    main()
