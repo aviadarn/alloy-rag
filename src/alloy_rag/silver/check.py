@@ -1,0 +1,242 @@
+"""Step 4 of the silver pipeline: an independent, blind check of every test2 question.
+
+GPT-6.2-Astra, run through the Codex CLI, is given the whole paper and the question. It is never given the gold
+value, a unit hint, the qualifier or any other question. It answers with a value and a unit, or with "not_found".
+The project's own scorer (units.to_gold_unit and scoring.is_match) then decides whether that answer matches the
+silver gold value.
+
+This check alone decides which questions are kept. No RAG row and no agent row takes part, because the system under
+test must never decide what is gold (the anti-goal of the whole silver build).
+
+A Codex failure (a non-zero exit, a timeout, a missing or unreadable output, an answer that does not fit the schema)
+is not a failed question. It is written as a line with passed null and the error text, and the question is asked
+again on the next run. Only the main thread writes check.jsonl, so the lines never mix.
+"""
+
+import argparse
+import json
+import subprocess
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from alloy_rag.answer import VALUE_RULES
+from alloy_rag.scoring import is_match
+from alloy_rag.silver.ledger import append_jsonl, read_jsonl, silver_path
+from alloy_rag.silver.pool import candidate_text
+from alloy_rag.silver.questions import QUESTIONS_FILE, eligible_papers
+from alloy_rag.units import to_gold_unit
+
+CODEX_MODEL = "gpt-6.2-astra"
+CODEX_REASONING = "max"
+WORKERS = 5
+TIMEOUT_S = 1800
+CHECK_FILE = "check.jsonl"
+ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "value": {"type": ["number", "null"]},
+        "unit": {"type": ["string", "null"]},
+        "not_found": {"type": "boolean"},
+        "where": {"type": "string"},
+    },
+    "required": ["value", "unit", "not_found", "where"],
+    "additionalProperties": False,
+}
+
+# A runner takes the prompt and the answer schema and returns the answer dict. Tests pass a fake one.
+Runner = Callable[[str, dict], dict]
+
+
+class CheckError(Exception):
+    """Codex could not give a usable answer. The question is not failed; it is asked again on the next run."""
+
+
+def codex_command(work_dir: Path, schema_path: Path, out_path: Path, reasoning: str = CODEX_REASONING) -> list[str]:
+    """The Codex command line. The prompt is read from stdin (the final "-"), the sandbox is read-only and the session
+    is ephemeral, so nothing is saved and Codex can read nothing but the empty work folder."""
+    return [
+        "codex", "exec", "-m", CODEX_MODEL,
+        "-c", f'model_reasoning_effort="{reasoning}"',
+        "-s", "read-only", "--ephemeral", "--skip-git-repo-check",
+        "-C", str(work_dir),
+        "--output-schema", str(schema_path),
+        "-o", str(out_path),
+        "-",
+    ]  # fmt: skip
+
+
+def validate_answer(answer: object) -> dict:
+    """Return the answer when it fits ANSWER_SCHEMA, else raise CheckError. A bool is not a number here."""
+    if not isinstance(answer, dict):
+        raise CheckError(f"the answer is not a JSON object: {answer!r}")
+    properties = ANSWER_SCHEMA["properties"]
+    if set(answer) != set(properties):
+        raise CheckError(f"the answer has the keys {sorted(answer)}, expected {sorted(properties)}")
+    value, unit, not_found, where = (answer[k] for k in ("value", "unit", "not_found", "where"))
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int | float)):
+        raise CheckError(f"value is not a number or null: {value!r}")
+    if unit is not None and not isinstance(unit, str):
+        raise CheckError(f"unit is not a string or null: {unit!r}")
+    if not isinstance(not_found, bool):
+        raise CheckError(f"not_found is not true or false: {not_found!r}")
+    if not isinstance(where, str):
+        raise CheckError(f"where is not a string: {where!r}")
+    return answer
+
+
+def codex_runner(prompt: str, schema: dict, reasoning: str = CODEX_REASONING, timeout_s: int = TIMEOUT_S) -> dict:
+    """Ask Codex one question in a fresh, empty folder, and return its answer.
+
+    The prompt goes on stdin. The work folder (-C) stays empty, so Codex can read nothing but the prompt. The schema
+    and the output file live in a second folder. Both folders are removed afterwards.
+    """
+    with (
+        tempfile.TemporaryDirectory(prefix="codex-work-") as work,
+        tempfile.TemporaryDirectory(prefix="codex-io-") as io,
+    ):
+        schema_path = Path(io) / "schema.json"
+        out_path = Path(io) / "answer.json"
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        command = codex_command(Path(work), schema_path, out_path, reasoning)
+        try:
+            done = subprocess.run(command, check=False, input=prompt, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired as error:
+            raise CheckError(f"codex timed out after {timeout_s} seconds") from error
+        except OSError as error:
+            raise CheckError(f"codex could not be started: {error}") from error
+        if done.returncode != 0:
+            raise CheckError(f"codex exited with code {done.returncode}: {(done.stderr or '').strip()[-500:]}")
+        if not out_path.exists():
+            raise CheckError("codex wrote no output file")
+        try:
+            answer = json.loads(out_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise CheckError(f"codex output is not JSON: {error}") from error
+    return validate_answer(answer)
+
+
+def build_check_prompt(paper_text: str, question: str) -> str:
+    """The whole prompt: the paper, the question, the value rules and the not_found rule. Nothing else.
+
+    It never holds the gold value, a unit hint, the qualifier or any other question of the paper.
+    """
+    return "\n".join(
+        [
+            "Below is one scientific paper about alloys, and one question about a value that the paper may report.",
+            "Answer from the paper only.",
+            *VALUE_RULES,
+            "- If the paper does not give this value, set not_found to true, and value and unit to null.",
+            '- In "where", say in a few words where in the paper you found the value (a table, a figure or a sentence).',
+            "",
+            "PAPER",
+            "=====",
+            paper_text,
+            "",
+            "QUESTION",
+            "========",
+            question,
+        ]
+    )
+
+
+def verdict(question: dict, answer: dict) -> tuple[bool, str]:
+    """Decide whether GPT's answer passes. Returns (passed, reason).
+
+    An answerable question passes when GPT found a value and, converted into the gold unit, it matches the gold value
+    under is_match. Worked example: gold 400 megapascal (EXACT), GPT says 0.4 GPa, which converts to 400 and passes.
+    An answerable question also fails when GPT says not_found is false but gives no value.
+    An unanswerable question passes only when GPT says not_found.
+    """
+    if not question["answerable"]:
+        if answer["not_found"]:
+            return True, "GPT found no value"
+        return False, "GPT gave a value to an unanswerable question"
+    if answer["not_found"] or answer["value"] is None:
+        return False, "GPT found no value"
+    converted, _flags = to_gold_unit(answer["value"], answer["unit"], question["gold_unit"])
+    if converted is None:
+        return False, "GPT's unit cannot be converted"
+    gold, unit = question["gold_value"], question["gold_unit"]
+    if is_match(converted, gold, question["qualifier"]):
+        return True, "matches the gold value"
+    return False, f"GPT answered {converted:g} {unit}; gold {gold:g} {unit}"
+
+
+def _check_one(question: dict, paper_text: str, runner: Runner) -> dict:
+    """Run one question and return its check line (without the error handling of the pool)."""
+    started = time.monotonic()
+    line = {
+        "qid": question["qid"],
+        "paper_id": question["paper_id"],
+        "answerable": question["answerable"],
+        "gold_value": question.get("gold_value"),
+        "gold_unit": question.get("gold_unit"),
+        "qualifier": question.get("qualifier"),
+        "value": None,
+        "unit": None,
+        "not_found": None,
+        "where": None,
+        "passed": None,
+        "reason": None,
+        "seconds": 0.0,
+        "error": None,
+    }
+    try:
+        answer = validate_answer(runner(build_check_prompt(paper_text, question["question"]), ANSWER_SCHEMA))
+        line.update({k: answer[k] for k in ("value", "unit", "not_found", "where")})
+        line["passed"], line["reason"] = verdict(question, answer)
+    except Exception as error:  # noqa: BLE001 - any failure is recorded and retried later, never counted as a failed question.
+        line["error"] = f"{type(error).__name__}: {error}"
+    line["seconds"] = round(time.monotonic() - started, 2)
+    return line
+
+
+def run_checks(data_dir: Path, runner: Runner, workers: int = WORKERS, limit: int | None = None) -> dict:
+    """Check the questions of the eligible papers that have no finished line yet. Returns the counts of this run.
+
+    A finished line is one whose error is null. A line with an error does not count, so that question is asked again.
+    A thread pool runs the runner; the main thread appends each finished line to check.jsonl.
+    """
+    questions = read_jsonl(silver_path(data_dir, QUESTIONS_FILE))
+    papers = eligible_papers(questions)
+    check_path = silver_path(data_dir, CHECK_FILE)
+    done = {line["qid"] for line in read_jsonl(check_path) if line["error"] is None}
+    todo = [q for q in questions if q["paper_id"] in papers and q["qid"] not in done]
+    if limit is not None:
+        todo = todo[:limit]
+    texts = {paper_id: candidate_text(data_dir, paper_id) for paper_id in {q["paper_id"] for q in todo}}
+    result = {"asked": len(todo), "passed": 0, "failed": 0, "errors": 0, "by_paper": {}}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_check_one, q, texts[q["paper_id"]], runner) for q in todo]
+        for future in as_completed(futures):
+            line = future.result()
+            append_jsonl(check_path, line)
+            key = "errors" if line["passed"] is None else ("passed" if line["passed"] else "failed")
+            result[key] += 1
+            result["by_paper"].setdefault(line["paper_id"], Counter())[key] += 1
+    return result
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Silver step 4: the blind GPT-6.2-Astra check through the Codex CLI.")
+    parser.add_argument("--data", type=Path, required=True, help="the data-v2 folder")
+    parser.add_argument("--workers", type=int, default=WORKERS)
+    parser.add_argument("--limit", type=int, default=None, help="ask at most N questions in this run")
+    parser.add_argument("--reasoning", default=CODEX_REASONING)
+    args = parser.parse_args(argv)
+
+    def runner(prompt: str, schema: dict) -> dict:
+        return codex_runner(prompt, schema, reasoning=args.reasoning)
+
+    result = run_checks(args.data, runner, args.workers, args.limit)
+    for paper_id, counts in sorted(result["by_paper"].items()):
+        print(f"{paper_id}: {counts['passed']} passed, {counts['failed']} failed, {counts['errors']} errors")
+    print(f"total: {result['passed']} passed, {result['failed']} failed, {result['errors']} errors")
+
+
+if __name__ == "__main__":
+    main()

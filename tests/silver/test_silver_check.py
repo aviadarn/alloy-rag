@@ -1,0 +1,252 @@
+"""Tests of silver step 4. The runner is a fake function; subprocess.run is monkeypatched for codex_runner."""
+
+import json
+import subprocess
+import threading
+
+import pytest
+
+from alloy_rag.silver import check
+from alloy_rag.silver.check import (
+    ANSWER_SCHEMA,
+    CHECK_FILE,
+    CheckError,
+    build_check_prompt,
+    codex_command,
+    codex_runner,
+    run_checks,
+    verdict,
+)
+from alloy_rag.silver.ledger import append_jsonl, read_jsonl, silver_path
+from alloy_rag.silver.pool import CANDIDATE_DIR
+from alloy_rag.silver.questions import QUESTIONS_FILE
+
+SECRET = 987.654  # a gold value that is in no paper text, so it can only leak from the record
+SIBLING = 123.456
+
+
+def question(qid="q0400", paper="PMC1", gold=400.0, unit="megapascal", answerable=True, qualifier="EXACT", text=None):
+    return {
+        "qid": qid,
+        "paper_id": paper,
+        "question": text or f"What is the yield strength of alloy {qid}?",
+        "answerable": answerable,
+        "gold_value": gold if answerable else None,
+        "gold_unit": unit if answerable else None,
+        "qualifier": qualifier,
+    }
+
+
+def setup_questions(data_dir, questions, papers=("PMC1",)):
+    for paper_id in papers:
+        path = silver_path(data_dir, f"{CANDIDATE_DIR}/{paper_id}.md")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# Paper {paper_id}\n\nThe yield strength is given in the text.\n", encoding="utf-8")
+    for q in questions:
+        append_jsonl(silver_path(data_dir, QUESTIONS_FILE), q)
+
+
+def paper_questions(n_answerable=5, paper="PMC1", start=400, **kw):
+    return [question(qid=f"q{start + i:04d}", paper=paper, **kw) for i in range(n_answerable)]
+
+
+def found(value=400, unit="MPa"):
+    return {"value": value, "unit": unit, "not_found": False, "where": "Table 1"}
+
+
+def test_the_prompt_never_holds_the_gold_value_or_a_sibling(data_v2):
+    qs = paper_questions(4) + [question(qid="q0404", gold=SECRET, text="What is the hardness of alloy Z?")]
+    qs.append(question(qid="q0405", gold=SIBLING, qualifier="APPROXIMATE", text="What is the density of alloy Y?"))
+    setup_questions(data_v2, qs)
+    prompts = []
+    run_checks(data_v2, lambda prompt, schema: prompts.append(prompt) or found(), workers=1)
+    assert len(prompts) == 6
+    for prompt in prompts:
+        assert "987.654" not in prompt and "123.456" not in prompt
+        assert "megapascal" not in prompt and "APPROXIMATE" not in prompt and "EXACT" not in prompt
+    # Each prompt holds its own question and none of the others.
+    hardness = next(p for p in prompts if "hardness of alloy Z" in p)
+    assert "density of alloy Y" not in hardness and "alloy q0400" not in hardness
+    assert "not_found" in hardness
+
+
+def test_the_prompt_holds_the_paper_the_question_and_the_value_rules():
+    prompt = build_check_prompt("PAPER BODY", "What is X?")
+    assert "PAPER BODY" in prompt and "What is X?" in prompt
+    assert all(rule in prompt for rule in check.VALUE_RULES)
+
+
+def test_the_spec_worked_example_fails():
+    passed, reason = verdict(question(gold=39.5, unit="micrometer"), {"value": 127, "unit": "μm", "not_found": False})
+    assert not passed and "127" in reason
+    assert reason == "GPT answered 127 micrometer; gold 39.5 micrometer"
+
+
+@pytest.mark.parametrize(
+    "answer, passed, reason",
+    [
+        ({"value": 0.4, "unit": "GPa", "not_found": False}, True, "matches the gold value"),
+        ({"value": None, "unit": None, "not_found": True}, False, "GPT found no value"),
+        ({"value": None, "unit": None, "not_found": False}, False, "GPT found no value"),
+        ({"value": 400, "unit": "furlongs", "not_found": False}, False, "GPT's unit cannot be converted"),
+    ],
+)
+def test_answerable_verdicts(answer, passed, reason):
+    assert verdict(question(), answer) == (passed, reason)
+
+
+def test_an_unanswerable_question_passes_only_with_not_found():
+    unanswerable = question(answerable=False)
+    assert verdict(unanswerable, {"value": None, "unit": None, "not_found": True})[0] is True
+    passed, reason = verdict(unanswerable, found())
+    assert not passed and reason == "GPT gave a value to an unanswerable question"
+
+
+def test_an_approximate_gold_value_gets_the_wider_tolerance():
+    q = question(gold=100.0, unit="megapascal", qualifier="APPROXIMATE")
+    assert verdict(q, found(101.5))[0] is True
+    assert verdict(question(gold=100.0, qualifier="EXACT"), found(101.5))[0] is False
+
+
+def test_a_runner_failure_is_an_error_line_and_is_asked_again(data_v2):
+    setup_questions(data_v2, paper_questions(5))
+    calls = []
+
+    def flaky(prompt, schema):
+        calls.append(prompt)
+        if "q0401" in prompt:
+            raise CheckError("codex exited with code 1")
+        return found()
+
+    first = run_checks(data_v2, flaky, workers=1)
+    assert (first["passed"], first["failed"], first["errors"]) == (4, 0, 1)
+    bad = next(line for line in read_jsonl(silver_path(data_v2, CHECK_FILE)) if line["qid"] == "q0401")
+    assert bad["passed"] is None and "exit" in bad["error"]
+    calls.clear()
+    second = run_checks(data_v2, lambda prompt, schema: found(), workers=1)
+    assert second["asked"] == 1 and second["passed"] == 1
+    lines = read_jsonl(silver_path(data_v2, CHECK_FILE))
+    assert len(lines) == 6 and lines[-1]["qid"] == "q0401" and lines[-1]["error"] is None
+
+
+def test_an_answer_that_does_not_fit_the_schema_is_an_error_line(data_v2):
+    setup_questions(data_v2, paper_questions(5))
+    result = run_checks(data_v2, lambda prompt, schema: {"value": "400", "unit": "MPa"}, workers=1)
+    assert result["errors"] == 5 and result["failed"] == 0
+    assert all(line["passed"] is None and line["error"] for line in read_jsonl(silver_path(data_v2, CHECK_FILE)))
+
+
+def test_five_workers_write_every_question_once(data_v2):
+    setup_questions(data_v2, paper_questions(12))
+    seen = set()
+    barrier = threading.Barrier(5, timeout=10)
+
+    def runner(prompt, schema):
+        if len(seen) < 5:
+            seen.add(threading.get_ident())
+            barrier.wait()  # proves that five calls are in flight at the same time
+        return found()
+
+    result = run_checks(data_v2, runner, workers=5)
+    lines = read_jsonl(silver_path(data_v2, CHECK_FILE))
+    assert sorted(line["qid"] for line in lines) == [f"q{400 + i:04d}" for i in range(12)]
+    assert result["passed"] == 12 and len(seen) == 5
+    assert set(lines[0]) == {
+        "qid", "paper_id", "answerable", "gold_value", "gold_unit", "qualifier",
+        "value", "unit", "not_found", "where", "passed", "reason", "seconds", "error",
+    }  # fmt: skip
+
+
+def test_limit_asks_at_most_n_questions(data_v2):
+    setup_questions(data_v2, paper_questions(8))
+    assert run_checks(data_v2, lambda prompt, schema: found(), workers=1, limit=3)["asked"] == 3
+
+
+def test_only_eligible_papers_are_checked(data_v2):
+    # PMC2 has only 4 answerable questions, so it is not eligible and is never asked.
+    setup_questions(data_v2, paper_questions(5) + paper_questions(4, paper="PMC2", start=500), papers=("PMC1", "PMC2"))
+    prompts = []
+    run_checks(data_v2, lambda prompt, schema: prompts.append(prompt) or found(), workers=1)
+    assert len(prompts) == 5 and all("Paper PMC1" in p for p in prompts)
+
+
+def test_the_codex_command_is_blind_read_only_and_ephemeral(tmp_path):
+    cmd = codex_command(tmp_path, tmp_path / "s.json", tmp_path / "o.json")
+    assert cmd[:4] == ["codex", "exec", "-m", "gpt-6.2-astra"]
+    assert ["-s", "read-only"] == cmd[cmd.index("-s") : cmd.index("-s") + 2]
+    assert "--ephemeral" in cmd and "--output-schema" in cmd and cmd[-1] == "-"
+    assert 'model_reasoning_effort="max"' in cmd
+
+
+def fake_codex(monkeypatch, behaviour):
+    """Replace subprocess.run. behaviour(command, kwargs) may write the -o file and returns the exit code."""
+    seen = {}
+
+    def run(command, **kwargs):
+        seen["command"], seen["kwargs"] = command, kwargs
+        code = behaviour(command, kwargs)
+        return subprocess.CompletedProcess(command, code, stdout="", stderr="boom")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return seen
+
+
+def write_output(command, text):
+    from pathlib import Path
+
+    Path(command[command.index("-o") + 1]).write_text(text, encoding="utf-8")
+
+
+def test_codex_runner_reads_the_output_file(monkeypatch):
+    def behaviour(command, kwargs):
+        write_output(command, json.dumps(found()))
+        return 0
+
+    seen = fake_codex(monkeypatch, behaviour)
+    assert codex_runner("the prompt", ANSWER_SCHEMA) == found()
+    assert seen["kwargs"]["input"] == "the prompt" and seen["kwargs"]["timeout"] == check.TIMEOUT_S
+    work = seen["command"][seen["command"].index("-C") + 1]
+    from pathlib import Path
+
+    assert not Path(work).exists()  # the temporary folder is removed afterwards
+
+
+def test_codex_runner_raises_on_every_failure(monkeypatch):
+    fake_codex(monkeypatch, lambda command, kwargs: 1)
+    with pytest.raises(CheckError, match="code 1"):
+        codex_runner("p", ANSWER_SCHEMA)
+
+    fake_codex(monkeypatch, lambda command, kwargs: 0)
+    with pytest.raises(CheckError, match="no output file"):
+        codex_runner("p", ANSWER_SCHEMA)
+
+    def not_json(command, kwargs):
+        write_output(command, "not json")
+        return 0
+
+    fake_codex(monkeypatch, not_json)
+    with pytest.raises(CheckError, match="not JSON"):
+        codex_runner("p", ANSWER_SCHEMA)
+
+    def wrong_shape(command, kwargs):
+        write_output(command, json.dumps({"value": 1}))
+        return 0
+
+    fake_codex(monkeypatch, wrong_shape)
+    with pytest.raises(CheckError, match="keys"):
+        codex_runner("p", ANSWER_SCHEMA)
+
+    def timeout(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(CheckError, match="timed out"):
+        codex_runner("p", ANSWER_SCHEMA, timeout_s=5)
+
+
+def test_main_prints_counts_by_paper(data_v2, monkeypatch, capsys):
+    setup_questions(data_v2, paper_questions(5))
+    monkeypatch.setattr(check, "codex_runner", lambda prompt, schema, reasoning=None: found())
+    check.main(["--data", str(data_v2), "--workers", "2"])
+    out = capsys.readouterr().out
+    assert "PMC1: 5 passed, 0 failed, 0 errors" in out and "total: 5 passed" in out
