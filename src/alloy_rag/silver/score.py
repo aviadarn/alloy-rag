@@ -4,6 +4,10 @@ A candidate first goes through free rules (length, a table, not a review, no col
 alloy). Only a candidate that passes them is sent to a Claude Haiku rubric of five questions. The pass threshold of
 the rubric is not guessed: the same rubric is run on the 19 LitXBench gold papers, and a candidate passes when its
 total is at least the lowest gold total.
+
+A rerun never pays again for a finished paper. A paper is finished when its rules failed, or when a reply came back
+for it (any stop_reason, even a refusal, a cut-off reply or invalid JSON). Only a paper whose calls failed with a
+retryable error, so that no reply came, has a null stop_reason and is tried again on the next run.
 """
 
 import argparse
@@ -121,17 +125,23 @@ def _empty_result() -> dict:
         "model": MODEL,
         "stop_reason": None,
         "error": None,
+        "cost_estimated": False,
     }
 
 
 def score_paper(client, markdown: str) -> dict:
     """Ask the rubric model about one paper and return the flat result for scores.jsonl.
 
-    A ValidationError (the reply was not valid JSON) and a retryable API error are tried once more. If the last
-    attempt fails too, the result keeps the error, a null total and a null stop_reason, so a rerun asks again.
-    A refusal is kept as stop_reason "refusal" with no total. Any other API error, such as a bad key, is raised.
+    A reply that was received is final, so its real stop_reason is kept and it is never asked again. A refusal has
+    no total and no error. A reply without scores (for example one cut off at "max_tokens") has an error and no total.
+    A ValidationError (the reply was not valid JSON) is tried once more. If the second call raises it too, the result
+    is final with stop_reason "invalid_json". The SDK gives no usage when it raises that error, so each such call
+    is charged an estimate, to keep the budget honest: len(prompt) // 4 input tokens and MAX_TOKENS output tokens.
+    A retryable API error means no reply came, so stop_reason stays None and a rerun asks again.
+    Any other API error, such as a bad key, is raised.
     """
     result = _empty_result()
+    prompt = build_rubric_prompt(markdown)
     for _ in range(MAX_ATTEMPTS):
         try:
             response = client.messages.parse(
@@ -139,12 +149,19 @@ def score_paper(client, markdown: str) -> dict:
                 max_tokens=MAX_TOKENS,
                 output_config={"effort": "low"},
                 output_format=Rubric,
-                messages=[{"role": "user", "content": build_rubric_prompt(markdown)}],
+                messages=[{"role": "user", "content": prompt}],
             )
         except (ValidationError, anthropic.APIError) as error:
             if isinstance(error, anthropic.APIError) and not is_retryable(error):
                 raise
             result.update(stop_reason=None, error=describe_error(error))
+            if isinstance(error, ValidationError):
+                estimate = {"input_tokens": len(prompt) // 4, "output_tokens": MAX_TOKENS}
+                result["input_tokens"] += estimate["input_tokens"]
+                result["output_tokens"] += estimate["output_tokens"]
+                result["cost_usd"] += cost_usd(estimate, HAIKU_PRICES)
+                result["cost_estimated"] = True
+                result["stop_reason"] = "invalid_json"
             continue
         usage = usage_of(response)
         for key, n in usage.items():
@@ -155,9 +172,7 @@ def score_paper(client, markdown: str) -> dict:
         if response.stop_reason == "refusal":
             return {**result, "error": None}
         if response.parsed_output is None:
-            result["error"] = f"the reply held no scores (stop_reason {response.stop_reason})"
-            result["stop_reason"] = None
-            continue
+            return {**result, "error": f"the reply held no scores (stop_reason {response.stop_reason})"}
         scores = response.parsed_output.model_dump()
         return {**result, "scores": scores, "total": sum(scores.values()), "error": None}
     return result

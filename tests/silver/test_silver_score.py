@@ -4,10 +4,11 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from alloy_rag.data.compositions import composition_key
 from alloy_rag.data.gold import gold_paper_ids
-from alloy_rag.silver import collision
+from alloy_rag.silver import collision, score
 from alloy_rag.silver.ledger import HAIKU_PRICES, read_jsonl, silver_path
 from alloy_rag.silver.pool import POOL_FILE
 from alloy_rag.silver.score import (
@@ -195,7 +196,7 @@ def test_a_rerun_pays_for_nothing_already_scored(data_v2):
     assert client.messages.calls == []
 
 
-def test_a_line_with_an_error_and_no_stop_reason_is_tried_again(data_v2):
+def test_a_transport_error_twice_leaves_the_paper_open_for_a_rerun(data_v2):
     import anthropic
     import httpx
 
@@ -229,6 +230,39 @@ def test_a_refused_gold_paper_is_kept_and_not_asked_again(data_v2):
     run_scores(client, data_v2, budget_usd=10)
     first = read_jsonl(silver_path(data_v2, "scores.jsonl"))[0]
     assert first["stop_reason"] == "refusal" and first["total"] is None
+    again = FakeClient([])
+    run_scores(again, data_v2, budget_usd=10)
+    assert again.messages.calls == []
+
+
+def validation_error():
+    with pytest.raises(ValidationError) as caught:
+        Rubric.model_validate_json('{"makes_and_tests": 2')
+    return caught.value
+
+
+def test_a_cut_off_reply_is_final_and_asked_only_once(data_v2):
+    add_candidate(data_v2, "PMC300", LONG + TABLE)
+    cut = reply(None, stop_reason="max_tokens")
+    client = FakeClient(gold_replies() + [cut])
+    run_scores(client, data_v2, budget_usd=10)
+    assert len(client.messages.calls) == 20
+    line = read_jsonl(silver_path(data_v2, "scores.jsonl"))[-1]
+    assert line["stop_reason"] == "max_tokens" and line["total"] is None
+    assert line["error"] == "the reply held no scores (stop_reason max_tokens)"
+    again = FakeClient([])
+    run_scores(again, data_v2, budget_usd=10)
+    assert again.messages.calls == []
+
+
+def test_invalid_json_twice_is_final_and_charged_an_estimate(data_v2):
+    add_candidate(data_v2, "PMC300", LONG + TABLE)
+    client = FakeClient(gold_replies() + [validation_error(), validation_error()])
+    run_scores(client, data_v2, budget_usd=10)
+    line = read_jsonl(silver_path(data_v2, "scores.jsonl"))[-1]
+    assert line["stop_reason"] == "invalid_json" and line["total"] is None
+    assert line["cost_estimated"] is True and line["cost_usd"] > 0
+    assert line["output_tokens"] == 2 * score.MAX_TOKENS
     again = FakeClient([])
     run_scores(again, data_v2, budget_usd=10)
     assert again.messages.calls == []
