@@ -13,6 +13,8 @@ no paper text.
 | `<run>-errors.txt`, `errors-compare-hybrid-ctx.txt` | Failure types per run, and how questions moved between types (`errors`) |
 | `v2-sweep-dev.md`, `v2-sweep-dev-best.md` | The retrieval-only v2 sweeps on dev (`sweep`) |
 | `question-check-gpt-6.2-astra.csv` | GPT-6.2-Astra's verdict on 50 random questions |
+| `silver-calibration.md` | How well the silver extractor matches the LitXBench experts on the 19 gold papers (`silver.calibrate`): precision and recall, lenient and strict, the misses by field, and the failed papers. Numbers and paper ids only |
+| `test2-*.txt` | The same kinds of files as above, for the **silver** test2 split (`score --compare`, `--aa`, `--paired`). Every printout carries the silver note: test2 labels are LLM-written and checked blind, and are reported apart from the LitXBench numbers |
 
 The pre-registered comparisons are `paired-test-bm25-vs-test-hybrid.txt`,
 `paired-test-hybrid-vs-test-hybrid-ctx.txt`, `paired-test-hybrid-fixed-vs-test-hybrid.txt`, and, under its own

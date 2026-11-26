@@ -35,6 +35,7 @@ Words used below:
 | `data/cache/contexts/`, `data/cache/embeddings/` | Gitignored | The contexts are sentences about the paper text; the embeddings are a cache. Commands rebuild both. |
 | `runs/` | Gitignored | Full answer records. `inspect.html` in a run folder holds paper text. |
 | `results/` | Committed | Numbers, question ids and short notes copied from `runs/`. No paper text. |
+| `data/silver/` | Committed | Three text-free files of the silver pipeline (section 10). The rest of `data-v2` stays outside the repository. |
 
 ## 1. `data/ground_truth.csv` (committed)
 
@@ -533,3 +534,261 @@ with no API call. It writes:
 - `sweep.md`: one table in grid order, never sorted best-first. Copies are in `results/v2-sweep-dev*.md`.
 - `retrieved/<row>.jsonl`: one line per question with `qid`, `retrieved_chunk_ids` and `retrieved_scores`, as in
   `answers.jsonl`.
+
+## 10. Silver papers and the test2 split (data-v2)
+
+These files come from the silver pipeline (commands and rules in [README.md](README.md#silver-papers-and-the-test2-split)).
+`DATA` is `/Users/aviad/Documents/alloy-rag/data-v2`, a copy of the built `data/` folder that lives outside this
+repository. The labels of these files are **silver**: written by Claude Opus 5.5 and checked blind by GPT-6.2-Astra,
+not by experts. The examples below use invented ids and numbers in the right shape, and no text from any paper.
+
+| Path | In git? | Why |
+| --- | --- | --- |
+| `data/silver/silver_ground_truth.csv`, `data/silver/test2_questions.jsonl`, `data/silver/candidates.csv` | Committed | Text-free copies of the three files below that `promote` writes (section 10.1 to 10.3). |
+| `results/silver-calibration.md` | Committed | Numbers, paper ids and field names only. |
+| `DATA/questions.jsonl`, `DATA/papers/`, `DATA/distractors.csv`, `DATA/cache/` | Not committed | The corpus the test2 runs read. It holds paper text. |
+| `DATA/silver/` (everything else in this section) | Not committed | Record files, raw papers and model output about paper text. |
+
+Every record file of `DATA/silver/` is JSON Lines. A step appends one line per finished paper (or question), and a
+later line of the same paper replaces the earlier one. A cut-off last line is dropped with a warning.
+
+### 10.1 `data/silver/silver_ground_truth.csv` (committed)
+
+The ground truth of the promoted papers, written by `promote`. It has the same columns as `ground_truth.csv`
+(section 1), one row per measurement, but text-free: every event description in `process_events_json` is empty, and
+`source` follows the rule of section 10.2. It exists so that anyone can check the test2 labels from git.
+Rebuilding it needs the paid steps again.
+
+```json
+{"paper_id": "PMC1234567", "material_id": "PMC1234567#m0", "material_name": "", "process": "workpiece->heat_treatment",
+ "composition": "CoCrFeNiMo0.2", "composition_key": "Co0.238Cr0.238Fe0.238Mo0.048Ni0.238",
+ "process_events_json": "[{\"kind\": \"Annealing\", \"temperature\": \"700\", \"temperature_unit\": \"degree_Celsius\", \"duration\": \"72\", \"duration_unit\": \"hour\", \"description\": \"\"}]",
+ "level": "material", "config_name": "", "property": "yield_strength_tension", "value_raw": "400", "value_num": "400",
+ "qualifier": "APPROXIMATE", "unit": "megapascal", "source_type": "table", "source": "Table 2",
+ "test_temperature": "23", "test_temperature_unit": "degree_Celsius", "statistic": "", "measurement_group": ""}
+```
+
+### 10.2 `data/silver/test2_questions.jsonl` (committed)
+
+Every checked question of every paper that reached the check, written by `promote`. It has the fields of section 4,
+plus these:
+
+| Field | Type | Meaning | Why it is this way |
+| --- | --- | --- | --- |
+| `split` | string | Always `test2`. | `run_slice --split test2` picks these questions, and treats the split like `test`. |
+| `labels` | string | Always `silver`. | The scorer and every printout use it to keep silver apart. The old questions have no `labels` field, and count as `litxbench`. |
+| `check` | object or null | The blind check of GPT-6.2-Astra: `value`, `unit`, `not_found`, `passed`, `reason`. | `passed` is the check verdict. GPT's `where` is left out, because it often quotes the paper. |
+| `kept` | bool | `true` when the question is in `DATA/questions.jsonl`. | A question can pass while its paper fails, and then it is not kept. |
+
+Only a question with a finished check is in the file. `source` is text-free: a table or figure keeps only its leading
+pointer (`Table 2 shows ...` becomes `Table 2`), a section is kept only when it is a heading of the paper itself, and
+anything else is the word `quote`, with `source_type` set to `quote` too. Before it writes, `promote` stops with an
+error when a committed field holds 8 words in a row from its paper.
+
+```json
+{"qid": "q0322", "paper_id": "PMC1234567", "material_id": "PMC1234567#m0", "question": "<question, not shown>",
+ "property": "yield_strength_tension", "gold_value": 400.0, "gold_unit": "megapascal", "qualifier": "APPROXIMATE",
+ "sibling_values": [], "source": "Table 2", "source_type": "table", "figure_only": false, "answerable": true,
+ "split": "test2", "labels": "silver", "composition": "CoCrFeNiMo0.2", "composition_formula": "CoCrFeNiMo0.2",
+ "alloy_name_source": "exact", "process_text": "<process, not shown>", "conditions": "tested at 23 °C",
+ "wording": "llm", "wording_note": "", "unanswerable_kind": "", "distractor_alloy_mentions": 0,
+ "check": {"value": 0.4, "unit": "gigapascal", "not_found": false, "passed": true, "reason": "matches the gold value"},
+ "kept": true}
+```
+
+GPT answered 0.4 GPa, which is 400 MPa after conversion, so the question passes.
+
+### 10.3 `data/silver/candidates.csv` (committed)
+
+One row per pool candidate, written by `promote` to `DATA/silver/candidates.csv` and copied to git. No paper text.
+
+| Column | Meaning | Why it is this way |
+| --- | --- | --- |
+| `pmcid`, `doi`, `title`, `year`, `journal`, `license`, `n_words` | The metadata of the pool line. | The same columns as `distractors.csv`, so a reader can find the paper. |
+| `rubric_total` | The Haiku total, 0 to 10, or empty. | It shows how close a dropped paper was to the threshold. |
+| `removed_estimate` | For a paper skipped before extraction: the estimate of the distractors it would remove. For a paper that reached the cost rule: the distractors still in the corpus that it removes or would remove. Empty for any other paper. | It explains `dropped_collision_cost`. |
+| `n_questions`, `n_kept` | The paper's test2 questions, and how many are in `DATA/questions.jsonl`. | `n_kept` is 0 unless the paper is promoted. |
+| `status`, `reason` | The status of section 10.4 and the reason in a short sentence. | Each paper stops at the first step that fails. |
+
+```csv
+pmcid,doi,title,year,journal,license,n_words,rubric_total,removed_estimate,n_questions,n_kept,status,reason
+PMC1234567,10.0000/example.1,<title>,2025,<journal>,CC BY,7400,9,1,24,21,promoted,21 of 24 questions kept it removes 1 distractor
+PMC7654321,10.0000/example.2,<title>,2024,<journal>,CC BY,6100,5,,,0,dropped_quality,rubric total 5 is under the gold threshold 7
+```
+
+### 10.4 The statuses
+
+`pending` means that a step will try the paper again, or that it has not run yet: an extract `api_error`, a rubric
+reply not yet received, a pool `fetch_error`, or an unfinished check. These are the final statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `dropped_quality` | Not fetched, a free rule failed, or the rubric total is under the gold threshold. |
+| `dropped_extract` | The extraction ended without a valid submit (`turn_limit`, `refusal`, `max_tokens`, `empty_reply`). |
+| `dropped_check` | Fewer than 5 answerable questions, or the paper failed the check (under 80 % passed, or fewer than 5 answerable ones passed). |
+| `dropped_collision` | It studies a LitXBench gold alloy or the alloy of an earlier promoted paper, or one of them studies its alloy (5 or more mentions). |
+| `dropped_collision_cost` | It would remove more than 5 distractors, or the removals would pass 30 in total. |
+| `not_needed` | It passed everything, but the target of 20 promoted papers was already reached. |
+| `promoted` | Its paper is in `DATA/papers/gold/` and its kept questions are in `DATA/questions.jsonl`. |
+
+### 10.5 `DATA/papers/`, `DATA/distractors.csv` and `DATA/questions.jsonl` (not committed)
+
+Only `promote` writes these (never run `build-data` on `DATA`). It builds them again, from `data/` and the record
+files, each time it runs.
+- `papers/gold/` holds the 19 gold papers and the promoted papers, and `papers/distractors/` the distractors that no
+  promoted paper removed.
+- `distractors.csv` has the base rows. A removed row gets the status `dropped_collision`, and its `gold_mentions_max`
+  becomes the larger of its old value and the mentions of the new alloy. Worked example: old 2 and new 6 give 6; old 9
+  and new 5 keep 9.
+- `questions.jsonl` holds the 321 old lines byte for byte, then the kept test2 questions sorted by qid. The old lines
+  keep their `distractor_alloy_mentions`, counted over the old 150 distractors. The test2 lines count the final
+  distractor set (up to 30 fewer). A test2 line has the fields of section 10.2 without `check` and `kept`.
+
+### 10.6 `DATA/silver/pool.jsonl` and `candidates/<pmcid>.md` (step 0)
+
+One line per pool paper. `candidates/<pmcid>.md` is the paper as markdown, in the same text format as the gold
+papers (section 3).
+
+| Field | Meaning |
+| --- | --- |
+| `pmcid`, `doi`, `title`, `year`, `journal`, `license` | The metadata of the candidate. |
+| `origin` | Where the candidate came from: `distractors_not_needed`, or a refreshed search. |
+| `status` | `fetched`, `no_fulltext`, `fetch_error`, `duplicate`, `gold_doi` or `correction`. Only `fetch_error` is tried again. |
+| `n_words`, `error` | The words of the markdown (0 when not fetched), and the short error text of a `fetch_error`. |
+
+```json
+{"pmcid": "PMC1234567", "doi": "10.0000/example.1", "title": "<title>", "year": 2025, "journal": "<journal>",
+ "license": "CC BY", "origin": "distractors_not_needed", "status": "fetched", "n_words": 7400, "error": ""}
+```
+
+### 10.7 `DATA/silver/scores.jsonl` and `cost_score.json` (step 1)
+
+One line per paper, the 19 gold papers included.
+
+| Field | Meaning | Why it is this way |
+| --- | --- | --- |
+| `paper_id`, `kind` | The paper, and `gold` or `candidate`. | The gold lines give the threshold. |
+| `n_words`, `n_tables` | Measured by the free rules. | - |
+| `rule` | The first free rule that failed (`too short: 900 words`, `no table`, `review title: ...`, `studies a gold or silver alloy: ...`), or `null`. | A paper with a rule failure was never sent to the model, so it cost nothing. |
+| `scores`, `total` | The five criteria (0 to 2 each) and their sum, or `null`. | The model gives the five scores; the sum is made in code. |
+| `stop_reason` | The reply's stop reason, `invalid_json`, or `null` when no reply came. | A reply that was received is final. `null` is the only value that is tried again. |
+| `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `cost_usd`, `model` | The usage and price of the paper. | The budget counts the sum of `cost_usd`. |
+| `cost_estimated`, `error` | `true` when the cost is an estimate (an unreadable reply has no usage), and the error text. | Keeps the budget honest. |
+
+```json
+{"paper_id": "PMC1234567", "kind": "candidate", "n_words": 7400, "n_tables": 3, "rule": null,
+ "scores": {"makes_and_tests": 2, "hea_domain": 2, "numeric_values": 2, "processing_detail": 1, "values_in_text": 2},
+ "total": 9, "input_tokens": 11000, "output_tokens": 40, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+ "cost_usd": 0.01, "model": "claude-haiku-5-5", "stop_reason": "end_turn", "error": null, "cost_estimated": false}
+```
+
+`cost_score.json` holds `this_run_usd`, `total_usd` and `budget_usd`. The other steps write the same three fields to
+`cost_extract_gold.json`, `cost_extract_candidate.json` and (in a different shape) `cost_questions.json`.
+
+### 10.8 `DATA/silver/extract.jsonl` and `annotations/<paper_id>.json` (step 2)
+
+One line per extraction, with `kind` `gold` or `candidate`. A later line of the same paper replaces an earlier one.
+
+| Field | Meaning | Why it is this way |
+| --- | --- | --- |
+| `paper_id`, `kind` | The paper, and its kind. | The gold lines are the calibration. |
+| `ok`, `stop` | `true` only after a valid `submit`. `stop` is `submitted`, `turn_limit`, `refusal`, `max_tokens`, `empty_reply`, `api_error` or `skipped_collision_cost`. | `api_error` got no reply and is tried again. Every other stop is final. |
+| `n_turns`, `n_validations`, `n_submits` | Replies received, `validate` calls that ran (at most 6), and `submit` calls. | They show how hard the paper was. |
+| `validator_errors` | One list per failed check, each cut to 20 errors of 300 characters. | The model itself always gets every error, uncut. |
+| `counts` | Materials, measurements and process events of the submitted annotation, or `null`. | - |
+| the four token counts, `cost_usd`, `model`, `error` | The usage, the price of all turns, and why it failed. | The budget counts `cost_usd` of every line, retried ones included. |
+
+A paper skipped before extraction has a short free line: `paper_id`, `kind`, `ok` false, `stop`
+`skipped_collision_cost`, `cost_usd` 0 and `removed_estimate`.
+
+```json
+{"paper_id": "PMC1234567", "kind": "candidate", "model": "claude-opus-5-5", "ok": true, "stop": "submitted",
+ "n_turns": 4, "n_validations": 2, "n_submits": 1, "validator_errors": [["materials[2].measurements[0].unit: <error>"]],
+ "counts": {"materials": 6, "measurements": 31, "events": 14}, "input_tokens": 900, "output_tokens": 15000,
+ "cache_creation_input_tokens": 14000, "cache_read_input_tokens": 50000, "cost_usd": 0.5, "error": null}
+```
+
+`annotations/<paper_id>.json` is the submitted annotation, the small JSON format of `silver/schema.py`. It holds
+`materials`; each material is one processing state of one composition, with its `process` events in order and its
+`measurements`. Every field is always written, with `null` where the paper gives no value. The source and the event
+description hold text of the paper, so the file is not committed. Units are names joined by `*`, `/` and spaces with
+at most one short power, such as `gram / centimeter ** 3`.
+
+```json
+{"materials": [{"name": "as_extruded", "composition": "CoCrFeNiMo0.2", "allow_unbalanced_composition": false,
+  "process": [{"kind": "HotExtrusion", "temperature": 1200, "temperature_unit": "degC", "duration": 1,
+               "duration_unit": "hour", "description": "<note, not shown>"}],
+  "measurements": [{"property": "yield_strength_tension", "value": 400, "qualifier": "APPROXIMATE", "unit": "MPa",
+                    "test_temperature": 23, "test_temperature_unit": "degC", "statistic": null, "percentile": null,
+                    "measurement_group": null, "source": "Table 2"}]}]}
+```
+
+### 10.9 `DATA/silver/calibration.json` and `results/silver-calibration.md` (step 2)
+
+`calibrate` writes both from the gold lines of `extract.jsonl`. The markdown is committed: numbers, paper ids and field
+names only. The JSON holds the same numbers, and `extract --candidates` reads it.
+
+| Field | Meaning | Why it is this way |
+| --- | --- | --- |
+| `precision`, `recall` | Totals of the lenient match, over all papers. | The lenient precision decides the stop rule (see README.md). |
+| `precision_strict`, `recall_strict` | The same with the strict match. | The report shows both, so the effect of the leniency is visible. |
+| `n_extracted`, `n_expert`, `matched_extracted`, `matched_expert` (and the same with `_strict`) | The counts behind the shares. | A share is written with its counts. |
+| `miss_reasons` (and `miss_reasons_strict`) | Extracted rows that match nothing, by reason: `composition`, `property`, or the differing fields such as `value+process`. | It says which field the misses come from. |
+| `passed`, `precision_stop`, `n_incomplete` | `passed` is true only when `n_incomplete` is 0 and the lenient precision is at least `precision_stop` (0.80). | A gold run cut short cannot pass. |
+| `failures`, `papers`, `cost_usd`, `n_papers` | The failed gold papers with their stop, the numbers of each paper, the cost of all gold lines, and 19. | - |
+
+```jsonc
+{"precision": "<share, 0 to 1>", "recall": "<share>", "precision_strict": "<share>", "recall_strict": "<share>",
+ "passed": "<true or false>", "precision_stop": 0.8, "n_incomplete": 0,
+ "miss_reasons": {"value": "<count>", "value+process": "<count>"}, "failures": [{"paper_id": "<id>", "stop": "refusal"}],
+ "cost_usd": "<dollars>", "n_papers": 19, "papers": {"<paper_id>": {"ok": true, "stop": "submitted", "cost_usd": "<dollars>"}}}
+```
+
+### 10.10 `DATA/silver/qids.jsonl`, `wording_progress.jsonl`, `questions.jsonl` and the drop files (step 3)
+
+- `qids.jsonl`: one line per question, `{"paper_id", "question", "qid"}`. The key is the paper id and the template
+  question (the plain text before any model words it), and a key keeps its qid for ever. This is why a question never
+  changes its number when a new paper is added. The first silver qid is `q0322`.
+- `wording_progress.jsonl`: one line per worded question: `qid`, `template`, `question` (the model's wording), `wording`
+  (`llm` or `template_fallback`), `wording_note` and `usage` (`calls`, `failed_calls`, `input_tokens`, `output_tokens`).
+  A rerun reuses a saved wording, so a question is paid for once.
+- `questions.jsonl`: the test2 questions of every candidate with an ok extraction, sorted by qid, with the fields of
+  section 10.2 without `check` and `kept`. `promote` reads it.
+- `questions_build_dropped.csv`: rows that could not become a fair question (`ambiguous` or `no_process`), with the
+  columns of `questions_dropped.csv` in section 4. Its `row_id` counts within one paper.
+
+```json
+{"paper_id": "PMC1234567", "question": "<template question, not shown>", "qid": "q0322"}
+```
+
+### 10.11 `DATA/silver/check.jsonl` and `questions_dropped.csv` (steps 4 and 5)
+
+`check.jsonl` has one line per asked question. A line with an `error` is not a failed question: it is asked again.
+
+| Field | Meaning | Why it is this way |
+| --- | --- | --- |
+| `qid`, `paper_id`, `answerable`, `gold_value`, `gold_unit`, `qualifier` | The question, copied from `questions.jsonl`. | The verdict can be recomputed from this line. |
+| `value`, `unit`, `not_found`, `where` | GPT's answer. | GPT never sees the gold value. |
+| `passed`, `reason` | The verdict of the project's scorer, and a short reason, such as `matches the gold value`. `passed` is `null` when `error` is set. | `null` means "not decided". |
+| `seconds`, `error` | The time of the call, and the Codex error text or `null`. | - |
+
+```json
+{"qid": "q0322", "paper_id": "PMC1234567", "answerable": true, "gold_value": 400.0, "gold_unit": "megapascal",
+ "qualifier": "APPROXIMATE", "value": 0.4, "unit": "gigapascal", "not_found": false, "where": "<place, not shown>",
+ "passed": true, "reason": "matches the gold value", "seconds": 410.2, "error": null}
+```
+
+`questions_dropped.csv` has one row per question of a paper that reached the check and was not kept: `qid`, `paper_id`,
+`reason`, `gpt_value`, `gpt_unit`. A failed question has the reason of its check. A passing question of a failed paper has
+the reason of the paper.
+
+### 10.12 `DATA/silver/promoted.json` (step 5)
+
+`{"target", "promoted", "removed_total"}`. `promoted` lists each promoted paper in extraction order with its `paper_id`,
+its `alloys` (the composition keys of its kept questions) and `removed` (each removed distractor with the mentions of
+the alloy it studies). The score step reads it, so that a new silver alloy counts as taken.
+
+```json
+{"target": 20, "removed_total": 1,
+ "promoted": [{"paper_id": "PMC1234567", "alloys": ["Co0.238Cr0.238Fe0.238Mo0.048Ni0.238"], "removed": {"PMC7000001": 6}}]}
+```

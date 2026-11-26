@@ -201,6 +201,204 @@ Counts with seed 0 (321 questions, all worded by the LLM, about $1.15 in total f
   9 for 14, 11 for 46. The most mentioned alloys are CrCoNi, AlCoCrFeNi2.1 and Inconel 718 (11 papers each), then
   HfNbTaTiZr and Q235 steel (9 each).
 
+## Silver papers and the test2 split
+
+With 13 test papers, the intervals are wide. LitXBench has no more alloy papers, so this pipeline makes new gold
+papers. Their ground truth is written by Claude Opus 5.5 and checked blind by GPT-6.2-Astra, not by experts. Such
+labels are called **silver**. The questions on the new papers form a third split, `test2`, and **every test2
+number is silver**: it is reported apart from the LitXBench numbers, and every score printout carries a note that
+says so.
+
+The pipeline has five steps, one command each, and a step 0 that fetches the papers. Run every command from the
+repository root. `BASE` stands for the built `data/` folder (`/Users/aviad/Documents/alloy-rag/data`, with its
+papers), which is never changed. `DATA` stands for `/Users/aviad/Documents/alloy-rag/data-v2`, a folder outside this
+repository. Make it once, as a copy of `BASE`: `cp -Rp BASE DATA`.
+Each step writes its own files under `DATA/silver/`, appends one JSON line per finished paper, and skips the
+finished papers when it runs again.
+
+**The resume rule of every paid step.** A reply that was received is final, and it is never paid for again. Only a
+call that got no reply (a retryable API error, a dropped connection) is tried again on a rerun. A reply that cannot
+be read is tried once more, then kept as final. Every paid step needs `--budget-usd`, stops before the next item
+once the cost recorded in its own file has reached it, and prints its cost.
+
+### Step 0: the pool (free)
+
+```
+uv run python -m alloy_rag.silver.pool --data DATA
+```
+
+The pool is the 263 papers that `build-data` did not need (the `not_needed` rows of `distractors.csv`). Each one is
+fetched from Europe PMC and saved as markdown. A paper that is a duplicate, a gold paper or a correction is
+not fetched. Add `--refresh-search` (and `--max-results 600`) to add papers from a new search when the pool is
+used up.
+
+### Step 1: `score`, the quality of a candidate (Claude Haiku 5.5)
+
+```
+uv run python -m alloy_rag.silver.score --data DATA --budget-usd 5 [--limit N]
+```
+
+Free rules come first, in this order: at least 1,500 words; at least one table; a title with no review word
+("review", "overview", "perspective" and so on); and no gold or silver alloy that the paper writes 5 or more
+times. A paper that fails a rule costs nothing. The others get a rubric of 5 criteria, 0 to 2 each (the authors make
+and test alloys; the alloys are high-entropy; numeric values for named alloys; processing with temperatures and
+times; values in tables or text). The same rubric runs on the 19 gold papers, and **the threshold is the lowest gold
+total**. Worked example: with gold totals from 7 to 10, a candidate with 7 passes and one with 6 does not.
+
+### Step 2: `extract`, the ground truth (Claude Opus 5.5)
+
+```
+uv run python -m alloy_rag.silver.extract --data DATA --gold --budget-usd 35
+uv run python -m alloy_rag.silver.calibrate --data DATA --out results/silver-calibration.md
+uv run python -m alloy_rag.silver.extract --data DATA --candidates --dry-run
+uv run python -m alloy_rag.silver.extract --data DATA --candidates --max-new 30 --budget-usd 60
+```
+
+The model reads one whole paper and writes its measurements in a small JSON format (`silver/schema.py`). It has two
+tools, `validate` and `submit`, which run our own checks and send back every error with the path of the wrong
+field. It may call `validate` 6 times and has 12 turns. Opus 5.5 runs with adaptive thinking at effort `medium`.
+Each request streams, with `max_tokens` 32000, because one turn holds the thinking and the whole annotation. A
+cut-off reply is paid for and final. A unit is written as names joined by `*`, `/` and spaces, with at most one
+short power (`** 3`, `** -1`) and no leading number or superscript, so `gram / centimeter ** 3` is accepted and
+`1/s` is not. The prompt holds two worked examples from LitXBench's own annotations. They are the first two of `e21030288`,
+`e21050448` and `s41598_017_16509_9` (papers where the experts gave every question row a source), and a gold paper
+is never its own example: for `e21030288`, the examples are the other two.
+
+**Calibration comes first and decides whether candidates may run.** The extractor runs on the 19 gold papers, and
+its rows are compared with the experts' rows (only rows that can become questions: one exact or approximate value
+for a whole material). Two rows match when the paper, the composition, the property and the value (the scorer's
+tolerance, after unit conversion) agree, and so do the test temperature, the process and the statistic. Precision
+is the share of extracted rows that match an expert row, and recall the share of expert rows that are found.
+Worked example: the experts have 20 rows, the extractor writes 18, and 16 match. Precision is 16/18 = 0.89 and
+recall is 16/20 = 0.80. Low recall only means fewer questions. A wrong label (low precision) is the real problem.
+
+The report gives two ways to match the three last fields, and both are in `results/silver-calibration.md`:
+- **Lenient** decides the stop rule. An empty test temperature matches only 23 °C (296.15 K, within 0.5 K), so
+  25 °C against empty is a miss. An empty event temperature or duration on either side matches, but two given
+  temperatures must agree within 1 K and two given durations within 1 %, so 72 h against 24 h is a miss and 72 h
+  against no duration matches. An empty statistic on either side matches, but "upper" against "lower" is a miss.
+  Sample preparation steps (`ElectricalDischargeMachining`, `Grinding`, `Polishing`, `Etching`, `AquaRegia`,
+  `SandBlasting`, `Degreased`, `UltrasonicBath`, `AirDrying`), `Cut` and a first `Mixing` step are left out of the
+  process.
+- **Strict** is the literal rule: an empty field matches only an empty field, and only `Cut` and a first `Mixing`
+  are left out.
+
+Why lenient decides: the experts often left these fields empty (53 of the 311 question rows have no test
+temperature), and a missing field is not a wrong label. A free simulation with the experts' own labels, plus 23 °C
+where the test temperature was empty, gave a lenient precision of 1.00 and a strict one of 0.52.
+
+**The stop rule.** If the lenient precision is under 0.80, `calibrate` says `STOP`, and `extract --candidates`
+refuses to run. It also says `STOP: calibration incomplete` when a gold paper has no finished extraction (not run,
+annotation missing, or an API error), so a run cut short after 2 papers cannot pass even with a precision of 1.0.
+
+**The order of candidates.** Candidates that passed step 1 are extracted in order of the fewest distractors they
+would remove, then the higher rubric total. A candidate that would remove more than 5 distractors is skipped
+without a call (`dropped_collision_cost`). Worked example: a candidate on AlCoCrFeNi would remove 19 of the 150
+distractors, so it is skipped, and one on an alloy that no distractor studies removes none and goes first.
+`--dry-run` prints this plan and an estimated cost (the mean gold cost times the planned papers) and calls nothing.
+
+### Step 3: `questions`, with stable ids (Claude Opus 5.5 for the wording)
+
+```
+uv run python -m alloy_rag.silver.questions --data DATA --llm --budget-usd 5 [--limit N] [--seed 0]
+```
+
+The question builder is the one of the LitXBench questions, fed with the silver rows. The questions of each paper
+are built from that paper's rows alone, so adding a paper never changes the questions of another. The qids
+continue after `q0321` and are kept in a registry (`silver/qids.jsonl`), so a question keeps its qid for ever.
+Worked example: round one gives paper A the ids `q0322` to `q0330`. Round two adds paper B, which starts at `q0331`,
+and no question of A moves. A paper with fewer than 5 answerable questions is not worded and not checked. Without
+`--llm` the questions keep their template wording, and a paper that cannot make all its unanswerable questions just
+gets fewer of them.
+
+### Step 4: `check`, the blind check (GPT-6.2-Astra, no API bill)
+
+```
+uv run python -m alloy_rag.silver.check --data DATA --workers 5 [--limit N] [--reasoning xhigh]
+```
+
+The default reasoning is `max`; use `xhigh` if Codex rejects `max`.
+
+GPT-6.2-Astra runs through the Codex CLI (`codex exec`), read-only and ephemeral, in a fresh empty folder for each
+question, 5 in parallel. It gets the paper, the question and the value rules, **never the gold value**, and answers
+with a value and a unit or with "not found". The project's own scorer then decides: an answerable question passes
+when the answer, converted to the gold unit, is within the tolerance of the gold value, and an unanswerable one
+passes when GPT says "not found". Worked example: the gold value is 400 MPa and GPT answers 0.4 GPa, so it passes.
+
+This check alone decides what is kept. No RAG row and no agent row takes part. The sandbox blocks writes, not reads,
+so the prompt also forbids running commands and reading files. That is a soft guard, and it is a risk. A Codex
+failure (a timeout, a missing answer) is an error line, never a failed question, and the question is asked again on
+the next run. Run the same command until it reports 0 errors.
+
+### Step 5: `promote`, the new corpus (free)
+
+```
+uv run python -m alloy_rag.silver.promote --data DATA --base BASE --target 20
+```
+
+A **paper passes** when at least 80 % of its questions pass and at least 5 of the passing ones are answerable. Only
+its passing questions are kept. Worked examples: 5 answerable questions pass and 1 unanswerable fails, so 5 of 6
+(83 %) pass; 8 of 10 passes, 7 of 10 fails; all 5 questions pass but only 4 are answerable, so the paper fails.
+
+A passing paper then meets the collision rules, one at a time. It is dropped if it studies a LitXBench gold alloy or
+the alloy of a paper promoted before it (or one of them studies its alloy), with "studies" meaning 5 or more
+mentions. A paper's alloys are only the compositions of its kept questions. It is also dropped if it would remove
+more than 5 distractors that are still in the corpus, or if all removals would pass 30 (20 % of the 150). The corpus
+is not refilled. Once 20 papers are promoted (the target), every later paper that passes is `not_needed`.
+
+Every candidate ends with one status in `silver/candidates.csv`:
+- `pending`: a step will try it again (an extract `api_error`, a rubric reply not yet received, a pool
+  `fetch_error`, an unfinished check), or it has not run yet.
+- final: `dropped_quality`, `dropped_extract`, `dropped_check`, `dropped_collision`, `dropped_collision_cost`,
+  `not_needed` and `promoted`.
+
+**Never run `build-data` on data-v2. `promote` is its only writer.** Every run builds the files again from the
+untouched `data/` folder and the record files, so a second run with the same inputs writes nothing. It writes
+`papers/gold/` (the 19 gold papers and the promoted ones), `papers/distractors/`, `distractors.csv` (a removed row
+gets the status `dropped_collision`), `questions.jsonl`, `silver_ground_truth.csv` and `test2_questions.jsonl`.
+**The 321 old lines of `data-v2/questions.jsonl` are copied byte for byte**, so their `distractor_alloy_mentions`
+still count the old 150 distractors. The test2 lines count the final distractor set (up to 30 fewer).
+
+**What may be committed.** `silver_ground_truth.csv`, `test2_questions.jsonl` and `candidates.csv` are copied to
+`data/silver/` and committed, so they hold no paper text:
+- A table or figure source keeps only its leading pointer (`Table 2 shows ...` becomes `Table 2`). A section source
+  stays only when it is a heading of the paper itself. Any other source becomes `quote`.
+- Event descriptions are emptied, and GPT's `where` is left out.
+- Before it writes anything, `promote` stops with an error if a committed field holds 8 words in a row from its
+  paper. Worked example: a measurement group that reads "ingots were flipped and remelted five times to" copies 8
+  words, so nothing is written until a person looks at it.
+- `test2_questions.jsonl` holds only the checked questions, each with its check verdict and a `kept` flag.
+
+`data-v2/questions.jsonl`, `papers/` and `silver/` hold paper text and raw model output and are never committed.
+
+### After promote: contexts, then the test2 runs
+
+```
+uv run python -m alloy_rag.contextualize --data DATA
+uv run python -m alloy_rag.run_slice --data DATA --split test2 --k 10 --retriever hybrid --contexts <file> --llm --run-id test2-hybrid-ctx
+```
+
+The new corpus has a new hash, so `contextualize` writes a new contexts file. Do not run `promote` again after it.
+The test2 runs are pre-registered in [analysis/PREREGISTRATION-test2.md](../analysis/PREREGISTRATION-test2.md), and
+a v2 run on test2 needs `--prereg` with that file. `score` and `errors` take `--data DATA` and print the silver note.
+
+### Budgets and stop points
+
+Expected costs, from the step budgets (not results): the rubric on all papers about $1 to $3, the calibration
+extraction about $20 to $30, the extraction of 30 to 40 candidates about $30 to $60, the question wording a few
+dollars, and the contexts under $0.50. The check has no API bill. Three decisions are left to a person: after the
+calibration report (go or no go), before the candidate extraction (its budget), and before the answer runs on test2.
+
+### Risks
+
+- **The extractor may have seen LitXBench** (published in April 2026), so the calibration may overstate its precision
+  on new papers.
+- **test2 is probably easier than the LitXBench test.** The blind check keeps only questions that a strong reader
+  can answer from the whole paper.
+- **Two models can agree on the same wrong value.** The blind check lowers this risk and does not remove it.
+- **The check's read guard is soft** (see step 4).
+- **The removal of up to 30 distractors makes search slightly easier** than in the LitXBench corpus.
+
 ## Running the evaluation
 
 Run a slice, then score it. `errors` and `inspect` read a scored run and explain its failures. The agent row is
@@ -235,7 +433,7 @@ answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gi
 | `--run-id NAME` | The run folder name. The default is the date and time. |
 | `--cache-dir DIR` | Where the dense retrievers keep the chunk embeddings. The default is `data/cache/embeddings`. |
 
-Other options are `--split` (`dev` or `test`), `--k` (chunks per question, 10 by default), `--device` (where the
+Other options are `--split` (`dev`, `test` or `test2`), `--k` (chunks per question, 10 by default), `--device` (where the
 models run, `cpu` by default) and `--runs-dir`.
 
 - **Resume.** Each answer is saved as soon as it is done. If a run stops, run the same command again, and it only does
