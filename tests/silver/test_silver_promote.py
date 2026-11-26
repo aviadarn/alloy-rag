@@ -774,6 +774,21 @@ def test_a_copied_measurement_group_stops_promote_before_any_write(promote_world
         assert not (data_v2 / name).exists()
 
 
+def test_a_copied_property_name_stops_promote(promote_world):
+    data_v2, base = promote_world
+    # A property name is free text when no known name fits. Its words, split at the underscores, are 8 words of QUOTE.
+    copied = "the_yield_strength_of_the_alloy_reached_1250"
+    copy_into_annotation(data_v2, "PMC900", "property", copied)
+    with pytest.raises(CopiedTextError, match=r"row 2 \(PMC900#m0, the_yield_strength.*property holds 8 words"):
+        promote(data_v2, base)
+
+    copy_into_annotation(data_v2, "PMC900", "property", "yield_strength_compression")
+    q = silver_questions(data_v2, "PMC901")[0]
+    rewrite_questions(data_v2, lambda record: record | {"property": copied} if record["qid"] == q["qid"] else record)
+    with pytest.raises(CopiedTextError, match=rf"{q['qid']} \(PMC901\): property holds 8 words"):
+        promote(data_v2, base)
+
+
 def test_a_copied_check_unit_stops_promote(promote_world):
     data_v2, base = promote_world
     q = silver_questions(data_v2, "PMC900")[0]

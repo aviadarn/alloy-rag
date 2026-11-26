@@ -419,6 +419,44 @@ def test_a_closed_book_run_with_no_dev_headline_rows_says_so_instead_of_staying_
     assert closed_book_warning({"closed_book": False, "by_split": {}}) is None
 
 
+def test_the_closed_book_gate_of_a_test2_run_reads_the_test2_headline_rows():
+    # The test2 pre-registration names the closed-book row as a gate, so a test2 run is gated on its own rows,
+    # with the same threshold.
+    def test2_summary(by_split: dict) -> dict:
+        return {"closed_book": True, "split": "test2", "by_split": by_split}
+
+    assert closed_book_warning(test2_summary({"test2": {"accuracy": 0.15}})) is None
+    assert closed_book_warning(test2_summary({"test2": {"accuracy": 0.2}})) == (
+        "closed-book accuracy 20.0% > 15% on test2: check memorization before trusting retrieval rows"
+    )
+    assert (
+        closed_book_warning(test2_summary({"test2": {"accuracy": None}})) == "closed-book gate: no test2 headline rows"
+    )
+    assert closed_book_warning(test2_summary({})) == "closed-book gate: no test2 headline rows"
+    # Only the test2 rows count: dev rows in a test2 summary are not read.
+    assert closed_book_warning(test2_summary({"dev": {"accuracy": 0.9}, "test2": {"accuracy": 0.1}})) is None
+    # Dev and test runs are gated as before, on the dev rows only.
+    assert closed_book_warning({"closed_book": True, "split": "dev", "by_split": {"dev": {"accuracy": 0.2}}}) == (
+        "closed-book accuracy 20.0% > 15%: check memorization before trusting retrieval rows"
+    )
+    test_run = {"closed_book": True, "split": "test", "by_split": {"test": {"accuracy": 0.9}}}
+    assert closed_book_warning(test_run) == "closed-book gate: no dev headline rows"
+    assert closed_book_warning({"closed_book": False, "split": "test2", "by_split": {}}) is None
+
+
+def test_a_closed_book_test2_run_above_15_percent_prints_the_warning(data_dir, capsys):
+    path = data_dir / "questions.jsonl"
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    path.write_text("".join(json.dumps(r | {"split": "test2"}) + "\n" for r in records), encoding="utf-8")
+    lines = [answer("q1", [], 350.0, "HV"), answer("q2", [], 1.0, "MPa"), answer("q3", [], not_found=True)]
+    run_dir = make_run(data_dir, "closed-test2", 0, lines, split="test2")
+    score(run_dir, data_dir)
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    warning = "closed-book accuracy 50.0% > 15% on test2: check memorization before trusting retrieval rows"
+    assert summary["warnings"] == [warning]
+    assert warning in capsys.readouterr().out
+
+
 def test_a_run_with_retriever_none_is_closed_book_even_with_k_above_zero(data_dir, capsys):
     lines = [answer("q1", [], 350.0, "HV"), answer("q2", [], 1.0, "MPa"), answer("q3", [], not_found=True)]
     run_dir = make_run(data_dir, "none-k10", 10, lines, retriever="none")

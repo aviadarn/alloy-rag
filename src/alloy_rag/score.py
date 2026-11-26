@@ -254,15 +254,25 @@ def closed_book_warning(summary: dict) -> str | None:
     """D12: the warning for a closed-book run that is right on more than 15 % of the answerable dev questions.
 
     With no dev headline rows there is nothing to check, and the gate says so rather than staying silent.
+    A run on a silver split (SILVER_SPLITS, such as test2) is gated on the headline rows of its own split instead,
+    with the same threshold, because the test2 pre-registration names its closed-book row as a gate. Worked
+    example: a closed-book test2 run right on 20 % of the test2 headline questions gets the warning, whatever its
+    dev rows say. A dev or a test run is gated on the dev rows, as before.
     """
     if not summary["closed_book"]:
         return None
-    accuracy = summary["by_split"].get("dev", {}).get("accuracy")
+    split = summary.get("split")
+    gated = split if split in SILVER_SPLITS else "dev"
+    accuracy = summary["by_split"].get(gated, {}).get("accuracy")
     if accuracy is None:
-        return "closed-book gate: no dev headline rows"
+        return f"closed-book gate: no {gated} headline rows"
     if accuracy <= CLOSED_BOOK_GATE:
         return None
-    return f"closed-book accuracy {accuracy:.1%} > {CLOSED_BOOK_GATE:.0%}: check memorization before trusting retrieval rows"
+    where = f" on {gated}" if gated != "dev" else ""
+    return (
+        f"closed-book accuracy {accuracy:.1%} > {CLOSED_BOOK_GATE:.0%}{where}: "
+        "check memorization before trusting retrieval rows"
+    )
 
 
 def comparison_row_warnings(run_dir: Path, config: dict, headline: list[dict], questions: dict[str, dict]) -> list[str]:

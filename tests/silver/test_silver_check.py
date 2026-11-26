@@ -75,7 +75,11 @@ def test_the_prompt_holds_the_paper_the_question_and_the_value_rules():
     prompt = build_check_prompt("PAPER BODY", "What is X?")
     assert "PAPER BODY" in prompt and "What is X?" in prompt
     assert all(rule in prompt for rule in check.VALUE_RULES)
-    assert "Answer only from the paper text above. Do not run commands, and do not read or search any files." in prompt
+    rule = "Answer only from the paper text in this prompt. Do not run commands, and do not read or search any files."
+    assert rule in prompt
+    # The rules come before the paper, so no rule may point to the paper as "above".
+    assert "above" not in prompt.split("PAPER\n=====")[0]
+    assert prompt.index(rule) < prompt.index("PAPER BODY")
 
 
 def test_the_spec_worked_example_fails():

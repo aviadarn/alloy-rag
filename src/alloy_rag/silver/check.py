@@ -159,7 +159,7 @@ def build_check_prompt(paper_text: str, question: str) -> str:
             "Answer from the paper only.",
             *VALUE_RULES,
             "- If the paper does not give this value, set not_found to true, and value and unit to null.",
-            "- Answer only from the paper text above. Do not run commands, and do not read or search any files.",
+            "- Answer only from the paper text in this prompt. Do not run commands, and do not read or search any files.",
             '- In "where", say in a few words where in the paper you found the value (a table, a figure or a sentence).',
             "",
             "PAPER",

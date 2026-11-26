@@ -525,9 +525,10 @@ def check_text_free(rows: list[GroundTruthRow], questions: list[dict], paper_tex
 
     rows go to silver_ground_truth.csv and questions to test2_questions.jsonl; paper_texts holds the candidate
     markdown of every paper they belong to. A value fails when it holds RUN_WORDS words in a row of its paper.
-    The fields looked at are a row's source, measurement_group and material_name, and a question's source,
-    conditions, the conditions of each sibling value, and GPT's check unit. The question text is made by the
-    template from these fields and from fixed words, so it is covered through them.
+    The fields looked at are a row's source, measurement_group, material_name and property, and a question's
+    source, property, conditions, the conditions of each sibling value, and GPT's check unit. A property is free
+    text when no known name fits, such as "corrosion_potential"; its words are split at the underscores. The
+    question text is made by the template from these fields and from fixed words, so it is covered through them.
     A source that is a heading of its own paper is the one exception: it is a pointer that the section rule kept
     on purpose, and a heading such as "3.1. Microstructure of the as-cast and annealed alloys" has 10 words.
     Worked example: the measurement_group "ingots were flipped and remelted five times to" copies 8 words of its
@@ -546,11 +547,12 @@ def check_text_free(rows: list[GroundTruthRow], questions: list[dict], paper_tex
 
     for n, row in enumerate(rows, start=1):
         where = f"{SILVER_GROUND_TRUTH_FILE} row {n} ({row.material_id}, {row.property})"
-        for field in ("source", "measurement_group", "material_name"):
+        for field in ("source", "measurement_group", "material_name", "property"):
             look(where, row.paper_id, field, getattr(row, field))
     for q in questions:
         where = f"{TEST2_QUESTIONS_FILE} {q['qid']} ({q['paper_id']})"
         look(where, q["paper_id"], "source", q["source"])
+        look(where, q["paper_id"], "property", q["property"])
         look(where, q["paper_id"], "conditions", q["conditions"])
         for i, sibling in enumerate(q["sibling_values"]):
             look(where, q["paper_id"], f"sibling_values[{i}].conditions", sibling["conditions"])
