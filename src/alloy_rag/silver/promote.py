@@ -22,7 +22,8 @@ paper gives its status:
   the extract step, so it is pending.
 - questions and check (see paper_verdict): fewer than 5 answerable questions → dropped_check; a question without a
   finished check line → pending, because a Codex failure is never a failed question; a failed verdict →
-  dropped_check.
+  dropped_check. A finished check line is one with no error that checked the question's text and gold value as
+  they are now (check.is_finished_check, ruling R23). A line for an older wording or gold value is pending.
 The papers that pass the check then meet the collision rules, one at a time in extraction order. That order is
 the order of each paper's first extract line that is not a skip line, because a skip line is no extraction. Worked
 example: PMC2 is skipped in round one, PMC1 is extracted, and PMC2 is extracted in round two; PMC1 comes first.
@@ -54,7 +55,7 @@ from alloy_rag.data.ground_truth import GroundTruthRow, classify_source, write_g
 from alloy_rag.data.text_format import normalize_inline
 from alloy_rag.questions import count_distractor_mentions
 from alloy_rag.silver import collision
-from alloy_rag.silver.check import CHECK_FILE
+from alloy_rag.silver.check import CHECK_FILE, is_finished_check
 from alloy_rag.silver.extract import (
     ANNOTATION_DIR,
     EXTRACT_FILE,
@@ -107,7 +108,11 @@ CHECK_FIELDS = ("value", "unit", "not_found", "passed", "reason")
 
 
 def _finished(check: dict | None) -> dict | None:
-    """The check line when it is finished (its error is null), else None. An error line is asked again later."""
+    """The check line when it is finished (its error is null), else None. An error line is asked again later.
+
+    check comes from _checks_by_qid, which has already left out every stale line (one that checked another wording
+    or gold value of the question). So a line with no error here is a finished check of the question as it is now.
+    """
     return check if check is not None and check.get("error") is None else None
 
 
@@ -172,14 +177,22 @@ class _Records:
     checks: dict[str, dict]  # the check line that counts for each qid (see _checks_by_qid)
 
 
-def _checks_by_qid(lines: list[dict]) -> dict[str, dict]:
+def _checks_by_qid(lines: list[dict], questions: dict[str, dict]) -> dict[str, dict]:
     """The check line that counts for each qid: the latest finished line, or else the latest error line.
 
+    questions maps each qid to its record of now. A line with no error counts only when it checked that record
+    (check.is_finished_check). Any other line with no error is stale: it checked another wording or another gold
+    value, so it is left out, as if it were never written, and the question stays pending until it is checked
+    again. A line of a qid that is not in questions is left out too.
     Worked example: q1 has an error line and then a finished line, so the finished line counts. An error line after
-    a finished line does not hide it. A later finished line replaces an earlier one.
+    a finished line does not hide it. A later finished line replaces an earlier one. Once q1 is worded again, its
+    old finished line is stale, so only the error line is left, and q1 is pending.
     """
     checks: dict[str, dict] = {}
     for line in lines:
+        question = questions.get(line["qid"])
+        if question is None or (line["error"] is None and not is_finished_check(line, question)):
+            continue
         old = checks.get(line["qid"])
         if line["error"] is None or old is None or old["error"] is not None:
             checks[line["qid"]] = line
@@ -211,7 +224,9 @@ def _read_records(data_dir: Path) -> _Records:
         threshold=gold_threshold(list(scores.values())),
         extract=_extraction_order(extract_lines),
         questions=questions,
-        checks=_checks_by_qid(read_jsonl(silver_path(data_dir, CHECK_FILE))),
+        checks=_checks_by_qid(
+            read_jsonl(silver_path(data_dir, CHECK_FILE)), {q["qid"]: q for paper in questions.values() for q in paper}
+        ),
     )
 
 

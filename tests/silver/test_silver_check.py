@@ -1,5 +1,6 @@
 """Tests of silver step 4. The runner is a fake function; subprocess.run is monkeypatched for codex_runner."""
 
+import hashlib
 import json
 import subprocess
 import threading
@@ -130,6 +131,77 @@ def test_a_runner_failure_is_an_error_line_and_is_asked_again(data_v2):
     assert len(lines) == 6 and lines[-1]["qid"] == "q0401" and lines[-1]["error"] is None
 
 
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def rewrite_questions(data_dir, change):
+    """Write questions.jsonl again, with change(record) applied to every record."""
+    path = silver_path(data_dir, QUESTIONS_FILE)
+    records = [change(dict(q)) for q in read_jsonl(path)]
+    path.write_text("".join(json.dumps(q) + "\n" for q in records), encoding="utf-8")
+
+
+def test_a_check_line_records_the_hash_of_the_question_text_it_checked(data_v2):
+    qs = paper_questions(5)
+    setup_questions(data_v2, qs)
+    prompts = []
+    run_checks(data_v2, lambda prompt, schema: prompts.append(prompt) or found(), workers=1)
+    lines = {line["qid"]: line for line in read_jsonl(silver_path(data_v2, CHECK_FILE))}
+    for q in qs:
+        assert lines[q["qid"]]["question_sha256"] == sha256(q["question"])
+        # The hashed text is exactly the question that GPT got: it ends the prompt.
+        assert any(prompt.endswith("\n" + q["question"]) for prompt in prompts)
+
+
+def test_a_reworded_question_is_asked_again(data_v2):
+    setup_questions(data_v2, paper_questions(5))
+    run_checks(data_v2, lambda prompt, schema: found(), workers=1)
+
+    def reword(q):
+        if q["qid"] == "q0402":
+            q["question"] = "What tensile yield strength did alloy q0402 reach?"
+        return q
+
+    rewrite_questions(data_v2, reword)
+    prompts = []
+    second = run_checks(data_v2, lambda prompt, schema: prompts.append(prompt) or found(), workers=1)
+    assert second["asked"] == 1 and prompts[0].endswith("What tensile yield strength did alloy q0402 reach?")
+    assert read_jsonl(silver_path(data_v2, CHECK_FILE))[-1]["question_sha256"] == sha256(
+        "What tensile yield strength did alloy q0402 reach?"
+    )
+    # Nothing changed since, so a third run asks nothing.
+    assert run_checks(data_v2, lambda prompt, schema: found(), workers=1)["asked"] == 0
+
+
+def test_a_changed_gold_value_or_unit_is_asked_again(data_v2):
+    setup_questions(data_v2, paper_questions(5))
+    run_checks(data_v2, lambda prompt, schema: found(), workers=1)
+
+    def change_gold(q):
+        if q["qid"] == "q0401":
+            q["gold_value"] = 410.0
+        if q["qid"] == "q0403":
+            q["gold_unit"] = "gigapascal"
+        return q
+
+    rewrite_questions(data_v2, change_gold)
+    asked = []
+    second = run_checks(data_v2, lambda prompt, schema: asked.append(prompt) or found(), workers=1)
+    assert second["asked"] == 2
+    assert sorted(line["qid"] for line in read_jsonl(silver_path(data_v2, CHECK_FILE))[-2:]) == ["q0401", "q0403"]
+
+
+def test_an_old_check_line_without_a_hash_is_asked_again(data_v2):
+    qs = paper_questions(5)
+    setup_questions(data_v2, qs)
+    for q in qs:
+        old = {"qid": q["qid"], "paper_id": q["paper_id"], "answerable": True, "gold_value": q["gold_value"],
+               "gold_unit": q["gold_unit"], "passed": True, "error": None}  # fmt: skip
+        append_jsonl(silver_path(data_v2, CHECK_FILE), old)
+    assert run_checks(data_v2, lambda prompt, schema: found(), workers=1)["asked"] == 5
+
+
 def test_an_answer_that_does_not_fit_the_schema_is_an_error_line(data_v2):
     setup_questions(data_v2, paper_questions(5))
     result = run_checks(data_v2, lambda prompt, schema: {"value": "400", "unit": "MPa"}, workers=1)
@@ -153,7 +225,7 @@ def test_five_workers_write_every_question_once(data_v2):
     assert sorted(line["qid"] for line in lines) == [f"q{400 + i:04d}" for i in range(12)]
     assert result["passed"] == 12 and len(seen) == 5
     assert set(lines[0]) == {
-        "qid", "paper_id", "answerable", "gold_value", "gold_unit", "qualifier",
+        "qid", "paper_id", "question_sha256", "answerable", "gold_value", "gold_unit", "qualifier",
         "value", "unit", "not_found", "where", "passed", "reason", "seconds", "error",
     }  # fmt: skip
 

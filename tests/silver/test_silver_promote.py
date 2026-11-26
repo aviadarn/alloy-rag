@@ -1,6 +1,7 @@
 """Tests of silver step 5, promote. The promote_world fixture writes every record file that the earlier steps leave."""
 
 import csv
+import hashlib
 import json
 import re
 import shutil
@@ -168,6 +169,7 @@ def check_line(q: dict, passed: bool = True, error: str | None = None) -> dict:
     line = {
         "qid": q["qid"],
         "paper_id": q["paper_id"],
+        "question_sha256": hashlib.sha256(q["question"].encode("utf-8")).hexdigest(),
         "answerable": q["answerable"],
         "gold_value": q["gold_value"],
         "gold_unit": q["gold_unit"],
@@ -516,6 +518,44 @@ def test_the_extraction_order_skips_the_skip_lines(promote_world):
     extract_path.write_text("".join(json.dumps(line) + "\n" for line in [skip, *lines]), encoding="utf-8")
     decision = decide(data_v2, base)
     assert [entry["paper_id"] for entry in decision["promoted"]] == ["PMC900", "PMC901", "PMC902"]
+
+
+def rewrite_questions(data_dir: Path, change) -> None:
+    """Write silver/questions.jsonl again, with change(record) applied to every record."""
+    path = silver_path(data_dir, QUESTIONS_FILE)
+    records = [change(dict(q)) for q in read_jsonl(path)]
+    path.write_text("".join(json.dumps(q) + "\n" for q in records), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("question", "A new wording of the question?"), ("gold_value", 1300.0), ("gold_unit", "gigapascal")],
+)
+def test_a_check_line_of_another_question_text_or_gold_value_is_not_finished(promote_world, field, value):
+    data_v2, base = promote_world
+    first = silver_questions(data_v2, "PMC900")[0]["qid"]
+    rewrite_questions(data_v2, lambda q: q | {field: value} if q["qid"] == first else q)
+    decision = decide(data_v2, base)
+    entry = decision["candidates"]["PMC900"]
+    assert (entry["status"], entry["reason"]) == ("pending", "1 of 7 questions have no finished check yet")
+    # The paper after it takes its place, so the stale line changes the corpus until the question is checked again.
+    assert [e["paper_id"] for e in decision["promoted"]] == ["PMC901", "PMC902", "PMC905"]
+    promote(data_v2, base)
+    test2 = [json.loads(line) for line in (data_v2 / "test2_questions.jsonl").read_text().splitlines()]
+    assert first not in {q["qid"] for q in test2}
+
+
+def test_an_old_check_line_without_a_hash_is_not_finished(promote_world):
+    data_v2, base = promote_world
+    q = silver_questions(data_v2, "PMC901")[0]
+    path = silver_path(data_v2, CHECK_FILE)
+    lines = [line for line in read_jsonl(path) if line["qid"] != q["qid"]]
+    old = {key: value for key, value in check_line(q).items() if key != "question_sha256"}
+    path.write_text("".join(json.dumps(line) + "\n" for line in [*lines, old]), encoding="utf-8")
+    assert statuses(decide(data_v2, base))["PMC901"] == "pending"
+    # The question is checked again, and the new line counts.
+    append_jsonl(path, check_line(q))
+    assert statuses(decide(data_v2, base))["PMC901"] == "promoted"
 
 
 def test_decide_writes_nothing(promote_world):

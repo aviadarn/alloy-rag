@@ -11,9 +11,16 @@ test must never decide what is gold (the anti-goal of the whole silver build).
 A Codex failure (a non-zero exit, a timeout, a missing or unreadable output, an answer that does not fit the schema)
 is not a failed question. It is written as a line with passed null and the error text, and the question is asked
 again on the next run. Only the main thread writes check.jsonl, so the lines never mix.
+
+A verdict belongs to the exact question it checked (ruling R23). Each line holds question_sha256, the sha256 of the
+question text that GPT got, and the gold_value and gold_unit it was judged against. A line counts as a finished check
+of a question only when its error is null and these three match the question as it is now (is_finished_check). So
+when the questions step words a question again, or a new extraction changes its gold value, the question is asked
+again, and promote treats the old line as pending.
 """
 
 import argparse
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -120,6 +127,27 @@ def codex_runner(prompt: str, schema: dict, reasoning: str = CODEX_REASONING, ti
     return validate_answer(answer)
 
 
+def question_sha256(question_text: str) -> str:
+    """The sha256 of a question text, in hex. It is the text that build_check_prompt puts last in the prompt."""
+    return hashlib.sha256(question_text.encode("utf-8")).hexdigest()
+
+
+def is_finished_check(line: dict, question: dict) -> bool:
+    """True when the check line is a finished check of this question as it is now (ruling R23).
+
+    The line must have no error, and its question_sha256, gold_value and gold_unit must equal those of the question.
+    Worked examples: a line for "What is the yield strength of X?" does not count once the question reads "What
+    yield strength did X reach?", nor once the gold value moves from 400 to 410. A line written before
+    question_sha256 existed has none, so it does not count either.
+    """
+    return (
+        line.get("error") is None
+        and line.get("question_sha256") == question_sha256(question["question"])
+        and line.get("gold_value") == question.get("gold_value")
+        and line.get("gold_unit") == question.get("gold_unit")
+    )
+
+
 def build_check_prompt(paper_text: str, question: str) -> str:
     """The whole prompt: the paper, the question, the value rules and the not_found rule. Nothing else.
 
@@ -174,6 +202,7 @@ def _check_one(question: dict, paper_text: str, runner: Runner) -> dict:
     line = {
         "qid": question["qid"],
         "paper_id": question["paper_id"],
+        "question_sha256": question_sha256(question["question"]),
         "answerable": question["answerable"],
         "gold_value": question.get("gold_value"),
         "gold_unit": question.get("gold_unit"),
@@ -202,14 +231,21 @@ def _check_one(question: dict, paper_text: str, runner: Runner) -> dict:
 def run_checks(data_dir: Path, runner: Runner, workers: int = WORKERS, limit: int | None = None) -> dict:
     """Check the questions of the eligible papers that have no finished line yet. Returns the counts of this run.
 
-    A finished line is one whose error is null. A line with an error does not count, so that question is asked again.
-    A thread pool runs the runner; the main thread appends each finished line to check.jsonl.
+    A finished line is one that is_finished_check accepts for the question as it is now: its error is null, and it
+    checked this question text against this gold value and unit. Any other line does not count, so that question is
+    asked again. A thread pool runs the runner; the main thread appends each finished line to check.jsonl.
     """
     questions = read_jsonl(silver_path(data_dir, QUESTIONS_FILE))
     papers = eligible_papers(questions)
     check_path = silver_path(data_dir, CHECK_FILE)
-    done = {line["qid"] for line in read_jsonl(check_path) if line["error"] is None}
-    todo = [q for q in questions if q["paper_id"] in papers and q["qid"] not in done]
+    lines_by_qid: dict[str, list[dict]] = {}
+    for line in read_jsonl(check_path):
+        lines_by_qid.setdefault(line["qid"], []).append(line)
+
+    def done(question: dict) -> bool:
+        return any(is_finished_check(line, question) for line in lines_by_qid.get(question["qid"], []))
+
+    todo = [q for q in questions if q["paper_id"] in papers and not done(q)]
     if limit is not None:
         todo = todo[:limit]
     texts = {paper_id: candidate_text(data_dir, paper_id) for paper_id in {q["paper_id"] for q in todo}}
