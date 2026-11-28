@@ -262,11 +262,26 @@ field. It may call `validate` 6 times and has 12 turns. Opus 5.5 runs with adapt
 Each request streams, with `max_tokens` 32000, because one turn holds the thinking and the whole annotation. A
 cut-off reply is paid for and final. A unit is written as names joined by `*`, `/` and spaces, with at most one
 short power (`** 3`, `** -1`) and no leading number or superscript, so `gram / centimeter ** 3` is accepted and
-`1/s` is not. The prompt holds two worked examples from LitXBench's own annotations. They are the first two of `e21030288`,
-`e21050448` and `s41598_017_16509_9` (papers where the experts gave every question row a source), and a gold paper
-is never its own example: for `e21030288`, the examples are the other two.
+`1/s` is not. The prompt holds two worked examples from LitXBench's own annotations. They are the first two of
+`e21050448`, `e21020122` and `coatings9010016`: dev gold papers whose expert annotations pass the validator with no
+error. A gold paper is never its own example: for `e21050448`, the examples are the other two.
 
-**Calibration comes first and decides whether candidates may run.** The extractor runs on the 19 gold papers, and
+**What the extractor was taught, and from where (calibration v2).** Calibration v1 (2026-11-27) stopped at a lenient
+precision of 0.37: the extractor read most values right, but wrote the process, the composition and the property
+names differently from the experts. Its rules now come from the 6 dev gold papers only (`GOLD_DEV_PAPER_IDS` in
+`splits.py`, the dev split of the old build):
+- Milling elemental powders together to make the alloy is `MechanicalAlloying`, not `PlanetaryMilling` (`e21020122`).
+- The melt temperature goes on the melting step, not the casting step, and an ingot that solidifies where it was
+  melted is `AsCast` (`e21020169`).
+- When the paper says how the starting powder was made, such as `VacuumFurnace` then `GasAtomization`, those steps
+  come first (`e21050448`).
+- A material's value may only use a name of `MATERIAL_PROPERTIES` (`silver/schema.py`): LitXBench's 32 alloy-level
+  names, plus the 9 other names the experts use in the dev papers, such as `grain_size` and `corrosion_potential`.
+  `validate` refuses any other name, so a volume fraction, a phase size or a lattice parameter is left out.
+
+The v1 extraction and its report are kept, in `DATA/silver/calibration-v1/` and `results/silver-calibration-v1.md`.
+
+**Calibration comes first and decides whether candidates may run.** The extractor runs on all 19 gold papers, and
 its rows are compared with the experts' rows (only rows that can become questions: one exact or approximate value
 for a whole material). Two rows match when the paper, the composition, the property and the value (the scorer's
 tolerance, after unit conversion) agree, and so do the test temperature, the process and the statistic. Precision
@@ -290,9 +305,12 @@ Why lenient decides: the experts often left these fields empty (53 of the 311 qu
 temperature), and a missing field is not a wrong label. A free simulation with the experts' own labels, plus 23 °C
 where the test temperature was empty, gave a lenient precision of 1.00 and a strict one of 0.52.
 
-**The stop rule.** If the lenient precision is under 0.80, `calibrate` says `STOP`, and `extract --candidates`
-refuses to run. It also says `STOP: calibration incomplete` when a gold paper has no finished extraction (not run,
-annotation missing, or an API error), so a run cut short after 2 papers cannot pass even with a precision of 1.0.
+**The stop rule.** If the lenient precision of the 13 test gold papers is under 0.80, `calibrate` says `STOP`, and
+`extract --candidates` refuses to run. Only the test papers decide, because the rules and examples above come from
+the 6 dev papers: a precision on those grades the extractor on what it was taught. The report shows the dev papers
+as "tuning, not the gate", and all 19 papers, next to the gate. It also says `STOP: calibration incomplete` when any
+gold paper, dev or test, has no finished extraction (not run, annotation missing, or an API error), so a run cut
+short after 2 papers cannot pass even with a precision of 1.0.
 
 **The order of candidates.** Candidates that passed step 1 are extracted in order of the fewest distractors they
 would remove, then the higher rubric total. The estimate counts the candidate's likely alloys (each composition it
