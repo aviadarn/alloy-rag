@@ -64,11 +64,16 @@ row is a gate: if it answers many test2 questions, the questions can be answered
 - **The extractor may have seen LitXBench.** LitXBench was published in April 2026. If Claude Opus 5.5 saw its
   annotations in training, the calibration (results/silver-calibration.md) overstates how well the extractor does on
   new papers.
-- **The extractor was tuned once, on dev gold papers.** Calibration v1 stopped at a lenient precision of 0.37
-  (results/silver-calibration-v1.md). The v2 prompt rules, worked examples and property names come from the 6 dev
-  gold papers only, and the v2 gate is the 13 test gold papers. While finding out why v1 failed, the controller also
-  looked at the rows of 3 test gold papers (doi_10_1155__2019__2157592, doi_10_1038__s41467_019_08460_2 and
-  doi_10_3390__met9030351) and at the per-paper totals of all 19. No v2 rule comes from what was seen only there.
+- **The extractor was tuned once, on dev gold papers.** Calibration v1 stopped at a lenient precision of 0.37 over
+  all 19 gold papers (results/silver-calibration-v1.md); the comparable v2 number is the report's "All 19 papers"
+  row, while the v2 gate is the 13 test gold papers only. v2 keeps the v1 prompt and adds three process rules, new
+  worked examples and a closed list of property names, all from the 6 dev gold papers. The rest of the prompt is
+  v1's, written from LitXBench's annotation rules while two test papers were its worked examples. So v2 is the
+  second look at the 13 test papers: v1's miss counts over all 19 papers (87 process, 39 composition and 125
+  property rows) shaped which kinds of fix were chosen. While finding out why v1 failed, the controller also looked
+  at the rows of 3 test gold papers (doi_10_1155__2019__2157592, doi_10_1038__s41467_019_08460_2 and
+  doi_10_3390__met9030351). No v2 rule comes from what was seen only there; the powder-origin rule, which comes from
+  the dev paper e21050448, also covers a supplier's atomizing step that was seen in one of those test papers.
 - **Test results of other splits were already seen.** The LitXBench test results of all rows, v2-best included, were
   seen before this was written (analysis/RESULTS.md). The settings were chosen on dev only.
 - **The corpus differs from the LitXBench one.** data-v2 holds the 19 gold papers, the promoted silver papers, and

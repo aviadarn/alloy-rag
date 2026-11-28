@@ -586,6 +586,9 @@ def test_the_report_shows_the_gate_the_tuning_papers_and_all_papers(data_v2):
     assert "| Paper | Split | Stop |" in markdown
     assert f"| {PAPER_A} | dev | submitted |" in markdown and f"| {PAPER_B} | test | submitted |" in markdown
     assert "13 test gold papers" in markdown and "6 dev gold papers" in markdown
+    # The misses of the dev papers have their own column, so a stop can be diagnosed without opening test rows.
+    assert "| Reason | Lenient, gate (13 test papers) | Strict, gate | Lenient, tuning (6 dev papers) |" in markdown
+    assert "| value | 0 | 0 | 7 |" in markdown
 
 
 def test_the_printed_summary_names_the_gate_and_all_papers(data_v2, tmp_path, capsys):

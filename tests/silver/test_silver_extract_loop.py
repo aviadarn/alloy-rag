@@ -296,7 +296,7 @@ def test_a_seventh_validate_is_not_run():
 UNLISTED = annotation(measurement(property="volume_fraction", unit="percent", value=14, qualifier="EXACT"))
 UNLISTED_ERROR = (
     "materials[0].measurements[0].property: 'volume_fraction' is not one of the allowed property names; "
-    "use a listed name, or leave this value out"
+    "use a listed name only if it means the same property; otherwise leave this value out"
 )
 
 
@@ -722,10 +722,14 @@ def test_the_system_prompt_states_the_three_process_rules_from_the_dev_papers():
     rules = system_prompt(EXAMPLES).split("# Worked examples")[0]
     # Milling powders together to make the alloy (e21020122).
     assert "MechanicalAlloying, not PlanetaryMilling" in rules
+    # LitXBench has no other milling kind, so the rule must not point at one (final review).
+    assert "Use PlanetaryMilling only for milling a powder of an alloy that already exists" in rules
+    assert "the other milling kinds" not in rules
     # The melt temperature and AsCast (e21020169).
     assert "The temperature of the melt goes on the melting step" in rules
     # How the starting powder was made comes first (e21050448).
-    assert "how the starting powder or feedstock was made" in rules and "VacuumFurnace" in rules
+    assert "how the starting powder was made" in rules and "VacuumFurnace" in rules
+    assert "feedstock" not in rules  # the spec's rule is about powder only
 
 
 def test_the_system_prompt_states_the_annotation_rules():

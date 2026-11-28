@@ -287,7 +287,7 @@ def test_the_allow_list_refuses_a_name_outside_it_with_the_path():
     annotation = changed(("measurements", 0, "property", "volume_fraction"))
     error = (
         "materials[0].measurements[0].property: 'volume_fraction' is not one of the allowed property names; "
-        "use a listed name, or leave this value out"
+        "use a listed name only if it means the same property; otherwise leave this value out"
     )
     assert validate_annotation(annotation, allowed_properties=MATERIAL_PROPERTIES) == [error]
 

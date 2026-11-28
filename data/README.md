@@ -267,9 +267,10 @@ short power (`** 3`, `** -1`) and no leading number or superscript, so `gram / c
 error. A gold paper is never its own example: for `e21050448`, the examples are the other two.
 
 **What the extractor was taught, and from where (calibration v2).** Calibration v1 (2026-11-27) stopped at a lenient
-precision of 0.37: the extractor read most values right, but wrote the process, the composition and the property
-names differently from the experts. Its rules now come from the 6 dev gold papers only (`GOLD_DEV_PAPER_IDS` in
-`splits.py`, the dev split of the old build):
+precision of 0.37 over all 19 gold papers (the comparable v2 number is the "All 19 papers" row of the report, not
+the gate): the extractor read most values right, but wrote the process, the composition and the property names
+differently from the experts. v2 keeps the v1 rules and adds these, which come from the 6 dev gold papers only
+(`GOLD_DEV_PAPER_IDS` in `splits.py`, the dev split of the old build):
 - Milling elemental powders together to make the alloy is `MechanicalAlloying`, not `PlanetaryMilling` (`e21020122`).
 - The melt temperature goes on the melting step, not the casting step, and an ingot that solidifies where it was
   melted is `AsCast` (`e21020169`).
@@ -277,7 +278,8 @@ names differently from the experts. Its rules now come from the 6 dev gold paper
   come first (`e21050448`).
 - A material's value may only use a name of `MATERIAL_PROPERTIES` (`silver/schema.py`): LitXBench's 32 alloy-level
   names, plus the 9 other names the experts use in the dev papers, such as `grain_size` and `corrosion_potential`.
-  `validate` refuses any other name, so a volume fraction, a phase size or a lattice parameter is left out.
+  `validate` refuses any other name, so a volume fraction, a phase size or a lattice parameter is left out, and a
+  value with no listed name of the same property, such as a Rockwell hardness, is left out instead of renamed.
 
 The v1 extraction and its report are kept, in `DATA/silver/calibration-v1/` and `results/silver-calibration-v1.md`.
 

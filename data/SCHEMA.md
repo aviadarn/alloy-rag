@@ -754,18 +754,21 @@ names only. The JSON holds the same numbers, and `extract --candidates` reads it
 
 | Field | Meaning | Why it is this way |
 | --- | --- | --- |
-| `precision`, `recall` | Totals of the lenient match, over all papers. | The lenient precision decides the stop rule (see README.md). |
+| `precision`, `recall` | Totals of the lenient match over the 13 test gold papers: the gate. | The lenient precision of the test papers decides the stop rule; the dev papers taught the extractor (see README.md). |
 | `precision_strict`, `recall_strict` | The same with the strict match. | The report shows both, so the effect of the leniency is visible. |
-| `n_extracted`, `n_expert`, `matched_extracted`, `matched_expert` (and the same with `_strict`) | The counts behind the shares. | A share is written with its counts. |
+| `n_extracted`, `n_expert`, `matched_extracted`, `matched_expert` (and the same with `_strict`) | The counts behind the shares, over the test papers. | A share is written with its counts. |
+| `groups`, `gate_group` | `groups` holds the same totals for `test`, `dev` and `all`; `gate_group` is `test`, the group at the top level. | The dev papers (tuning) and all 19 papers are shown next to the gate, never instead of it. |
 | `miss_reasons` (and `miss_reasons_strict`) | Extracted rows that match nothing, by reason: `composition`, `property`, or the differing fields such as `value+process`. | It says which field the misses come from. |
-| `passed`, `precision_stop`, `n_incomplete` | `passed` is true only when `n_incomplete` is 0 and the lenient precision is at least `precision_stop` (0.80). | A gold run cut short cannot pass. |
-| `failures`, `papers`, `cost_usd`, `n_papers` | The failed gold papers with their stop, the numbers of each paper, the cost of all gold lines, and 19. | - |
+| `passed`, `precision_stop`, `n_incomplete` | `passed` is true only when `n_incomplete` (over all 19 papers) is 0 and the test papers' lenient precision is at least `precision_stop` (0.80). | A gold run cut short cannot pass, whichever split the missing paper is in. |
+| `failures`, `papers`, `cost_usd`, `n_papers` | The failed gold papers with their stop, the numbers of each paper (with its `split`, `dev` or `test`), the cost of all gold lines, and 19. | - |
 
 ```jsonc
-{"precision": "<share, 0 to 1>", "recall": "<share>", "precision_strict": "<share>", "recall_strict": "<share>",
- "passed": "<true or false>", "precision_stop": 0.8, "n_incomplete": 0,
+{"precision": "<share of the test papers, 0 to 1>", "recall": "<share>", "precision_strict": "<share>",
+ "recall_strict": "<share>", "passed": "<true or false>", "precision_stop": 0.8, "n_incomplete": 0,
  "miss_reasons": {"value": "<count>", "value+process": "<count>"}, "failures": [{"paper_id": "<id>", "stop": "refusal"}],
- "cost_usd": "<dollars>", "n_papers": 19, "papers": {"<paper_id>": {"ok": true, "stop": "submitted", "cost_usd": "<dollars>"}}}
+ "groups": {"test": {"precision": "<share>"}, "dev": {"precision": "<share>"}, "all": {"precision": "<share>"}},
+ "gate_group": "test", "cost_usd": "<dollars>", "n_papers": 19,
+ "papers": {"<paper_id>": {"split": "test", "ok": true, "stop": "submitted", "cost_usd": "<dollars>"}}}
 ```
 
 ### 10.10 `DATA/silver/qids.jsonl`, `wording_progress.jsonl`, `questions.jsonl` and the drop files (step 3)

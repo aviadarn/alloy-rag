@@ -40,11 +40,13 @@ Recall is the share of expert rows that some extracted row matches; low recall o
 is "any match": a row counts as matched when at least one row on the other side matches it.
 
 Worked example (from the spec): the experts have 20 rows for a paper, and the extractor writes 18, of which 16
-match. Precision is 16/18 = 0.89 and recall is 16/20 = 0.80. The totals add up the counts of all 19 papers before
-dividing, so a paper with many rows weighs more than a paper with few. A paper that the extractor did not finish
+match. Precision is 16/18 = 0.89 and recall is 16/20 = 0.80. The totals add up the counts of the papers of a group
+(the 13 test papers, the 6 dev papers, or all 19) before dividing, so a paper with many rows weighs more than a paper
+with few. A paper that the extractor did not finish
 adds no extracted row, but all its expert rows count for recall, and it is listed as a failure.
 
-The stop rule. The calibration passes only when it is complete and its total lenient precision is at least 0.80.
+The stop rule. The calibration passes only when it is complete and the lenient precision of the 13 test gold
+papers is at least 0.80 (calibration v2: the extractor's rules and examples come from the 6 dev papers).
 It is complete when every gold paper has a finished extraction (ruling R16): a paper with no extract line
 ("not_run"), an ok line whose annotation file is gone ("annotation_missing") or a last line "api_error" makes it
 incomplete. Worked example: a gold run that the budget stopped after 2 papers has precision 1.0 on those 2 papers,
@@ -630,16 +632,16 @@ def format_report(report: dict) -> str:
         )
     lines += ["", "## Extracted rows that match nothing, by reason", "", _REASON_EXPLANATION]
     lenient, strict = report["miss_reasons"], report["miss_reasons_strict"]
-    lenient_all = groups["all"]["miss_reasons"]
-    reasons = list(lenient) + [reason for reason in (*strict, *lenient_all) if reason not in lenient]
-    reasons = list(dict.fromkeys(reasons))
+    # The dev papers get their own column, so a stop can be diagnosed on the dev rows without opening test rows.
+    lenient_dev = groups["dev"]["miss_reasons"]
+    reasons = list(dict.fromkeys([*lenient, *strict, *lenient_dev]))
     if reasons:
         lines += [
-            f"| Reason | Lenient, gate ({n_test} test papers) | Strict, gate | Lenient, all {report['n_papers']} papers |",
+            f"| Reason | Lenient, gate ({n_test} test papers) | Strict, gate | Lenient, tuning ({n_dev} dev papers) |",
             "| --- | --- | --- | --- |",
         ]
         lines += [
-            f"| {reason} | {lenient.get(reason, 0)} | {strict.get(reason, 0)} | {lenient_all.get(reason, 0)} |"
+            f"| {reason} | {lenient.get(reason, 0)} | {strict.get(reason, 0)} | {lenient_dev.get(reason, 0)} |"
             for reason in reasons
         ]
     else:

@@ -360,10 +360,12 @@ def _dev_expert_property_names() -> tuple[str, ...]:
 
 # The closed list of property names that the extractor may use for a material's value (calibration v2). It is
 # LitXBench's alloy-level names, then the other names that the experts use in the 6 dev gold papers, such as
-# "grain_size" and "corrosion_potential". It has no phase-level name such as "volume_fraction", because such a
-# value belongs to one phase and not to the whole material, and no name from a test gold paper, because the 13
-# test papers decide the calibration. The extractor passes this list to validate_annotation, so a value with any
-# other name is refused and the model must rename it or leave it out.
+# "grain_size" and "corrosion_potential". It leaves out the phase-level names that the dev experts never use for a
+# whole material, such as "volume_fraction" and "phase_size", because such a value belongs to one phase. grain_size
+# is a phase-level name in LitXBench too, but the dev experts give it to whole materials (for example the mean grain
+# size of the extruded alloy in e21050448), so it stays. No name comes from a test gold paper, because the 13 test
+# papers decide the calibration. The extractor passes this list to validate_annotation, so a value with any other
+# name is refused, and the model must use a listed name of the same property or leave the value out.
 _ALLOY_PROPERTIES = tuple(kind.name for kind in AlloyMeasurementKind)
 MATERIAL_PROPERTIES: tuple[str, ...] = _ALLOY_PROPERTIES + tuple(
     name for name in _dev_expert_property_names() if name not in _ALLOY_PROPERTIES
@@ -376,7 +378,8 @@ def validate_annotation(annotation: dict, allowed_properties: Collection[str] | 
     With allowed_properties, a measurement whose property is not in it is an error too. The extractor passes
     MATERIAL_PROPERTIES; without a list, as for the experts' own annotations, any property name is accepted.
     Example: with MATERIAL_PROPERTIES, "volume_fraction" gives "materials[0].measurements[0].property:
-    'volume_fraction' is not one of the allowed property names; use a listed name, or leave this value out".
+    'volume_fraction' is not one of the allowed property names; use a listed name only if it means the same
+    property; otherwise leave this value out".
 
     The checks run in this order: the JSON shape (types, required fields, no unknown fields, allowed names); every
     unit passes the safety pattern and parses with LitXBench's pint registry; a temperature unit is a temperature
@@ -642,8 +645,8 @@ def _property_errors(annotation, allowed_properties: Collection[str]) -> list[st
             # A missing or empty name is already a shape error, so it is not reported twice.
             if isinstance(name, str) and name and name not in allowed_properties:
                 errors.append(
-                    f"{m_path}.property: {name!r} is not one of the allowed property names; use a listed name,"
-                    " or leave this value out"
+                    f"{m_path}.property: {name!r} is not one of the allowed property names; use a listed name"
+                    " only if it means the same property; otherwise leave this value out"
                 )
     return errors
 
