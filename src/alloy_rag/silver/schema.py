@@ -36,10 +36,12 @@ import math
 import re
 import sys
 import warnings
+from collections.abc import Collection
 from decimal import Decimal
 
 from litxbench.core.models import MeasurementStatistic
 from litxbench.core.units import ureg
+from litxbench.litxalloy import papers as litxbench_papers
 from litxbench.litxalloy.models import (
     AlloyExperiment,
     AlloyMaterial,
@@ -62,6 +64,7 @@ from alloy_rag.data.ground_truth import (
     full_process_events,
     material_composition,
 )
+from alloy_rag.splits import GOLD_DEV_PAPER_IDS
 
 # The names the model may use. They come from LitXBench's enums, so they can never drift from LitXBench.
 PROCESS_KINDS: tuple[str, ...] = tuple(kind.name for kind in ProcessKind)
@@ -340,8 +343,40 @@ def _is_unbalanced(comp: Composition) -> bool:
 # --- The validator ---
 
 
-def validate_annotation(annotation: dict) -> list[str]:
+def _dev_expert_property_names() -> tuple[str, ...]:
+    """The property names of the experts' material values in the 6 dev gold papers, sorted.
+
+    They are read from LitXBench's own annotations, so the list cannot drift from them. Example: the experts give
+    the dev paper coatings9010016 a "corrosion_potential", so that name is in the list.
+    """
+    names = {
+        measurement["property"]
+        for paper_id in GOLD_DEV_PAPER_IDS
+        for material in annotation_from_experiments(litxbench_papers[paper_id])["materials"]
+        for measurement in material["measurements"]
+    }
+    return tuple(sorted(names))
+
+
+# The closed list of property names that the extractor may use for a material's value (calibration v2). It is
+# LitXBench's alloy-level names, then the other names that the experts use in the 6 dev gold papers, such as
+# "grain_size" and "corrosion_potential". It has no phase-level name such as "volume_fraction", because such a
+# value belongs to one phase and not to the whole material, and no name from a test gold paper, because the 13
+# test papers decide the calibration. The extractor passes this list to validate_annotation, so a value with any
+# other name is refused and the model must rename it or leave it out.
+_ALLOY_PROPERTIES = tuple(kind.name for kind in AlloyMeasurementKind)
+MATERIAL_PROPERTIES: tuple[str, ...] = _ALLOY_PROPERTIES + tuple(
+    name for name in _dev_expert_property_names() if name not in _ALLOY_PROPERTIES
+)
+
+
+def validate_annotation(annotation: dict, allowed_properties: Collection[str] | None = None) -> list[str]:
     """Return every error of the annotation, each starting with the path of the field; `[]` means valid.
+
+    With allowed_properties, a measurement whose property is not in it is an error too. The extractor passes
+    MATERIAL_PROPERTIES; without a list, as for the experts' own annotations, any property name is accepted.
+    Example: with MATERIAL_PROPERTIES, "volume_fraction" gives "materials[0].measurements[0].property:
+    'volume_fraction' is not one of the allowed property names; use a listed name, or leave this value out".
 
     The checks run in this order: the JSON shape (types, required fields, no unknown fields, allowed names); every
     unit passes the safety pattern and parses with LitXBench's pint registry; a temperature unit is a temperature
@@ -360,6 +395,8 @@ def validate_annotation(annotation: dict) -> list[str]:
     errors += _percentile_errors(annotation)
     errors += _composition_errors(annotation)
     errors += _source_errors(annotation)
+    if allowed_properties is not None:
+        errors += _property_errors(annotation, allowed_properties)
     if errors:
         return errors
     for i, material in enumerate(annotation["materials"]):
@@ -594,6 +631,20 @@ def _composition_errors(annotation) -> list[str]:
                 f"{at}: {text!r} reads as atomic percent but sums to {comp.num_atoms:g}, not 100; correct it, or set"
                 " allow_unbalanced_composition to true when the paper's own numbers do not sum to 100"
             )
+    return errors
+
+
+def _property_errors(annotation, allowed_properties: Collection[str]) -> list[str]:
+    errors = []
+    for path, material in _materials(annotation):
+        for m_path, m in _entries(path, material, "measurements"):
+            name = m.get("property")
+            # A missing or empty name is already a shape error, so it is not reported twice.
+            if isinstance(name, str) and name and name not in allowed_properties:
+                errors.append(
+                    f"{m_path}.property: {name!r} is not one of the allowed property names; use a listed name,"
+                    " or leave this value out"
+                )
     return errors
 
 

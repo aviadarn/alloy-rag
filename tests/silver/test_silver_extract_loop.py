@@ -32,14 +32,16 @@ from alloy_rag.silver.ledger import OPUS_PRICES, cost_usd, read_jsonl, silver_pa
 from alloy_rag.silver.schema import (
     ANNOTATION_SCHEMA,
     KNOWN_PROPERTIES,
+    MATERIAL_PROPERTIES,
     PROCESS_KINDS,
     STATISTICS,
     annotation_from_experiments,
     validate_annotation,
 )
+from alloy_rag.splits import GOLD_DEV_PAPER_IDS
 
 PAPER = "# Precipitation in CoCrFeNiMo0.2\n\nAfter hot extrusion the yield strength was about 400 MPa (Table 2)."
-EXAMPLES = ("doi_10_3390__e21030288", "doi_10_3390__e21050448")
+EXAMPLES = ("doi_10_3390__e21050448", "doi_10_3390__e21020122")
 RECORD_KEYS = [
     "model",
     "ok",
@@ -291,6 +293,28 @@ def test_a_seventh_validate_is_not_run():
     assert (record["stop"], result) == ("submitted", VALID)
 
 
+UNLISTED = annotation(measurement(property="volume_fraction", unit="percent", value=14, qualifier="EXACT"))
+UNLISTED_ERROR = (
+    "materials[0].measurements[0].property: 'volume_fraction' is not one of the allowed property names; "
+    "use a listed name, or leave this value out"
+)
+
+
+def test_validate_refuses_a_property_outside_the_list():
+    client, record, _result = run([reply(validate(UNLISTED, "t1")), reply(submit(VALID, "t2"))])
+    [tool_result] = last_message(client.messages.calls[1])["content"]
+    assert tool_result["is_error"] is True and UNLISTED_ERROR in tool_result["content"]
+    assert record["validator_errors"] == [[UNLISTED_ERROR]]
+
+
+def test_submit_refuses_a_property_outside_the_list():
+    client, record, result = run([reply(submit(UNLISTED, "t1")), reply(submit(VALID, "t2"))])
+    [refused] = last_message(client.messages.calls[1])["content"]
+    assert refused["is_error"] is True and "not submitted" in refused["content"]
+    assert UNLISTED_ERROR in refused["content"]
+    assert (record["stop"], result) == ("submitted", VALID)
+
+
 def test_an_invalid_submit_continues_and_a_valid_one_ends():
     client, record, result = run(
         [reply(submit(BAD_UNIT, "t1")), reply(submit(VALID, "t2")), reply(submit(VALID, "never sent"))]
@@ -475,7 +499,7 @@ def test_an_error_event_of_another_type_inside_a_stream_raises():
 def test_a_value_error_of_our_own_code_is_raised_and_not_retried(monkeypatch):
     # The stream errors above are caught only around the stream calls. A bug in our own code, here the validator,
     # must raise at once and never look like a stream that gave no reply.
-    def broken(annotation):
+    def broken(annotation, allowed_properties=None):
         raise ValueError("a bug in the validator")
 
     monkeypatch.setattr(extract, "validate_annotation", broken)
@@ -641,7 +665,17 @@ def test_a_paper_is_never_its_own_example(paper_id):
 
 def test_a_candidate_gets_the_first_two_examples():
     assert example_ids_for("PMC100") == EXAMPLE_PAPER_IDS[:2] == EXAMPLES
-    assert example_ids_for("doi_10_3390__e21030288") == ("doi_10_3390__e21050448", "doi_10_1038__s41598_017_16509_9")
+    assert example_ids_for("doi_10_3390__e21050448") == ("doi_10_3390__e21020122", "doi_10_3390__coatings9010016")
+
+
+def test_the_examples_are_dev_gold_papers():
+    # The 13 test gold papers decide the calibration, so none of them may teach the extractor by example.
+    assert EXAMPLE_PAPER_IDS == (
+        "doi_10_3390__e21050448",
+        "doi_10_3390__e21020122",
+        "doi_10_3390__coatings9010016",
+    )
+    assert set(EXAMPLE_PAPER_IDS) <= set(GOLD_DEV_PAPER_IDS)
 
 
 # An example in the prompt is written as <example paper="ID">, then its JSON, then </example>.
@@ -658,6 +692,7 @@ def test_the_examples_in_the_prompt_are_valid_annotations(paper_id):
         # Each example is the writer's JSON of the experts' annotation of that LitXBench paper.
         assert example == json.loads(json.dumps(annotation_from_experiments(papers[found_id])))
         assert validate_annotation(example) == []
+        assert validate_annotation(example, allowed_properties=MATERIAL_PROPERTIES) == []
 
 
 def test_the_system_prompt_is_the_same_text_every_time():
@@ -668,10 +703,29 @@ def test_the_system_prompt_is_the_same_text_every_time():
 
 def test_the_system_prompt_names_every_process_kind_property_and_statistic():
     prompt = system_prompt(EXAMPLES)
-    for name in (*PROCESS_KINDS, *KNOWN_PROPERTIES, *STATISTICS):
+    for name in (*PROCESS_KINDS, *MATERIAL_PROPERTIES, *STATISTICS):
         assert re.search(rf"\b{name}\b", prompt), name
-    # Every property note is about a known property.
-    assert set(extract.PROPERTY_NOTES) <= set(KNOWN_PROPERTIES)
+    # Every property note is about a property that the extractor may use.
+    assert set(extract.PROPERTY_NOTES) <= set(MATERIAL_PROPERTIES)
+
+
+def test_the_system_prompt_lists_only_the_allowed_property_names():
+    prompt = system_prompt(EXAMPLES)
+    rules = prompt.split("# Worked examples")[0]  # the examples hold expert JSON, so look at the rules only
+    assert "Use only these names" in rules and "leave the value out" in rules
+    assert "When no name fits, write a short name" not in rules
+    for name in set(KNOWN_PROPERTIES) - set(MATERIAL_PROPERTIES):  # volume_fraction, phase_size, length
+        assert not re.search(rf"  - {name}\b", rules), name
+
+
+def test_the_system_prompt_states_the_three_process_rules_from_the_dev_papers():
+    rules = system_prompt(EXAMPLES).split("# Worked examples")[0]
+    # Milling powders together to make the alloy (e21020122).
+    assert "MechanicalAlloying, not PlanetaryMilling" in rules
+    # The melt temperature and AsCast (e21020169).
+    assert "The temperature of the melt goes on the melting step" in rules
+    # How the starting powder was made comes first (e21050448).
+    assert "how the starting powder or feedstock was made" in rules and "VacuumFurnace" in rules
 
 
 def test_the_system_prompt_states_the_annotation_rules():

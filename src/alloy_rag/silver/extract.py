@@ -100,7 +100,7 @@ from alloy_rag.silver.ledger import (
 from alloy_rag.silver.pool import candidate_text
 from alloy_rag.silver.schema import (
     ANNOTATION_SCHEMA,
-    KNOWN_PROPERTIES,
+    MATERIAL_PROPERTIES,
     PROCESS_KINDS,
     annotation_counts,
     annotation_from_experiments,
@@ -121,7 +121,9 @@ MAX_RECORDED_ERROR_CHARS = 300
 
 # The LitXBench papers whose expert annotations are the worked examples of the prompt (controller ruling R8). Each one
 # passes validate_annotation with no error, because the experts gave every one of its question rows a source.
-EXAMPLE_PAPER_IDS = ("doi_10_3390__e21030288", "doi_10_3390__e21050448", "doi_10_1038__s41598_017_16509_9")
+# Three dev gold papers whose expert annotations pass the validator with no error (calibration v2). They are dev
+# papers because the 13 test gold papers decide the calibration and must never teach the extractor by example.
+EXAMPLE_PAPER_IDS = ("doi_10_3390__e21050448", "doi_10_3390__e21020122", "doi_10_3390__coatings9010016")
 
 INSTRUCTION = (
     "Annotate this paper in the JSON format of the system prompt. Call validate to check your annotation, "
@@ -175,7 +177,7 @@ def example_ids_for(paper_id: str) -> tuple[str, str]:
     """The two example papers for this paper: the first two of EXAMPLE_PAPER_IDS that are not the paper itself.
 
     So a gold paper is never its own example. Worked example: "PMC123" gets the first two examples, and
-    "doi_10_3390__e21030288" (the first example) gets the second and the third.
+    "doi_10_3390__e21050448" (the first example) gets the second and the third.
     """
     others = [example_id for example_id in EXAMPLE_PAPER_IDS if example_id != paper_id]
     return others[0], others[1]
@@ -196,7 +198,7 @@ def _names_in_order(kinds) -> str:
 
 def _property_lines() -> list[str]:
     lines = []
-    for name in KNOWN_PROPERTIES:
+    for name in MATERIAL_PROPERTIES:
         note = PROPERTY_NOTES.get(name)
         lines.append(f"  - {name}: {note}" if note else f"  - {name}")
     return lines
@@ -287,6 +289,14 @@ def system_prompt(example_ids: tuple[str, str]) -> str:
         f"- A melting step ({melting}) must be directly followed by a casting step ({casting}).",
         "  Use AsCast when the ingot solidified where it was melted, such as an arc-melted button. Use",
         "  CastingUnspecified when the melt was cast in a way that the paper does not name.",
+        "- When the paper says how the starting powder or feedstock was made, those steps come first. For example, a",
+        "  powder that was melted in a vacuum furnace and then gas atomized starts with VacuumFurnace, then",
+        "  GasAtomization, before the steps that the paper itself did with the powder.",
+        "- The temperature of the melt goes on the melting step, never on the casting step. For example, an alloy",
+        "  induction melted at 1400 °C and left to solidify in its crucible is InductionMelting at 1400 °C, then AsCast.",
+        "- Milling elemental powders together to make the alloy is MechanicalAlloying, not PlanetaryMilling, even when",
+        "  the paper names a planetary mill. Use PlanetaryMilling and the other milling kinds only for milling a",
+        "  powder of an alloy that already exists.",
         "- Use the kind that names the paper's own word for the step: Homogenization when the paper says homogenized,",
         "  Annealing when it says annealed. When no kind fits a step, use the closest one and say what the step was",
         '  in its description, such as Annealing with "Aged at 600 °C.".',
@@ -329,10 +339,10 @@ def system_prompt(example_ids: tuple[str, str]) -> str:
         '  material and property, such as two grain sizes, one measured by "EBSD" and one by "optical microscopy".',
         "",
         "## Properties",
-        "- Use one of these names when one fits. Some names have a note on what they mean:",
+        "- Use only these names. validate refuses any other name. Some names have a note on what they mean:",
         *_property_lines(),
-        '- When no name fits, write a short name in lower case with underscores, such as "corrosion_potential" or',
-        '  "friction_coefficient".',
+        "- When no name fits a value, leave the value out. Do not write a value of one phase, such as a volume",
+        "  fraction, a phase size or a lattice parameter.",
         "",
         "## Sources",
         "- Every measurement needs a source: where the value is in the paper, so that it can be found again. Use the",
@@ -554,7 +564,7 @@ def _check(annotation, record: dict) -> list[str]:
     lacks "materials" ("materials: is missing; ...") and every other problem, and never raises on JSON data.
     """
     if isinstance(annotation, dict):
-        errors = validate_annotation(annotation)
+        errors = validate_annotation(annotation, allowed_properties=MATERIAL_PROPERTIES)
     else:
         found = _JSON_WORDS.get(type(annotation), type(annotation).__name__)
         errors = [f'annotation: must be an object such as {{"materials": [...]}}, not {found}']

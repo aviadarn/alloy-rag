@@ -16,6 +16,7 @@ from alloy_rag.questions import select_rows
 from alloy_rag.silver.schema import (
     ANNOTATION_SCHEMA,
     KNOWN_PROPERTIES,
+    MATERIAL_PROPERTIES,
     PROCESS_KINDS,
     QUALIFIERS,
     STATISTICS,
@@ -25,6 +26,7 @@ from alloy_rag.silver.schema import (
     silver_rows,
     validate_annotation,
 )
+from alloy_rag.splits import GOLD_DEV_PAPER_IDS
 
 GOLD_IDS = sorted(papers)  # the 19 LitXBench papers
 
@@ -258,6 +260,47 @@ def test_a_property_outside_the_known_names_stays_a_string():
     annotation = changed(("measurements", 0, "property", "corrosion_potential"))
     assert validate_annotation(annotation) == []
     assert silver_rows("PMC1", annotation)[0].property == "corrosion_potential"
+
+
+# --- The closed property list of the extractor (calibration v2) ---
+
+
+def test_the_material_properties_are_litxbench_alloy_names_and_the_dev_experts_names():
+    # The list is LitXBench's alloy-level names, then the other names that the experts use for material values in
+    # the 6 dev gold papers. No name comes from a test gold paper, because the test papers decide the calibration.
+    alloy_names = tuple(k.name for k in AlloyMeasurementKind)
+    assert MATERIAL_PROPERTIES[: len(alloy_names)] == alloy_names
+    dev_names = {
+        m["property"]
+        for paper_id in GOLD_DEV_PAPER_IDS
+        for material in annotation_from_experiments(papers[paper_id])["materials"]
+        for m in material["measurements"]
+    }
+    assert set(MATERIAL_PROPERTIES[len(alloy_names) :]) == dev_names - set(alloy_names)
+    assert len(MATERIAL_PROPERTIES) == len(set(MATERIAL_PROPERTIES)) == 41
+    assert {"grain_size", "corrosion_potential", "friction_coefficient"} <= set(MATERIAL_PROPERTIES)
+    # A volume fraction or a phase size belongs to one phase, and a lattice parameter is not a LitXBench name.
+    assert not {"volume_fraction", "phase_size", "length", "lattice_parameter"} & set(MATERIAL_PROPERTIES)
+
+
+def test_the_allow_list_refuses_a_name_outside_it_with_the_path():
+    annotation = changed(("measurements", 0, "property", "volume_fraction"))
+    error = (
+        "materials[0].measurements[0].property: 'volume_fraction' is not one of the allowed property names; "
+        "use a listed name, or leave this value out"
+    )
+    assert validate_annotation(annotation, allowed_properties=MATERIAL_PROPERTIES) == [error]
+
+
+def test_the_allow_list_accepts_a_listed_free_name():
+    annotation = changed(("measurements", 0, "property", "corrosion_potential"))
+    assert validate_annotation(annotation, allowed_properties=MATERIAL_PROPERTIES) == []
+
+
+def test_without_an_allow_list_any_name_is_still_accepted():
+    # The expert round trips and the old callers use no list, so their behaviour does not change.
+    annotation = changed(("measurements", 0, "property", "volume_fraction"))
+    assert validate_annotation(annotation) == []
 
 
 def test_counts():

@@ -13,6 +13,19 @@ SPLITS = ("dev", "test", "test2")
 TEST_SPLITS = ("test", "test2")
 SILVER_SPLITS = ("test2",)
 
+# The 6 LitXBench gold papers of the dev split, as the old build makes it (split_papers with seed 0). Calibration v2
+# of the silver extractor takes its rules and worked examples from these papers only, and decides pass or stop on
+# the other 13, so the 13 test papers never teach the extractor. tests/test_old_build_pinned.py checks that this
+# list is still the dev split. Example: "doi_10_3390__e21050448" is here, "doi_10_3390__e21030288" is a test paper.
+GOLD_DEV_PAPER_IDS: tuple[str, ...] = (
+    "doi_10_1038__ncomms10602",
+    "doi_10_3390__coatings9010016",
+    "doi_10_3390__e16020870",
+    "doi_10_3390__e21020122",
+    "doi_10_3390__e21020169",
+    "doi_10_3390__e21050448",
+)
+
 SILVER_NOTE = (
     "silver labels: the test2 questions come from LLM-written ground truth (Claude Opus 5.5) checked blind by "
     "GPT-6.2-Astra, not from experts; report them apart from the LitXBench numbers"

@@ -28,7 +28,7 @@ from litxbench.litxalloy import papers as litxbench_papers
 from alloy_rag.data.gold import export_gold_papers, gold_paper_ids
 from alloy_rag.silver import calibrate, check, collision, extract, pool, promote, questions, score
 from alloy_rag.silver.ledger import read_jsonl, silver_path
-from alloy_rag.silver.schema import annotation_from_experiments, validate_annotation
+from alloy_rag.silver.schema import MATERIAL_PROPERTIES, annotation_from_experiments, validate_annotation
 
 # The pool candidates and the LitXBench paper that each one stands in for.
 STAND_INS = {
@@ -50,13 +50,16 @@ def expert_annotation(paper_id: str) -> dict:
     """The experts' annotation of a LitXBench paper, as the extractor would submit it.
 
     The experts left some sources empty, which the validator refuses (ruling R9), so those get "Table 1". The
-    calibration does not compare sources, so this changes no match.
+    calibration does not compare sources, so this changes no match. The extractor may only use the names of
+    MATERIAL_PROPERTIES, so the values with another name, such as a "transverse_strength", are left out, as the
+    prompt tells the model to do. That lowers recall, but every value that is left still matches an expert row.
     """
     annotation = annotation_from_experiments(litxbench_papers[paper_id])
     for material in annotation["materials"]:
+        material["measurements"] = [m for m in material["measurements"] if m["property"] in MATERIAL_PROPERTIES]
         for measurement in material["measurements"]:
             measurement["source"] = measurement["source"] or "Table 1"
-    assert validate_annotation(annotation) == [], paper_id
+    assert validate_annotation(annotation, allowed_properties=MATERIAL_PROPERTIES) == [], paper_id
     return annotation
 
 
