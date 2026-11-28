@@ -34,9 +34,12 @@ from alloy_rag.silver.calibrate import (
 from alloy_rag.silver.extract import ANNOTATION_DIR, CALIBRATION_FILE, EXTRACT_FILE, calibration_problem
 from alloy_rag.silver.ledger import append_jsonl, silver_path
 from alloy_rag.silver.schema import annotation_from_experiments
+from alloy_rag.splits import GOLD_DEV_PAPER_IDS
 
-PAPER_A = "doi_10_3390__e21050448"  # 7 question rows
-PAPER_B = "doi_10_3390__e21030288"  # 8 question rows
+PAPER_A = "doi_10_3390__e21050448"  # 7 question rows, a dev paper
+PAPER_B = "doi_10_3390__e21030288"  # 8 question rows, a test paper
+# The expert question rows: 311 in all, 118 in the 6 dev papers and 193 in the 13 test papers.
+N_EXPERT, N_DEV_EXPERT, N_TEST_EXPERT = 311, 118, 193
 
 
 def event(
@@ -360,8 +363,14 @@ def test_writer_annotations_calibrate_perfectly_but_two_papers_are_an_incomplete
     assert len(report["failures"]) == 17
     assert {failure["stop"] for failure in report["failures"]} == {"not_run"}
     n_expert = sum(len(expert_rows(paper_id)) for paper_id in gold_paper_ids())
-    assert report["n_expert"] == n_expert == 311
-    assert report["precision"] == 1.0 and report["recall"] == pytest.approx(15 / 311)
+    n_dev = sum(len(expert_rows(paper_id)) for paper_id in GOLD_DEV_PAPER_IDS)
+    assert (n_expert, n_dev, n_expert - n_dev) == (N_EXPERT, N_DEV_EXPERT, N_TEST_EXPERT)
+    # The top level is the gate: the 13 test papers. PAPER_B is the only test paper with rows here.
+    assert report["n_expert"] == N_TEST_EXPERT
+    assert report["precision"] == 1.0 and report["recall"] == pytest.approx(8 / N_TEST_EXPERT)
+    assert report["groups"]["all"]["n_expert"] == N_EXPERT
+    assert report["groups"]["all"]["recall"] == pytest.approx(15 / N_EXPERT)
+    assert report["groups"]["dev"]["recall"] == pytest.approx(7 / N_DEV_EXPERT)
     assert report["cost_usd"] == pytest.approx(1.25)
     # 17 gold papers have no extract line, so a precision of 1.0 still does not pass (ruling R16).
     assert report["n_incomplete"] == 17 and report["passed"] is False
@@ -385,7 +394,8 @@ def test_real_extractor_failures_count_against_recall_and_do_not_block_a_pass(da
     report = calibration_report(data_v2)
 
     assert report["n_incomplete"] == 0 and report["passed"] is True
-    assert report["precision"] == 1.0 and report["recall"] == pytest.approx((311 - 15) / 311)
+    assert report["precision"] == 1.0 and report["recall"] == pytest.approx((N_TEST_EXPERT - 8) / N_TEST_EXPERT)
+    assert report["groups"]["all"]["recall"] == pytest.approx((N_EXPERT - 15) / N_EXPERT)
     assert {failure["stop"] for failure in report["failures"]} == {"turn_limit", "refusal"}
     assert verdict_line(report) == "PASS"
 
@@ -416,7 +426,10 @@ def test_a_failed_paper_counts_its_expert_rows_and_its_cost(data_v2):
     assert refused["precision"] is None and refused["recall"] == 0.0
     assert {"paper_id": PAPER_B, "stop": "refusal"} in report["failures"]
     assert report["cost_usd"] == pytest.approx(2.5)
-    assert report["matched_expert"] == 7 and report["recall"] == pytest.approx(7 / 311)
+    # PAPER_A is a dev paper, so its 7 matches count in the dev and all groups, not in the gate.
+    assert report["matched_expert"] == 0 and report["recall"] == 0.0
+    assert report["groups"]["all"]["matched_expert"] == 7
+    assert report["groups"]["all"]["recall"] == pytest.approx(7 / N_EXPERT)
 
 
 def test_an_ok_line_without_its_annotation_file_is_a_failure(data_v2):
@@ -452,7 +465,7 @@ def test_the_stop_rule_and_the_json_file(data_v2, tmp_path, capsys):
     assert printed[-1] == "STOP: precision 0.75 is under 0.80; do not run candidates"
     saved = json.loads(silver_path(data_v2, CALIBRATION_FILE).read_text(encoding="utf-8"))
     assert saved["precision"] == 0.75 and saved["passed"] is False
-    assert saved["recall"] == pytest.approx(6 / 311)
+    assert saved["recall"] == pytest.approx(6 / N_TEST_EXPERT)
     assert saved["miss_reasons"] == {"value": 2}
     assert {"precision_strict", "recall_strict", "miss_reasons_strict", "papers", "failures"} <= set(saved)
     assert "STOP: precision 0.75 is under 0.80" in out.read_text(encoding="utf-8")
@@ -506,3 +519,81 @@ def test_the_report_shows_both_matches_and_holds_no_source_text(data_v2):
     assert "LitXBench was published in April 2026" in markdown
     assert all(kind in markdown for kind in PREP_KINDS)
     assert "duration" in markdown and "statistic" in markdown and "percentile" in markdown
+
+
+# --- The gate: the 13 test gold papers (calibration v2) ---
+
+
+def all_values_wrong(paper_id: str) -> dict:
+    """The writer annotation of a paper with every value made wrong, so none of its rows matches."""
+    annotation = copy.deepcopy(writer_annotation(paper_id))
+    for material in annotation["materials"]:
+        for m in material["measurements"]:
+            m["value"] = 123456.0
+    return annotation
+
+
+def test_each_paper_knows_its_split(data_v2):
+    every_gold_paper(data_v2)
+    report = calibration_report(data_v2)
+    dev_ids = {paper_id for paper_id, entry in report["papers"].items() if entry["split"] == "dev"}
+    assert dev_ids == set(GOLD_DEV_PAPER_IDS)
+    assert sum(entry["split"] == "test" for entry in report["papers"].values()) == 13
+    assert report["gate_group"] == "test"
+
+
+def test_the_gate_uses_the_test_papers_only(data_v2):
+    # The dev papers tune the prompt, so even all-wrong dev papers do not block a pass.
+    every_gold_paper(data_v2, annotations={paper_id: all_values_wrong(paper_id) for paper_id in GOLD_DEV_PAPER_IDS})
+
+    report = calibration_report(data_v2)
+
+    assert report["passed"] is True and report["precision"] == 1.0
+    assert report["groups"]["test"]["precision"] == 1.0
+    assert report["groups"]["dev"]["precision"] == 0.0
+    assert report["groups"]["all"]["precision"] < PRECISION_STOP
+    assert verdict_line(report) == "PASS"
+
+
+def test_bad_test_papers_fail_even_with_perfect_dev_papers(data_v2):
+    test_ids = [paper_id for paper_id in gold_paper_ids() if paper_id not in GOLD_DEV_PAPER_IDS]
+    every_gold_paper(data_v2, annotations={paper_id: all_values_wrong(paper_id) for paper_id in test_ids})
+
+    report = calibration_report(data_v2)
+
+    assert report["passed"] is False and report["precision"] == 0.0
+    assert report["groups"]["dev"]["precision"] == 1.0
+    assert verdict_line(report) == "STOP: precision 0.00 is under 0.80; do not run candidates"
+
+
+def test_an_incomplete_dev_paper_still_blocks_a_pass(data_v2):
+    every_gold_paper(data_v2, stops={PAPER_A: "api_error"})
+
+    report = calibration_report(data_v2)
+
+    assert report["precision"] == 1.0 and report["n_incomplete"] == 1 and report["passed"] is False
+    assert verdict_line(report).startswith("STOP: calibration incomplete: 1 of 19 gold papers")
+
+
+def test_the_report_shows_the_gate_the_tuning_papers_and_all_papers(data_v2):
+    every_gold_paper(data_v2, annotations={PAPER_A: all_values_wrong(PAPER_A)})
+
+    markdown = format_report(calibration_report(data_v2))
+
+    assert "| Gate (13 test papers) |" in markdown
+    assert "| Tuning (6 dev papers, not the gate) |" in markdown
+    assert "| All 19 papers |" in markdown
+    assert "| Paper | Split | Stop |" in markdown
+    assert f"| {PAPER_A} | dev | submitted |" in markdown and f"| {PAPER_B} | test | submitted |" in markdown
+    assert "13 test gold papers" in markdown and "6 dev gold papers" in markdown
+
+
+def test_the_printed_summary_names_the_gate_and_all_papers(data_v2, tmp_path, capsys):
+    every_gold_paper(data_v2, annotations={PAPER_A: all_values_wrong(PAPER_A)})
+
+    main(["--data", str(data_v2), "--out", str(tmp_path / "calibration.md")])
+
+    summary = capsys.readouterr().out.strip().splitlines()[-2]
+    assert summary.startswith("gate, 13 test papers: precision 1.00 (strict 1.00), recall 1.00 (strict 1.00); ")
+    assert "all 19 papers: precision 0.98, recall 0.98; " in summary
+    assert summary.endswith(f"report written to {tmp_path / 'calibration.md'}")

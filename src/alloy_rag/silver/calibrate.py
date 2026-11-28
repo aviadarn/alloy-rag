@@ -81,6 +81,7 @@ from alloy_rag.silver.extract import (
 )
 from alloy_rag.silver.ledger import latest_by, read_jsonl, silver_path, spent_usd, write_json
 from alloy_rag.silver.schema import silver_rows
+from alloy_rag.splits import GOLD_DEV_PAPER_IDS
 from alloy_rag.units import to_gold_unit
 
 # The stop value is the very number that extract.calibration_problem checks, so the two can never disagree.
@@ -395,18 +396,32 @@ def _totals(entries: Iterable[dict]) -> dict:
     return totals
 
 
+# The group of gold papers whose precision decides the stop rule (calibration v2). The extractor's rules, worked
+# examples and extra property names come from the 6 dev gold papers, so a pass or a stop decided on those papers
+# would grade the extractor on what it was taught. The 13 test gold papers never taught it, so they decide.
+GATE_GROUP = "test"
+
+
+def _split_of(paper_id: str) -> str:
+    """ "dev" for one of the 6 dev gold papers, "test" for one of the other 13."""
+    return "dev" if paper_id in GOLD_DEV_PAPER_IDS else "test"
+
+
 def calibration_report(data_dir: Path) -> dict:
     """Compare the extractor's rows with the experts' rows on every gold paper, and decide the stop rule.
 
     It reads the kind "gold" lines of silver/extract.jsonl (the last line of each paper counts) and the annotations
     in silver/annotations/. Both sides go through select_rows. The report has, at the top level, the totals of the
-    lenient match (precision, recall, matched counts, miss_reasons), the same with the strict match (keys ending in
-    _strict), n_incomplete (the gold papers whose stop is in INCOMPLETE_STOPS), passed, precision_stop, the
-    extraction cost (cost_usd, the sum over all gold lines, retried ones included), the failures as
-    [{"paper_id", "stop"}], and papers: the same numbers for each gold paper, with its ok, stop and cost_usd.
-    passed is True only when n_incomplete is 0 and the lenient total precision is at least 0.80 (ruling R16). So a
-    gold run cut short after 2 papers does not pass, even with precision 1.0 on those 2 papers. A paper that ended
-    with a real extractor failure, such as "refusal", lowers recall but does not block a pass.
+    13 test gold papers, which are the gate: the lenient match (precision, recall, matched counts, miss_reasons) and
+    the strict match (keys ending in _strict). groups holds the same totals for "test", "dev" and "all", and
+    gate_group names the group at the top level. The report also has n_incomplete (the gold papers, of all 19,
+    whose stop is in INCOMPLETE_STOPS), passed, precision_stop, the extraction cost (cost_usd, the sum over all gold
+    lines, retried ones included), the failures as [{"paper_id", "stop"}], and papers: the same numbers for each
+    gold paper, with its split, ok, stop and cost_usd.
+    passed is True only when n_incomplete is 0 and the lenient precision of the test papers is at least 0.80
+    (rulings R16 and calibration v2). So a gold run cut short after 2 papers does not pass, even with precision 1.0
+    on those 2 papers, and all-wrong dev papers do not block a pass when the test papers are right. A paper that
+    ended with a real extractor failure, such as "refusal", lowers recall but does not block a pass.
     """
     lines = [line for line in read_jsonl(silver_path(data_dir, EXTRACT_FILE)) if line["kind"] == "gold"]
     last_lines = latest_by(lines)
@@ -422,13 +437,18 @@ def calibration_report(data_dir: Path) -> dict:
         extracted, stop = _extracted_rows(data_dir, paper_id, last_lines.get(paper_id))
         ok = extracted is not None
         cost = spent_usd([line for line in lines if line["paper_id"] == paper_id])
-        papers[paper_id] = {"ok": ok, "stop": stop, "cost_usd": cost} | _both_matches(
+        papers[paper_id] = {"split": _split_of(paper_id), "ok": ok, "stop": stop, "cost_usd": cost} | _both_matches(
             extracted or [], expert_by_paper[paper_id]
         )
         if not ok:
             failures.append({"paper_id": paper_id, "stop": stop})
 
-    totals = _totals(papers.values())
+    groups = {
+        "test": _totals(entry for entry in papers.values() if entry["split"] == "test"),
+        "dev": _totals(entry for entry in papers.values() if entry["split"] == "dev"),
+        "all": _totals(papers.values()),
+    }
+    totals = groups[GATE_GROUP]
     precision = totals["precision"]
     n_incomplete = sum(1 for entry in papers.values() if entry["stop"] in INCOMPLETE_STOPS)
     report = {
@@ -442,6 +462,7 @@ def calibration_report(data_dir: Path) -> dict:
     }
     # The other totals follow, each key once: the keys above are not written a second time.
     report |= {key: value for key, value in totals.items() if key not in report}
+    report |= {"groups": groups, "gate_group": GATE_GROUP}
     return report | {"cost_usd": spent_usd(lines), "n_papers": len(gold_ids), "failures": failures, "papers": papers}
 
 
@@ -538,33 +559,55 @@ overstates how well the extractor does on new papers.
 """
 
 
+PAPER_TABLE_HEADER = (
+    "| Paper | Split | Stop | Extracted rows | Expert rows | Precision | Recall | Strict precision | Strict recall"
+    " | Cost |"
+)
+
+
 def format_report(report: dict) -> str:
     """The calibration report in markdown: numbers, paper ids and field names only, never any text of a paper."""
     stop = f"{PRECISION_STOP:.2f}"
+    n_test = sum(entry["split"] == "test" for entry in report["papers"].values())
+    n_dev = sum(entry["split"] == "dev" for entry in report["papers"].values())
     if report["passed"]:
         decision = (
-            f"**PASS**: every gold paper has a finished extraction, and the total lenient precision"
-            f" {share_text(report['precision'])} is at least {stop}, so the candidate papers may run."
+            f"**PASS**: every gold paper has a finished extraction, and the lenient precision of the {n_test} test"
+            f" gold papers, {share_text(report['precision'])}, is at least {stop}, so the candidate papers may run."
         )
     else:
         decision = f"**{verdict_line(report)}**"
+    groups = report["groups"]
+    group_rows = [
+        (f"Gate ({n_test} test papers)", groups["test"]),
+        (f"Tuning ({n_dev} dev papers, not the gate)", groups["dev"]),
+        (f"All {report['n_papers']} papers", groups["all"]),
+    ]
     lines = [
         f"# Silver calibration on the {report['n_papers']} gold papers",
         "",
         decision,
         "",
-        f"The stop rule: the pipeline stops before any candidate paper when the total lenient precision is under {stop},",
-        "or when the calibration is incomplete: when a gold paper has no finished extraction (its stop is not_run,",
-        "annotation_missing or api_error).",
+        f"The stop rule: the pipeline stops before any candidate paper when the lenient precision of the {n_test} test",
+        f"gold papers is under {stop}, or when the calibration is incomplete: when any of the {report['n_papers']} gold",
+        "papers has no finished extraction (its stop is not_run, annotation_missing or api_error).",
+        "",
+        "Why only the test papers decide: the extractor's rules, its worked examples and its extra property names come",
+        f"from the {n_dev} dev gold papers. A precision on those papers grades the extractor on what it was taught, so",
+        f"it is shown below as tuning and does not decide. The {n_test} test gold papers never taught the extractor.",
         "",
         "## Totals",
         "",
-        "The totals add up the rows of all papers before dividing. A share is written with its counts, as matched/all.",
+        "The totals add up the rows of the papers before dividing. A share is written with its counts, as matched/all.",
+        "The lenient precision of the gate decides the stop rule.",
         "",
-        "| | Lenient (decides the stop rule) | Strict |",
-        "| --- | --- | --- |",
-        f"| Precision (extracted rows that match) | {_precision_text(report)} | {_precision_text(report, '_strict')} |",
-        f"| Recall (expert rows that are found) | {_recall_text(report)} | {_recall_text(report, '_strict')} |",
+        "| Papers | Lenient precision | Lenient recall | Strict precision | Strict recall |",
+        "| --- | --- | --- | --- | --- |",
+        *(
+            f"| {name} | {_precision_text(totals)} | {_recall_text(totals)} | {_precision_text(totals, '_strict')}"
+            f" | {_recall_text(totals, '_strict')} |"
+            for name, totals in group_rows
+        ),
         "",
         _MATCH_EXPLANATION,
         "## Per paper",
@@ -575,21 +618,30 @@ def format_report(report: dict) -> str:
         "calibration is incomplete and cannot pass. Other stops, such as turn_limit or refusal, are real failures of",
         "the extractor: they lower recall and do not block a pass.",
         "",
-        "| Paper | Stop | Extracted rows | Expert rows | Precision | Recall | Strict precision | Strict recall | Cost |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        PAPER_TABLE_HEADER,
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for paper_id, entry in report["papers"].items():
         lines.append(
-            f"| {paper_id} | {entry['stop']} | {entry['n_extracted']} | {entry['n_expert']} | {_precision_text(entry)}"
+            f"| {paper_id} | {entry['split']} | {entry['stop']} | {entry['n_extracted']} | {entry['n_expert']}"
+            f" | {_precision_text(entry)}"
             f" | {_recall_text(entry)} | {_precision_text(entry, '_strict')} | {_recall_text(entry, '_strict')}"
             f" | ${entry['cost_usd']:.2f} |"
         )
     lines += ["", "## Extracted rows that match nothing, by reason", "", _REASON_EXPLANATION]
     lenient, strict = report["miss_reasons"], report["miss_reasons_strict"]
-    reasons = list(lenient) + [reason for reason in strict if reason not in lenient]
+    lenient_all = groups["all"]["miss_reasons"]
+    reasons = list(lenient) + [reason for reason in (*strict, *lenient_all) if reason not in lenient]
+    reasons = list(dict.fromkeys(reasons))
     if reasons:
-        lines += ["| Reason | Lenient | Strict |", "| --- | --- | --- |"]
-        lines += [f"| {reason} | {lenient.get(reason, 0)} | {strict.get(reason, 0)} |" for reason in reasons]
+        lines += [
+            f"| Reason | Lenient, gate ({n_test} test papers) | Strict, gate | Lenient, all {report['n_papers']} papers |",
+            "| --- | --- | --- | --- |",
+        ]
+        lines += [
+            f"| {reason} | {lenient.get(reason, 0)} | {strict.get(reason, 0)} | {lenient_all.get(reason, 0)} |"
+            for reason in reasons
+        ]
     else:
         lines.append("No extracted row is a miss.")
     lines += ["", "## Failed papers", ""]
@@ -610,14 +662,19 @@ def format_report(report: dict) -> str:
 
 
 def _summary_line(report: dict, out: Path) -> str:
-    """One line with the numbers, such as "precision 0.89 (strict 0.70), recall 0.80 (strict 0.60), ..."."""
+    """One line with the numbers of the gate and of all papers, such as "gate, 13 test papers: precision 0.89
+    (strict 0.70), recall 0.80 (strict 0.60); all 19 papers: precision 0.85, recall 0.78; failed papers 0, ..."."""
 
     def text(share: float | None) -> str:
         return "none" if share is None else share_text(share)
 
+    n_test = sum(entry["split"] == "test" for entry in report["papers"].values())
+    every = report["groups"]["all"]
     return (
-        f"precision {text(report['precision'])} (strict {text(report['precision_strict'])}), "
-        f"recall {text(report['recall'])} (strict {text(report['recall_strict'])}), "
+        f"gate, {n_test} test papers: precision {text(report['precision'])}"
+        f" (strict {text(report['precision_strict'])}), "
+        f"recall {text(report['recall'])} (strict {text(report['recall_strict'])}); "
+        f"all {report['n_papers']} papers: precision {text(every['precision'])}, recall {text(every['recall'])}; "
         f"failed papers {len(report['failures'])}, cost ${report['cost_usd']:.2f}; report written to {out}"
     )
 
