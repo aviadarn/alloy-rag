@@ -4,7 +4,7 @@ This document tells the whole project in the order it was done: the setup, the d
 run, the retrieval v2 experiment, a check of the questions, and a try to add more test papers. All numbers come from
 the files in [`results/`](../results/). Percentages are rounded to one decimal place; intervals are 95 % paired or
 unpaired paper-level cluster bootstraps (B = 2000, seed 0) unless the line says otherwise. The answer runs finished
-on 2026-11-25, and the silver work of sections 8 and 9 ran from 2026-11-27 to 2026-11-30.
+on 2026-11-25, and the silver work of sections 8 to 10 ran from 2026-11-27 to 2026-11-30.
 
 ## 1. Summary
 
@@ -23,6 +23,7 @@ does it break, and which changes really help?
 | Question check (section 7) | GPT-6.2-Astra checked 50 random questions against their papers | All 50 gold values hold; 3 questions may allow a second reading |
 | Silver papers (section 8) | An LLM labels new papers, after a gate on the gold papers | Two tries, 0.37 and 0.69 against a bar of 0.80: stopped |
 | A second human team (section 9) | MPEA's hand labels against the same experts | Two human teams agree on 70 %; the extractor on 87 % by the same rule |
+| Answer gate (section 10) | Text, blind and judge checks of the silver answers, on the 6 dev gold papers | 41 % kept, 0.90 agree, about $10 of GPT checks per paper: stopped before the test papers |
 
 **What came out.**
 - **Search is the bottleneck.** Given the right chunk, the answer model is right on 93.8-100 % of questions.
@@ -39,7 +40,9 @@ does it break, and which changes really help?
 - **A larger test set with LLM-written labels was not built.** On 13 held-out gold papers, 69 % of the rows Claude
   Opus 5.5 wrote matched an expert row, against a bar of 80 % set in advance. A second human team (the MPEA
   dataset) agrees with the same experts on only 70 % of the values, and by that rule the extractor agrees on 87 %:
-  the bar asked for more than human agreement.
+  the bar asked for more than human agreement. A second gate that checks each answer with GPT kept 41 % of the
+  dev questions, with 0.90 of them agreeing with the experts, and cost about $10 of checks per paper, so it stopped
+  before the test papers (section 10).
 
 ## 2. Setup
 
@@ -378,7 +381,7 @@ third try would tune on the 13 papers that decide, and lowering the bar after se
 **Disclosures.** While diagnosing v1, I looked at the rows of 3 test papers (2157592, s41467_019_08460_2,
 met9030351); no v2 rule comes from what was seen only there. Claude Opus 5.5 may have seen LitXBench's annotations
 in training, which would make both tries look better than they would on new papers. The silver run cost $10.84
-(section 11).
+(section 12).
 
 ## 9. How strict was the bar: a second human team
 
@@ -413,7 +416,58 @@ size. The output is in [results/silver-human-vs-human.txt](../results/silver-hum
   off plots with a digitizer), so its disagreements are differences of convention as much as errors. And this rule
   ignores the process, which a silver question prints.
 
-## 10. What it all means
+## 10. Checking answers instead of style (stopped after the dev papers)
+
+**Why.** Section 9 showed that the calibration gate asked for more than two human teams agree on. So a second gate
+was built to measure what a test question needs: whether its answer is right as worded. Aviad chose this approach on
+2026-11-30 and asked for it to run with no person in the loop.
+
+**The checks.** Each silver question passes three checks, in order, and a failed check decides at once:
+1. **Text check (free):** the gold value is written as a number in the paper's own text.
+2. **Blind check:** GPT-6.2-Astra, given the paper but not the answer, gives the same value.
+3. **Judge check:** a second GPT-6.2-Astra session, given the paper, the question and the answer, confirms the value
+   for exactly this alloy, process and condition, sees no sibling value a reader could take instead, and finds no
+   wording that changes the answer.
+
+**The gate.** The kept answers of the gold papers are compared with the experts' rows (same alloy, property, test
+temperature and state). The bar, to be applied once on the 13 test gold papers, was at least 0.95 of the comparable
+kept answers in agreement (human level: where MPEA and the experts labelled the same alloy and property, they agree
+on 108 of 114 values), with at least 60 comparable. The 6 dev gold papers ran first, as tuning. The code is in
+`src/alloy_rag/silver/` (`textcheck.py`, `judge.py`, `kept.py`, `gate.py`, `autorun.py`), and the dev report is in
+[results/silver-answer-gate-dev.md](../results/silver-answer-gate-dev.md).
+
+**Dev result (6 papers, tuning only).**
+
+| | Questions |
+| --- | --- |
+| Built and worded | 131 |
+| Removed by the text check | 9 |
+| Removed by the blind check | 8 |
+| Removed by the judge check | 60 |
+| **Kept** | **54 (41 %)** |
+| Kept and comparable with an expert row | 41 |
+| Of those, agreeing with the experts | **37 (0.90, Wilson 95 % interval 0.77-0.96)** |
+
+- **The judge is what lifts the accuracy.** Without it, 114 questions would be kept and 0.78 of the comparable ones
+  (69 of 88) would agree; most of the difference is questions whose paper gives several values for the alloy.
+- **The judge also removes correct answers.** In 47 of its 60 rejections it said the value is not reported for
+  exactly this alloy, process and condition. Its notes point mostly to the project's own conventions, such as "23 °C"
+  written for a paper's "room temperature" or a melting time that the paper gives per melt, not to wrong values.
+- **The yield is low.** 41 % of the questions survive, and only 1 of the 6 papers would keep the 80 % of its
+  questions that promote asks for, so few new papers would reach test2.
+
+**Cost.** Every GPT call reads the whole paper, about 28,500 tokens. The calls ran through the Codex CLI, logged in
+with an OpenAI API key, and OpenAI cached none of it (0 cached tokens, also with one fixed working folder). The dev
+checks cost about $60 (236 calls, estimated at $8 per million input and $40 per million output tokens; the real price
+may be half), or about $10 per paper. Extracting a paper with Claude Opus 5.5 costs about $0.26, so checking cost
+about 40 times as much as labelling. The 13 test papers would have cost about $95, and the candidate papers about
+$250, against a cap of $150.
+
+**Verdict: stopped before the test papers.** The dev accuracy is under the bar, the yield is low, and the test gate
+alone would pass the cap. No test paper was checked, so the bar was never applied, test2 stays unbuilt, and the 13
+test papers stay unseen by this gate.
+
+## 11. What it all means
 
 - **For this system, search is the limit.** With the gold chunk in hand, the answer step is right on 93.8-100 % of
   questions, and most failures of every search row are "gave up, the gold chunk was not retrieved". One sentence
@@ -426,8 +480,11 @@ size. The output is in [results/silver-human-vs-human.txt](../results/silver-hum
   one team's conventions (which composition, which property name, how a process chain is written). It did its job
   of keeping unchecked labels out of the scores, but a fair gate for silver labels checks each answer against the
   paper, with a bar set from how often humans agree.
+- **Checking an answer costs more than writing it.** The answer gate's GPT checks raised the agreement of the kept
+  answers from 0.78 to 0.90, but kept only 41 % of the questions and cost about 40 times the labelling (section 10).
+  A check that reads the whole paper per question needs a cached prompt to be affordable.
 
-## 11. Cost
+## 12. Cost
 
 | Item | Cost |
 | --- | --- |
@@ -438,18 +495,20 @@ size. The output is in [results/silver-human-vs-human.txt](../results/silver-hum
 | v2 dev and test answer runs | $15.74 |
 | Silver quality score (Claude Haiku 5.5) | $0.28 |
 | Silver calibration v1 and v2 (Claude Opus 5.5, 19 gold papers each) | $10.56 |
-| **Total (Anthropic API)** | **$116.02** |
+| Answer gate: wording the dev gold-paper questions (Claude Opus 5.5) | $0.52 |
+| **Total (Anthropic API)** | **$116.54** |
+| Answer gate: dev GPT checks (OpenAI API through the Codex CLI, estimated from the token counts) | about $60 |
 
 The retrieval-only sweep, the comparison with MPEA and every test of the code cost nothing.
 
-## 12. Limitations
+## 13. Limitations
 
 - **Small sample.** 19 gold papers: 6 for dev and 13 for test. Intervals are wide, and section 5 shows how far a
   dev result can move.
 - **Partial gold location.** hit@k exists only where the gold chunk can be located (81 of 175 answerable test
   questions). value@k covers everything, but it can count a coincidental number.
-- **No second test set.** The silver test2 split stopped at its quality gate (section 8), so every test number
-  rests on the 13 LitXBench test papers.
+- **No second test set.** The silver test2 split stopped at its quality gate (section 8), and the answer gate
+  stopped after the dev papers (section 10), so every test number rests on the 13 LitXBench test papers.
 - **One domain.** High-entropy alloys from one benchmark.
 - **One answer model.** Claude Opus 5.5 at effort low; other models may abstain less and guess more.
 - **Interval coverage.** With 13 clusters, the bootstrap covers about 91 % for a nominal 95 %.
@@ -457,7 +516,7 @@ The retrieval-only sweep, the comparison with MPEA and every test of the code co
 - **One test question has two valid readings.** q0267 accepts only one of two grain sizes the paper reports for
   the same treatment, which costs some rows about 0.6 points (section 7).
 
-## 13. What I would try next
+## 14. What I would try next
 
 - **Quote questions (77.4 %).** Better retrieval for prose: a sentence-level index or a small window around each
   number.
@@ -465,6 +524,6 @@ The retrieval-only sweep, the comparison with MPEA and every test of the code co
   made-up answers.
 - **A table-aware reranker.** Or rerank only text chunks and pass tables through.
 - **A larger corpus.** The whole-paper row stops being possible there, so search quality matters more.
-- **Check silver answers, not style.** Keep an LLM-written question only when its value is in the paper text and
-  a second model, reading the paper blind, gives the same answer. Then measure the error rate by hand on a sample,
-  against a bar set from how often humans agree (section 9).
+- **A cheaper, better-taught answer gate.** Run the checks through an API that caches the paper text (one paper,
+  many questions), and tell the judge the project's own conventions ("23 °C" means room temperature); then the
+  answer gate of section 10 could run on the test papers for a fraction of its cost.

@@ -15,6 +15,7 @@ no paper text.
 | `question-check-gpt-6.2-astra.csv` | GPT-6.2-Astra's verdict on 50 random questions |
 | `silver-calibration.md`, `silver-calibration-v1.md` | How well the silver extractor matches the LitXBench experts on the 19 gold papers (`silver.calibrate`): precision and recall, lenient and strict, the misses by field, and the failed papers. `silver-calibration.md` is v2, decided on the 13 test gold papers; `silver-calibration-v1.md` is the first try, decided on all 19. Both stopped the pipeline. Numbers and paper ids only |
 | `silver-human-vs-human.txt` | The MPEA human team and the silver extractor v2, each against the LitXBench experts, on the 18 gold papers that MPEA also covers (`analysis/mpea_vs_litxbench.py`). Numbers and paper ids only |
+| `silver-answer-gate-dev.md` | The answer gate on the 6 dev gold papers (`silver.gate --report`): the questions each check removed, the kept ones, and how they compare with the experts. Numbers, qids and paper ids only |
 | `test2-*.txt` | The same kinds of files as above, for the **silver** test2 split (`score --compare`, `--aa`, `--paired`). Every printout carries the silver note: test2 labels are LLM-written and checked blind, and are reported apart from the LitXBench numbers. Not produced: the calibration stopped the pipeline |
 
 The pre-registered comparisons are `paired-test-bm25-vs-test-hybrid.txt`,

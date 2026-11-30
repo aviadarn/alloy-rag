@@ -25,6 +25,9 @@ The whole project in the order it was done, with every number: [analysis/RESULTS
 7. **Tried to grow the test set.** An LLM labelled new papers, after a gate on the gold papers. Its labels matched
    the experts on 69 %, under a bar of 80 % set in advance, so the extra test set was not built.
 8. **Asked how strict that bar was.** A second human team matches the same experts on only 70 %.
+9. **Tried a second gate that checks each answer.** GPT checked the answers on the 6 dev papers: 41 % of the
+   questions survived, 0.90 of them matched the experts, and the checks cost about $10 per paper, so it stopped
+   before the test papers.
 
 ## Results on the test split
 
@@ -79,6 +82,9 @@ for any choice, and the analysis was pre-registered before the first test run
    experts on 69 %, under a bar of 80 %. But a second human team matches the same experts on only 70 % of the
    values, and by that same rule the LLM matches 87 %. The misses are conventions, such as how an alloy's
    composition or process chain is written, not wrong numbers.
+8. **Checking an answer can cost more than writing it.** A second gate that had GPT check every answer raised the
+   share of correct kept answers from 0.78 to 0.90, but kept only 41 % of the questions and cost about 40 times as
+   much as the labelling, because each check read the whole paper and nothing was cached.
 
 ## Pre-registered verdicts
 
@@ -130,9 +136,11 @@ dataset then gave a second human team to compare with, because it labels 18 of t
 | MPEA, a second human team, 12 test papers | Alloy, property, value and test temperature only | 70 % |
 | Silver extractor, the same 12 test papers | Alloy, property, value and test temperature only | 87 % |
 
-The bar asked for more than two human teams agree on. The stop stands, because the bar was set in advance; a next
-try should check each answer against the paper, not against one team's style
-([details](analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers)).
+The bar asked for more than two human teams agree on. The stop stands, because the bar was set in advance. A second
+gate then checked each answer with GPT instead of the style: on the 6 dev papers it kept 41 % of the questions, 0.90
+of them matched the experts (under its bar of 0.95), and the checks cost about $10 per paper, so it stopped before
+the test papers ([details](analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers),
+[the answer gate](analysis/RESULTS.md#10-checking-answers-instead-of-style-stopped-after-the-dev-papers)).
 
 ## How it works
 
@@ -218,7 +226,7 @@ numeric outputs behind this page are in [results/](results/).
 | Path | What it holds |
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
-| `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, blind check, promote, and the calibration. It stopped at the calibration, so it produced no test2 files |
+| `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, the text, blind and judge checks, promote, the calibration and the answer gates, and the automated run. Both gates stopped it, so it produced no test2 files |
 | `tests/` | 1304 tests with fake clients and fake encoders; no network |
 | `analysis/` | The results notes, the pre-registrations, the v2 exploratory plan, and the MPEA comparison script |
 | `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |

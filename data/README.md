@@ -212,7 +212,10 @@ says so.
 **Status (2026-11-30): the calibration gate stopped twice and was replaced by the answer gate.** Both calibration
 runs were under the 0.80 bar (lenient precision 0.37, then 0.69 on the 13 test gold papers), and a second human team
 agrees with the same experts on only 0.70 of the values ([analysis/RESULTS.md](../analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers),
-sections 8 and 9). The answer gate below now decides whether the candidates run.
+sections 8 and 9). The answer gate below replaced it, ran on the 6 dev gold papers only, and stopped before the
+test papers: 41 % of the questions were kept, 0.90 of them agreed with the experts, and the GPT checks cost about $10
+per paper ([analysis/RESULTS.md](../analysis/RESULTS.md#10-checking-answers-instead-of-style-stopped-after-the-dev-papers),
+section 10). No candidate paper was extracted.
 
 ### The answer gate (replaces the calibration gate)
 
