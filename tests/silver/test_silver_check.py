@@ -363,3 +363,27 @@ def test_queued_questions_never_start_when_the_main_thread_fails(data_v2, monkey
     with pytest.raises(OSError):
         run_checks(data_v2, runner, workers=1)
     assert len(calls) < 10
+
+
+def test_run_checks_with_explicit_questions_file_and_texts_reads_nothing_of_test2(data_v2, tmp_path):
+    qs = paper_questions(5, paper="GOLD1")
+    texts = []
+    out = tmp_path / "gate" / "check.jsonl"
+
+    def text_of(paper_id):
+        texts.append(paper_id)
+        return "GOLD PAPER TEXT"
+
+    prompts = []
+    result = run_checks(
+        data_v2,
+        lambda prompt, schema: prompts.append(prompt) or found(),
+        workers=1,
+        questions=qs,
+        check_path=out,
+        text_of=text_of,
+    )
+
+    assert result["passed"] == 5 and texts == ["GOLD1"]
+    assert all("GOLD PAPER TEXT" in p for p in prompts)
+    assert len(read_jsonl(out)) == 5 and not silver_path(data_v2, CHECK_FILE).exists()

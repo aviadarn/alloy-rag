@@ -96,11 +96,19 @@ def validate_answer(answer: object) -> dict:
     return answer
 
 
-def codex_runner(prompt: str, schema: dict, reasoning: str = CODEX_REASONING, timeout_s: int = TIMEOUT_S) -> dict:
+def codex_runner(
+    prompt: str,
+    schema: dict,
+    reasoning: str = CODEX_REASONING,
+    timeout_s: int = TIMEOUT_S,
+    validate: Callable[[object], dict] = validate_answer,
+) -> dict:
     """Ask Codex one question in a fresh, empty folder, and return its answer.
 
-    The prompt goes on stdin. The work folder (-C) stays empty and writes are blocked. Reads elsewhere are possible, so the prompt forbids them. The schema
-    and the output file live in a second folder. Both folders are removed afterwards.
+    The prompt goes on stdin. The work folder (-C) stays empty and writes are blocked. Reads elsewhere are possible,
+    so the prompt forbids them. The schema and the output file live in a second folder. Both folders are removed
+    afterwards. validate checks the answer against its schema and raises CheckError when it does not fit: the blind
+    check uses validate_answer, and the judge check passes its own validate_judgement.
     """
     with (
         tempfile.TemporaryDirectory(prefix="codex-work-") as work,
@@ -124,7 +132,7 @@ def codex_runner(prompt: str, schema: dict, reasoning: str = CODEX_REASONING, ti
             answer = json.loads(out_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise CheckError(f"codex output is not JSON: {error}") from error
-    return validate_answer(answer)
+    return validate(answer)
 
 
 def question_sha256(question_text: str) -> str:
@@ -228,34 +236,40 @@ def _check_one(question: dict, paper_text: str, runner: Runner) -> dict:
     return line
 
 
-def run_checks(data_dir: Path, runner: Runner, workers: int = WORKERS, limit: int | None = None) -> dict:
-    """Check the questions of the eligible papers that have no finished line yet. Returns the counts of this run.
+def unfinished_questions(questions: list[dict], lines: list[dict], limit: int | None = None) -> list[dict]:
+    """The questions of the eligible papers that no line finished yet, in file order, at most limit of them.
 
     A finished line is one that is_finished_check accepts for the question as it is now: its error is null, and it
     checked this question text against this gold value and unit. Any other line does not count, so that question is
-    asked again. A thread pool runs the runner; the main thread appends each finished line to check.jsonl.
+    asked again. Worked example: q1 has an error line, q2 a finished one, so only q1 is returned.
     """
-    questions = read_jsonl(silver_path(data_dir, QUESTIONS_FILE))
     papers = eligible_papers(questions)
-    check_path = silver_path(data_dir, CHECK_FILE)
     lines_by_qid: dict[str, list[dict]] = {}
-    for line in read_jsonl(check_path):
+    for line in lines:
         lines_by_qid.setdefault(line["qid"], []).append(line)
 
     def done(question: dict) -> bool:
         return any(is_finished_check(line, question) for line in lines_by_qid.get(question["qid"], []))
 
     todo = [q for q in questions if q["paper_id"] in papers and not done(q)]
-    if limit is not None:
-        todo = todo[:limit]
-    texts = {paper_id: candidate_text(data_dir, paper_id) for paper_id in {q["paper_id"] for q in todo}}
+    return todo if limit is None else todo[:limit]
+
+
+def run_pool(todo: list[dict], ask: Callable[[dict], dict], out_path: Path, workers: int) -> dict:
+    """Ask every question of todo in a thread pool, and append each line to out_path from the main thread only.
+
+    ask turns one question into its line, whose "passed" is True, False or None (None is a Codex error, asked again
+    on the next run). Returns {"asked", "passed", "failed", "errors", "by_paper"}. The blind check and the judge
+    check both use it, so both keep the same resume and error rules.
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     result = {"asked": len(todo), "passed": 0, "failed": 0, "errors": 0, "by_paper": {}}
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = [pool.submit(_check_one, q, texts[q["paper_id"]], runner) for q in todo]
+        futures = [pool.submit(ask, q) for q in todo]
         for future in as_completed(futures):
             line = future.result()
-            append_jsonl(check_path, line)
+            append_jsonl(out_path, line)
             key = "errors" if line["passed"] is None else ("passed" if line["passed"] else "failed")
             result[key] += 1
             result["by_paper"].setdefault(line["paper_id"], Counter())[key] += 1
@@ -263,6 +277,32 @@ def run_checks(data_dir: Path, runner: Runner, workers: int = WORKERS, limit: in
         # On Ctrl-C or an exception, queued questions must not start. One that is already running may finish.
         pool.shutdown(wait=False, cancel_futures=True)
     return result
+
+
+def run_checks(
+    data_dir: Path,
+    runner: Runner,
+    workers: int = WORKERS,
+    limit: int | None = None,
+    *,
+    questions: list[dict] | None = None,
+    check_path: Path | None = None,
+    text_of: Callable[[str], str] | None = None,
+) -> dict:
+    """Check the questions of the eligible papers that have no finished line yet. Returns the counts of this run.
+
+    By default it checks the test2 questions (silver/questions.jsonl) against the candidate texts and writes
+    silver/check.jsonl. The answer gate passes its own gold-paper questions, its own check file and a text_of that
+    reads papers/gold/, so its lines never mix with the test2 ones. See unfinished_questions for the resume rule and
+    run_pool for the threads.
+    """
+    if questions is None:
+        questions = read_jsonl(silver_path(data_dir, QUESTIONS_FILE))
+    check_path = check_path or silver_path(data_dir, CHECK_FILE)
+    text_of = text_of or (lambda paper_id: candidate_text(data_dir, paper_id))
+    todo = unfinished_questions(questions, read_jsonl(check_path), limit)
+    texts = {paper_id: text_of(paper_id) for paper_id in dict.fromkeys(q["paper_id"] for q in todo)}
+    return run_pool(todo, lambda q: _check_one(q, texts[q["paper_id"]], runner), check_path, workers)
 
 
 def main(argv: list[str] | None = None) -> None:
