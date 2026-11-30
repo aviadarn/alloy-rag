@@ -55,7 +55,7 @@ from alloy_rag.data.ground_truth import GroundTruthRow, classify_source, write_g
 from alloy_rag.data.text_format import normalize_inline
 from alloy_rag.questions import count_distractor_mentions
 from alloy_rag.silver import collision
-from alloy_rag.silver.check import CHECK_FILE, is_finished_check
+from alloy_rag.silver.check import CHECK_FILE
 from alloy_rag.silver.extract import (
     ANNOTATION_DIR,
     EXTRACT_FILE,
@@ -64,6 +64,8 @@ from alloy_rag.silver.extract import (
     SKIPPED_STOP,
     skip_reason,
 )
+from alloy_rag.silver.judge import JUDGE_FILE
+from alloy_rag.silver.kept import combined_checks, counting_lines
 from alloy_rag.silver.ledger import latest_by, read_jsonl, silver_path
 from alloy_rag.silver.pool import CANDIDATE_DIR, POOL_FILE, candidate_text
 from alloy_rag.silver.questions import MIN_ANSWERABLE, QUESTIONS_FILE, eligible_papers
@@ -176,29 +178,13 @@ class _Records:
     threshold: int | None  # the lowest gold rubric total
     extract: dict[str, dict]  # the latest candidate line of extract.jsonl, in extraction order (_extraction_order)
     questions: dict[str, list[dict]]  # the test2 questions of each paper, in file order
-    checks: dict[str, dict]  # the check line that counts for each qid (see _checks_by_qid)
+    checks: dict[str, dict]  # the blind check line that counts for each qid (see _checks_by_qid)
+    kept: dict[str, dict]  # the text, blind and judge checks of each qid combined (kept.combined_checks)
 
 
 def _checks_by_qid(lines: list[dict], questions: dict[str, dict]) -> dict[str, dict]:
-    """The check line that counts for each qid: the latest finished line, or else the latest error line.
-
-    questions maps each qid to its record of now. A line with no error counts only when it checked that record
-    (check.is_finished_check). Any other line with no error is stale: it checked another wording or another gold
-    value, so it is left out, as if it were never written, and the question stays pending until it is checked
-    again. A line of a qid that is not in questions is left out too.
-    Worked example: q1 has an error line and then a finished line, so the finished line counts. An error line after
-    a finished line does not hide it. A later finished line replaces an earlier one. Once q1 is worded again, its
-    old finished line is stale, so only the error line is left, and q1 is pending.
-    """
-    checks: dict[str, dict] = {}
-    for line in lines:
-        question = questions.get(line["qid"])
-        if question is None or (line["error"] is None and not is_finished_check(line, question)):
-            continue
-        old = checks.get(line["qid"])
-        if line["error"] is None or old is None or old["error"] is not None:
-            checks[line["qid"]] = line
-    return checks
+    """The blind check line that counts for each qid. The rule lives in kept.counting_lines, shared with the judge."""
+    return counting_lines(lines, questions)
 
 
 def _extraction_order(lines: list[dict]) -> dict[str, dict]:
@@ -220,14 +206,20 @@ def _read_records(data_dir: Path) -> _Records:
     questions: dict[str, list[dict]] = {}
     for record in read_jsonl(silver_path(data_dir, QUESTIONS_FILE)):
         questions.setdefault(record["paper_id"], []).append(record)
+    by_qid = {q["qid"]: q for paper in questions.values() for q in paper}
+    check_lines = read_jsonl(silver_path(data_dir, CHECK_FILE))
     return _Records(
         pool=latest_by(read_jsonl(silver_path(data_dir, POOL_FILE)), "pmcid"),
         scores=scores,
         threshold=gold_threshold(list(scores.values())),
         extract=_extraction_order(extract_lines),
         questions=questions,
-        checks=_checks_by_qid(
-            read_jsonl(silver_path(data_dir, CHECK_FILE)), {q["qid"]: q for paper in questions.values() for q in paper}
+        checks=_checks_by_qid(check_lines, by_qid),
+        kept=combined_checks(
+            by_qid,
+            check_lines,
+            read_jsonl(silver_path(data_dir, JUDGE_FILE)),
+            lambda paper_id: candidate_text(data_dir, paper_id),
         ),
     )
 
@@ -350,7 +342,7 @@ def _decide(data_dir: Path, target: int, records: _Records, gold_texts: dict, di
                 f"{n_answerable} answerable questions, fewer than {MIN_ANSWERABLE}, so not checked",
             )
             continue
-        verdict = verdicts[paper_id] = paper_verdict(own, records.checks)
+        verdict = verdicts[paper_id] = paper_verdict(own, records.kept)
         if verdict["status"] != "pass":
             finish(entry, "pending" if verdict["status"] == "pending" else "dropped_check", verdict["reason"])
             continue

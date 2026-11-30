@@ -26,7 +26,7 @@ import pytest
 from litxbench.litxalloy import papers as litxbench_papers
 
 from alloy_rag.data.gold import export_gold_papers, gold_paper_ids
-from alloy_rag.silver import calibrate, check, collision, extract, pool, promote, questions, score
+from alloy_rag.silver import calibrate, check, collision, extract, judge, pool, promote, questions, score
 from alloy_rag.silver.ledger import read_jsonl, silver_path
 from alloy_rag.silver.schema import MATERIAL_PROPERTIES, annotation_from_experiments, validate_annotation
 
@@ -235,6 +235,17 @@ def test_the_whole_silver_pipeline_runs_offline_and_promote_is_stable(world, mon
     check.main(["--data", str(data), "--workers", "3"])
     check_lines = read_jsonl(silver_path(data, check.CHECK_FILE))
     assert all(line["error"] is None and line["question_sha256"] for line in check_lines)
+    # The judge confirms every question, and its lines are kept apart from the check lines.
+    confirm = {"reported_exactly": True, "sibling_risk": False, "wording_changes_answer": False, "note": "ok"}
+    unanswerable = {**confirm, "reported_exactly": False}
+    by_text = {q["question"]: q for q in built}
+
+    def fake_judge(prompt: str, schema: dict) -> dict:
+        asked = next(q for text, q in by_text.items() if f"QUESTION\n========\n{text}" in prompt)
+        return confirm if asked["answerable"] else unanswerable
+
+    judged = judge.run_judge(data, fake_judge, workers=3)
+    assert judged["errors"] == 0 and judged["asked"] > 0
 
     # A rerun of every step pays nothing: each paid item is finished, and each check line still matches its question.
     calls = world.opus.n_calls

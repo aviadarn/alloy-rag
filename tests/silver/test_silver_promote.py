@@ -17,6 +17,7 @@ from alloy_rag.data.ground_truth import GroundTruthRow, classify_source
 from alloy_rag.silver import collision
 from alloy_rag.silver.check import CHECK_FILE
 from alloy_rag.silver.extract import ANNOTATION_DIR, EXTRACT_FILE, SKIPPED_COLLISION_STOP, SKIPPED_STOP
+from alloy_rag.silver.judge import JUDGE_FILE
 from alloy_rag.silver.ledger import append_jsonl, read_jsonl, silver_path
 from alloy_rag.silver.pool import CANDIDATE_DIR, POOL_FILE
 from alloy_rag.silver.promote import (
@@ -199,6 +200,12 @@ def check_line(q: dict, passed: bool = True, error: str | None = None) -> dict:
     }
 
 
+def judge_line(q: dict, passed: bool = True) -> dict:
+    """A judge line: a passing one confirms the gold value, a failing one sees a sibling value."""
+    reason = "the judge confirmed the value" if passed else "a reader could reach a sibling value"
+    return check_line(q) | {"passed": passed, "reason": reason}
+
+
 def add_distractor(folder: Path, pmcid: str, text: str, gold_mentions_max: int = 0) -> None:
     """Add a kept distractor: its text in papers/distractors and its row at the end of distractors.csv."""
     (folder / "papers" / "distractors" / f"{pmcid}.md").write_text(text, encoding="utf-8")
@@ -281,6 +288,8 @@ def promote_world(data_v2: Path) -> tuple[Path, Path]:
                 append_jsonl(silver_path(data_v2, CHECK_FILE), check_line(record, error="CheckError: codex timed out"))
                 continue
             append_jsonl(silver_path(data_v2, CHECK_FILE), check_line(record, passed=not failed))
+            # The judge confirms every question; a test that needs a judge failure appends one.
+            append_jsonl(silver_path(data_v2, JUDGE_FILE), judge_line(record))
     return data_v2, base
 
 
@@ -529,7 +538,8 @@ def rewrite_questions(data_dir: Path, change) -> None:
 
 @pytest.mark.parametrize(
     "field, value",
-    [("question", "A new wording of the question?"), ("gold_value", 1300.0), ("gold_unit", "gigapascal")],
+    # 400 is written in the paper (TABLE_QUOTE), so the text check passes and only the stale check line matters.
+    [("question", "A new wording of the question?"), ("gold_value", 400.0), ("gold_unit", "gigapascal")],
 )
 def test_a_check_line_of_another_question_text_or_gold_value_is_not_finished(promote_world, field, value):
     data_v2, base = promote_world
@@ -625,7 +635,7 @@ def test_the_silver_record_csvs(promote_world):
     assert {row["paper_id"] for row in dropped} == {"PMC903"} and len(dropped) == 10
     failing = [row for row in dropped if row["gpt_value"] == "900"]
     assert len(failing) == 3 and {row["gpt_unit"] for row in failing} == {"MPa"}
-    assert failing[0]["reason"] == "GPT answered 900 megapascal; gold 1250 megapascal"
+    assert failing[0]["reason"] == "blind check: GPT answered 900 megapascal; gold 1250 megapascal"
 
 
 def test_a_second_run_is_byte_identical_and_restores_a_distractor(promote_world):
@@ -860,3 +870,26 @@ def test_main_refuses_the_same_or_nested_folders(promote_world, capsys):
     with pytest.raises(ValueError, match="same folder"):
         promote(data_v2, data_v2)
     assert snapshot(data_v2.parent) == before
+
+
+# --- The judge check (silver answer gate, Task 4) ---
+
+
+def test_a_question_that_fails_the_judge_is_dropped(promote_world):
+    data_v2, base = promote_world
+    q = next(q for q in silver_questions(data_v2, "PMC900") if q["answerable"])
+    append_jsonl(silver_path(data_v2, JUDGE_FILE), judge_line(q, passed=False))
+
+    verdict = decide(data_v2, base)["verdicts"]["PMC900"]
+
+    assert q["qid"] not in verdict["kept"]
+    assert {"qid": q["qid"], "reason": "judge check: a reader could reach a sibling value"} in verdict["dropped"]
+
+
+def test_a_paper_without_judge_lines_is_pending(promote_world):
+    data_v2, base = promote_world
+    path = silver_path(data_v2, JUDGE_FILE)
+    kept_lines = [line for line in read_jsonl(path) if line["paper_id"] != "PMC900"]
+    path.write_text("".join(json.dumps(line) + "\n" for line in kept_lines), encoding="utf-8")
+
+    assert statuses(decide(data_v2, base))["PMC900"] == "pending"
