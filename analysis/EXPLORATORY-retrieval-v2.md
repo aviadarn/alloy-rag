@@ -86,3 +86,8 @@ in a new pre-registered run.
 
 Before any new row is trusted, R0 and R1 must reproduce the retrieved chunk ids of the paid runs dev-hybrid and
 dev-hybrid-ctx exactly, question by question, on the CPU with bge-small, and their hit@10 must be 0.7677 and 0.9091.
+
+## Addendum (2026-11-30)
+Every row of this plan stayed on dev. Afterwards, the best-of row (BEST) ran once on test under its own
+pre-registration, analysis/PREREGISTRATION-v2-test.md, which is why "v2 never runs on the test split" above held
+only for this plan's exploratory rows.

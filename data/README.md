@@ -126,8 +126,9 @@ Sensitivity, over the 187 candidates whose text was fetched (the list has 450):
 **Gold alloys below the threshold stay in.** 56 of the 150 kept distractors mention a gold alloy 1 to 4 times
 (33 papers once, 10 twice, 5 three times, 8 four times). So a gold alloy is not unique to its paper: 112 of the 321
 questions have an alloy that at least one kept distractor mentions. Each question records this in its
-`distractor_alloy_mentions` field (see below). The "answered from another paper" metric will show whether these
-mentions mislead the answer step.
+`distractor_alloy_mentions` field (see below). The "answered from another paper" metric measures whether these
+mentions mislead the answer step: on test, only fixed windows and dense weight 3 answered one question each from
+another paper (analysis/RESULTS.md, section 4).
 
 ## Numbers from the build
 
@@ -178,8 +179,8 @@ Without `--llm` nothing goes over the network and no client is created. The ques
 wording, except those with a saved wording in `questions_wording_progress.jsonl` whose template is unchanged: an
 offline rebuild reuses those paid wordings and prints how many were reused and how many stayed template. With `--llm`, Claude
 Opus 5.5 rewords every question, and automatic checks make sure the new wording still names the exact alloy and
-process and never states the answer. This needs an API key (`ANTHROPIC_API_KEY`, or `ant auth login`) and costs
-about $2. It also writes `questions_cost.json`, and it saves each finished question to
+process and never states the answer. This needs an API key (`ANTHROPIC_API_KEY`, or `ant auth login`) and cost
+$1.15 for the 321 questions. It also writes `questions_cost.json`, and it saves each finished question to
 `questions_wording_progress.jsonl` (gitignored), so a rerun after a crash only pays for the rest. A wrong key, a
 missing permission or a spending cap stops the run. `--limit N` words only the first N questions, as a cheap smoke
 test.
@@ -203,18 +204,19 @@ Counts with seed 0 (321 questions, all worded by the LLM, about $1.15 in total f
 
 ## Silver papers and the test2 split
 
-With 13 test papers, the intervals are wide. LitXBench has no more alloy papers, so this pipeline makes new gold
-papers. Their ground truth is written by Claude Opus 5.5 and checked blind by GPT-6.2-Astra, not by experts. Such
+With 13 test papers, the intervals are wide. LitXBench has no more alloy papers, so this pipeline would make new
+test papers. Their ground truth is written by Claude Opus 5.5 and checked blind by GPT-6.2-Astra, not by experts. Such
 labels are called **silver**. The questions on the new papers form a third split, `test2`, and **every test2
 number is silver**: it is reported apart from the LitXBench numbers, and every score printout carries a note that
 says so.
 
 **Status (2026-11-30): the calibration gate stopped twice and was replaced by the answer gate.** Both calibration
-runs were under the 0.80 bar (lenient precision 0.37, then 0.69 on the 13 test gold papers), and a second human team
-agrees with the same experts on only 0.70 of the values ([analysis/RESULTS.md](../analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers),
+runs were under the 0.80 bar (lenient precision 0.37 over all 19 gold papers, then 0.69 on the 13 test gold
+papers), and an independent hand-curated dataset (MPEA) matches 0.70 of the same rows on a looser rule, mostly
+because the two annotate different values ([analysis/RESULTS.md](../analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers),
 sections 8 and 9). The answer gate below replaced it, ran on the 6 dev gold papers only, and stopped before the
-test papers: 41 % of the questions were kept, 0.90 of them agreed with the experts, and the GPT checks cost about $10
-per paper ([analysis/RESULTS.md](../analysis/RESULTS.md#10-checking-answers-instead-of-style-stopped-after-the-dev-papers),
+test papers: 54 of 131 questions were kept, 37 of the 41 comparable ones agreed with LitXBench, and the GPT checks
+cost about $10 per paper ([analysis/RESULTS.md](../analysis/RESULTS.md#10-checking-answers-instead-of-conventions-stopped-after-the-dev-papers),
 section 10). No candidate paper was extracted.
 
 ### The answer gate (replaces the calibration gate)
@@ -246,8 +248,9 @@ prints the totals. **The Codex calls are billed to the OpenAI API key Codex is l
 `autorun` need `--openai-budget-usd`: no question starts once the recorded cost of all silver Codex calls (the gate's
 and the candidates') has reached it, priced with `check.USD_PER_MILLION` ($8 input, $0.40 cached input, $40 output
 per million tokens, which may be twice the real price). The questions of one paper run one after another, one paper
-per worker, so each call after the first can reuse OpenAI's cached copy of the paper text. **The bar of the test gate:** at least 0.95 of the comparable kept answers
-agree (human level: MPEA and the experts agree on 108 of 114 such values), at least 60 are comparable, nothing is
+per worker, so that OpenAI could reuse a cached copy of the paper text; in practice Codex sent nothing cacheable (0
+cached tokens on the dev gate). **The bar of the test gate:** at least 0.95 of the comparable kept answers agree
+(where MPEA and LitXBench annotate the same alloy and property, they agree on 108 of 114 values), at least 60 are comparable, nothing is
 pending and every test paper has a finished extraction. The 6 dev gold papers run first and never decide. The gate's
 files live in `DATA/silver/gate/`, with their own qids (`g0001` and up), and `--report --split test` writes
 `DATA/silver/answer_gate.json`, the only file that lets `extract --candidates` run.
@@ -268,8 +271,8 @@ it writes the contexts, stops once so that the Frozen data section of the test2 
 committed (it prints the hashes), and on the next run makes the five pre-registered test2 runs and the scores.
 
 The pipeline has five steps, one command each, and a step 0 that fetches the papers. Run every command from the
-repository root. `BASE` stands for the built `data/` folder (`/Users/aviad/Documents/alloy-rag/data`, with its
-papers), which is never changed. `DATA` stands for `/Users/aviad/Documents/alloy-rag/data-v2`, a folder outside this
+repository root. `BASE` stands for the built `data/` folder (with its papers), which is never changed. `DATA` stands
+for a copy of it, such as `../alloy-rag/data-v2`, a folder outside this
 repository. Make it once, as a copy of `BASE`: `cp -Rp BASE DATA`.
 Each step writes its own files under `DATA/silver/`, appends one JSON line per finished paper, and skips the
 finished papers when it runs again.
@@ -341,7 +344,7 @@ differently from the experts. v2 keeps the v1 rules and adds these, which come f
 
 The v1 extraction and its report are kept, in `DATA/silver/calibration-v1/` and `results/silver-calibration-v1.md`.
 
-**Calibration comes first and decides whether candidates may run.** The extractor runs on all 19 gold papers, and
+**Calibration came first and decided whether candidates may run (the answer gate above has replaced it).** The extractor runs on all 19 gold papers, and
 its rows are compared with the experts' rows (only rows that can become questions: one exact or approximate value
 for a whole material). Two rows match when the paper, the composition, the property and the value (the scorer's
 tolerance, after unit conversion) agree, and so do the test temperature, the process and the statistic. Precision
@@ -401,7 +404,7 @@ and no question of A moves. A paper with fewer than 5 answerable questions is no
 `--llm` the questions keep their template wording, and a paper that cannot make all its unanswerable questions just
 gets fewer of them.
 
-### Step 4: `check`, the blind check (GPT-6.2-Astra, no API bill)
+### Step 4: `check`, the blind check (GPT-6.2-Astra, billed to the OpenAI key Codex uses)
 
 ```
 uv run python -m alloy_rag.silver.check --data DATA --workers 5 [--limit N] [--reasoning xhigh]
@@ -485,8 +488,9 @@ a v2 run on test2 needs `--prereg` with that file. `score` and `errors` take `--
 
 Expected costs, from the step budgets (not results): the rubric on all papers about $1 to $3, the calibration
 extraction about $20 to $30, the extraction of 30 to 40 candidates about $30 to $60, the question wording a few
-dollars, and the contexts under $0.50. The check has no API bill. Three decisions are left to a person: after the
-calibration report (go or no go), before the candidate extraction (its budget), and before the answer runs on test2.
+dollars, and the contexts under $0.50. The GPT checks are billed to the OpenAI key Codex uses (about $10 per paper
+on the dev gate). With the answer gate and `autorun`, one person's decision is left: the budgets, given once before
+the run.
 
 ### Risks
 

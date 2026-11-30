@@ -36,3 +36,13 @@ Papers not eligible (fewer than 5 answerable questions): none.
 - g0078 (doi_10_3390__e21020122, value): unclear
 - g0083 (doi_10_3390__e21020122, value): unclear
 - g0100 (doi_10_3390__e21020169, value): disagree
+
+## Notes added with the write-up (2026-11-30)
+
+- **Without the judge check** (text and blind checks only), 114 questions would be kept, and 69 of the 88 comparable
+  ones agree with LitXBench (0.78), with 17 unclear and 2 disagreeing.
+- **The judge's 60 rejections:** in 47 it said the value is not reported for exactly this alloy, process and
+  condition; in 19 it saw a sibling value a reader could take instead; in 14 it said the wording changes the answer
+  (a rejection can give more than one reason).
+- **Calls and cost:** 236 Codex calls (122 blind, 114 judge, the 4 calls of a smoke test included), about 28,500
+  input tokens each, 0 of them cached; about $60 at $8 per million input and $40 per million output tokens.

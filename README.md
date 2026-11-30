@@ -2,11 +2,11 @@
 
 A question-answering system over high-entropy-alloy papers, and an evaluation that says how well it works, where
 it breaks, and which of its gains are real. The questions come from expert annotations (LitXBench), not from an
-LLM, and every headline number has a paper-level confidence interval.
+LLM, and every test accuracy has a paper-level confidence interval.
 
-**In one line:** search is the bottleneck. LLM-written chunk contexts lift accuracy from 74 % to 91 %, a bigger
-embedder and neighbour chunks find more of the right text, a reranker hurts on tables, and on a corpus this small,
-reading the whole paper beats search.
+**In one line:** search is the bottleneck. Given the right passage, the model answers 93.8-100 % of questions
+correctly. A short LLM-written context sentence per chunk raised test accuracy from 74 % to 91 %, the largest gain
+measured, although by the pre-registered rule it is not a clear one (its interval touches 0).
 
 The whole project in the order it was done, with every number: [analysis/RESULTS.md](analysis/RESULTS.md).
 
@@ -22,17 +22,19 @@ The whole project in the order it was done, with every number: [analysis/RESULTS
 5. **Tried retrieval v2.** A free sweep of six retrieval ideas on dev, then one pre-registered test run: +1.7
    points, no clear difference.
 6. **Checked the questions.** GPT-6.2-Astra confirmed the gold value of 50 of 50 random questions.
-7. **Tried to grow the test set.** An LLM labelled new papers, after a gate on the gold papers. Its labels matched
-   the experts on 69 %, under a bar of 80 % set in advance, so the extra test set was not built.
-8. **Asked how strict that bar was.** A second human team matches the same experts on only 70 %.
-9. **Tried a second gate that checks each answer.** GPT checked the answers on the 6 dev papers: 41 % of the
-   questions survived, 0.90 of them matched the experts, and the checks cost about $10 per paper, so it stopped
-   before the test papers.
+7. **Tried to grow the test set.** Before labelling new papers, an LLM labelled the 19 gold papers as a gate. On
+   the 13 test papers, 69 % of its rows matched LitXBench's, under a bar of 80 % set in advance, so no new paper was
+   labelled.
+8. **Asked how strict that bar was.** An independent hand-curated dataset (MPEA) matches 70 % of the same rows,
+   mostly because the two annotate different values; where both annotate the same value, they agree 95 % of the time.
+9. **Tried a second gate that checks each answer.** GPT checked the answers on the 6 dev papers: 54 of 131 questions
+   survived, 37 of the 41 that could be compared agreed with LitXBench (0.90), and the checks cost about $10 per
+   paper, so it stopped before the test papers.
 
 ## Results on the test split
 
-190 questions from 13 papers, searched among 169 papers (19 gold + 150 distractors). The test split was not used
-for any choice, and the analysis was pre-registered before the first test run
+190 questions from 13 papers, searched among 169 papers (19 gold + 150 distractors). Every system choice was made
+on dev, and the analysis was pre-registered before the first test run
 ([analysis/PREREGISTRATION.md](analysis/PREREGISTRATION.md)). Answer model: Claude Opus 5.5, effort low, k = 10.
 
 | System | Accuracy [95 % CI] | hit@10 | value@10 | Cost |
@@ -56,35 +58,41 @@ for any choice, and the analysis was pre-registered before the first test run
   located. **value@10:** a top-10 chunk from the gold paper writes the gold value. It covers all 175 answerable
   questions.
 - **95 % CI:** paper-level cluster bootstrap, B = 2000. Thirteen papers give wide intervals.
+- **A/A:** the same row run twice, to see how much a rerun alone moves the numbers.
+- **RRF:** reciprocal rank fusion, which merges the BM25 and dense rankings into one.
 - ¹ Fixed windows rarely contain a whole located chunk, so hit@10 is not comparable; use value@10.
 - ² Exploratory rows, added after the main pre-registration. The v2 row has its own pre-registration (below).
 - ³ The agent's hit@10 reads the first 10 chunks of all its searches together, so it is not comparable.
 
 ## What I learned
 
-1. **Search is the bottleneck, not reading.** With the right chunk in hand (oracle), the model answers 94-100 %
+1. **Search is the bottleneck, not reading.** With the right chunk in hand (oracle), the model answers 93.8-100 %
    correctly. In the hybrid + contexts row, 13 of the 15 failures are "the model gave up because the gold chunk was
    never retrieved". It never made up a value.
 2. **Chunk contexts are the biggest single gain.** One short sentence per chunk, written once by Claude Haiku 5.5
    for $1.96, lifts accuracy from 74.3 % to 91.4 % and hit@10 by 17 points. It fixed 25 questions that hybrid
-   search missed.
+   search missed. By the pre-registered rule the accuracy gain is not clear (its interval touches 0); the hit@10
+   gain, a secondary metric, clears 0.
 3. **The fusion weight overfits easily.** Dense weight 3 looked fine on dev and is clearly worse on test
    (-5.7 points [-10.7, -2.0]).
-4. **A reranker hurts on tables.** bge-reranker-base cut hit@10 by 9-11 points on dev, and 13 of its 14 losses
-   were table questions: a cross-encoder trained on web prose pushes tables down.
-5. **On a small corpus, reading beats searching.** The whole gold paper in the prompt scores 96.6 % for $2.08,
-   thanks to prompt caching. Search earns its place when the corpus is too large to read, so the rows above
-   measure search quality, not the cheapest way to answer these 190 questions.
-6. **Two dev findings did not hold on test.** Fixed windows cost 21 points on dev but did not differ on test, and
-   v2 gained 7 points on dev but 1.7 on test. With 6 dev papers, a single paper can move a result, which is why
-   the test analysis was pre-registered.
-7. **Measure a labeller against experts, and the experts against each other.** LLM-written labels matched the
-   experts on 69 %, under a bar of 80 %. But a second human team matches the same experts on only 70 % of the
-   values, and by that same rule the LLM matches 87 %. The misses are conventions, such as how an alloy's
-   composition or process chain is written, not wrong numbers.
-8. **Checking an answer can cost more than writing it.** A second gate that had GPT check every answer raised the
-   share of correct kept answers from 0.78 to 0.90, but kept only 41 % of the questions and cost about 40 times as
-   much as the labelling, because each check read the whole paper and nothing was cached.
+4. **On dev, a reranker hurt tables.** bge-reranker-base cut hit@10 by 9-11 points on dev, and 13 of its 14 losses
+   were table questions: a cross-encoder trained on web prose pushes tables down. It was not run on test.
+5. **The whole gold paper is a ceiling, not a rival to search.** Given the right paper in full, the model scores
+   96.6 % for $2.08, thanks to prompt caching. That row is told which paper to read, so the search rows measure how
+   well a system finds it among 169 papers.
+6. **Four dev findings did not hold on test.** For example, fixed windows cost 21 points on dev but did not differ on
+   test, and v2 gained 7 points on dev but 1.7 on test. With 6 dev papers, a single paper can move a result, which
+   is why the test analysis was pre-registered.
+7. **Measure a labeller against the annotations, and know what they cover.** LLM-written labels matched 69 % of
+   LitXBench's rows on the 13 test papers, under a bar of 80 %. An independent hand-curated dataset (MPEA) matches
+   70 % on a looser rule, mostly because the two annotate different values; where both annotate the same alloy and
+   property, they agree on 108 of 114 values, and on that rule the LLM matches 87 %. So the bar measured agreement
+   with one annotation set's coverage and conventions as much as correctness. (The LLM was taught LitXBench's
+   property list on the dev papers and may have seen its annotations in training.)
+8. **Checking an answer can cost more than writing it.** On dev, a second gate that had GPT check every answer
+   raised the agreement of the kept answers with LitXBench from 0.78 to 0.90, but kept only 41 % of the questions
+   and cost about 40 times as much as the labelling, because each check read the whole paper and nothing was
+   cached.
 
 ## Pre-registered verdicts
 
@@ -93,19 +101,20 @@ A difference is "clear" only if its 95 % interval excludes 0 and it is larger th
 | Comparison (accuracy, test) | B - A | 95 % CI | Verdict |
 | --- | --- | --- | --- |
 | Hybrid vs BM25 | -2.3 | [-10.5, +7.2] | no clear difference |
-| Hybrid + contexts vs hybrid | +17.1 | [+0.0, +38.1] | no clear difference (the interval touches 0; hit@10 +17.3 is clear) |
+| Hybrid + contexts vs hybrid | +17.1 | [+0.0, +38.1] | no clear difference (the interval touches 0; the secondary hit@10, +17.3, clears 0) |
 | Section chunks vs fixed windows | -5.1 | [-29.6, +20.5] | no clear difference |
 | v2 vs hybrid + contexts (separate pre-registration) | +1.7 | [+0.0, +5.8] | no clear difference |
 
 None of the four is a clear win in accuracy. The contexts result is the strongest: it stays positive whichever
-single paper is left out (+3.7 to +22.1 points), and its retrieval gain is clear.
+single paper is left out (+3.7 to +22.1 points), and its retrieval gain clears 0.
 
 ## The v2 experiment
 
 After the main test runs, I tried six retrieval ideas from recent RAG practice, each as an on/off switch, measured
-first with retrieval-only metrics on dev (no API cost). hit@ctx counts every chunk the answer model would see:
+first with retrieval-only metrics on dev (no API cost). hit@ctx is hit@k over every chunk the answer model would
+see, neighbours included:
 
-| Switch (dev, retrieval only) | hit@ctx | vs baseline 90.9 % (questions won/lost) |
+| Switch (dev, retrieval only) | hit@ctx | vs hybrid + contexts, 90.9 % (questions won/lost) |
 | --- | --- | --- |
 | bge-large instead of bge-small | 96.0 % | +5.1 (5/0) |
 | Neighbour chunks (±1 around the top 5) | 97.0 % | +6.1 (6/0) |
@@ -127,22 +136,25 @@ test ([details](analysis/RESULTS.md#sentence-entries-for-values-quoted-in-prose-
 
 ## Growing the test set (stopped)
 
-13 test papers give wide intervals, and LitXBench has no more papers. So Claude Opus 5.5 wrote LitXBench-style
-labels for new open-access papers, behind a gate: on the gold papers, at least 80 % of its rows had to match the
-experts' rows first. Two tries stopped at 0.37 and 0.69, so the extra test split (test2) was not built. The MPEA
-dataset then gave a second human team to compare with, because it labels 18 of the 19 gold papers by hand:
+13 test papers give wide intervals, and LitXBench has no more papers. So the plan was a second test split (test2) of
+new open-access papers with LLM-written labels, called **silver** labels. Before labelling any new paper, Claude
+Opus 5.5 labelled the 19 gold papers, and at least 80 % of its rows had to match LitXBench's. Two tries stopped
+(precision 0.37 over all 19 papers, then 0.69 on the 13 test papers), so test2 was not built. The MPEA dataset, which
+annotates 18 of the 19 gold papers by hand for another purpose, then showed how strict that bar was:
 
-| Against the LitXBench experts | What must agree | Agreement |
+| Against LitXBench's rows | What must agree | Match |
 | --- | --- | --- |
 | Silver extractor, 13 test papers (the gate) | Alloy, property, value, test temperature, process chain, statistic | 69 % (bar 80 %) |
-| MPEA, a second human team, 12 test papers | Alloy, property, value and test temperature only | 70 % |
+| MPEA, an independent annotation, 12 test papers | Alloy, property, value and test temperature only | 70 % |
 | Silver extractor, the same 12 test papers | Alloy, property, value and test temperature only | 87 % |
 
-The bar asked for more than two human teams agree on. The stop stands, because the bar was set in advance. A second
-gate then checked each answer with GPT instead of the style: on the 6 dev papers it kept 41 % of the questions, 0.90
-of them matched the experts (under its bar of 0.95), and the checks cost about $10 per paper, so it stopped before
+Most of MPEA's unmatched rows are values that LitXBench does not annotate; where both annotate the same alloy and
+property, they agree on 108 of 114 values. So the bar measured agreement with one annotation set's coverage and
+conventions as much as correctness. The stop stands, because the bar was set in advance. A second gate then checked
+each answer against the paper instead: on the 6 dev papers it kept 54 of 131 questions, 37 of the 41 comparable ones
+agreed with LitXBench (0.90, under its bar of 0.95), and the checks cost about $10 per paper, so it stopped before
 the test papers ([details](analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers),
-[the answer gate](analysis/RESULTS.md#10-checking-answers-instead-of-style-stopped-after-the-dev-papers)).
+[the answer gate](analysis/RESULTS.md#10-checking-answers-instead-of-conventions-stopped-after-the-dev-papers)).
 
 ## How it works
 
@@ -176,8 +188,8 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
 - **Pre-registration.** The test analysis (metric, three comparisons, verdict rule) was committed before the first
   test run. The v2 test run has its own pre-registration, and a code guard refuses a test run whose settings do
   not match the committed file.
-- **A/A run.** The hybrid row ran twice on test. Its accuracy gap (0.6 points) is the noise floor a "clear"
-  difference must beat.
+- **A/A run.** The hybrid row ran twice on test. Its accuracy gap (0.6 points) is the noise of one rerun, and a
+  "clear" difference must be larger.
 - **Paper-level intervals.** Questions from one paper are not independent, so the bootstrap resamples papers.
   With 13 papers, a simulation gave about 91 % coverage for a nominal 95 % interval; this is disclosed, not
   corrected.
@@ -187,10 +199,10 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
   shows where the gold chunk ranked in BM25, dense and the fused list.
 - **Question check.** 50 random questions were checked against their whole papers by GPT-6.2-Astra (OpenAI, max
   reasoning), a model family independent of the one that worded them. All 50 gold values were confirmed. 28 had
-  wording issues that do not change the answer (mostly "23 °C" stored for "room temperature"), and 3 could allow
+  wording issues that do not change the answer (most often "23 °C" printed for "room temperature"), and 3 could allow
   a second reading. Details in [analysis/RESULTS.md](analysis/RESULTS.md#7-checking-the-questions-50-random-questions).
-- **A gate before any LLM label.** New LLM-written labels had to match the experts on the gold papers before any
-  of them could reach a score, and the gate itself was then measured against a second human team.
+- **A gate before any LLM label.** LLM-written labels had to match LitXBench on the gold papers before any new
+  paper could be labelled, and the gate itself was then measured against an independent annotation (MPEA).
 
 ## Limitations
 
@@ -201,8 +213,8 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
   them but can count a coincidental number.
 - The answer model is one model at one setting (Claude Opus 5.5, effort low).
 - The question check used a strong LLM, not a human expert.
-- A try to add more test papers with LLM-written labels stopped at its own quality gate, so every test number
-  rests on 13 papers.
+- Two tries to add more test papers with LLM-written labels stopped at their gates, so every test number rests on
+  13 papers.
 
 ## Reproduce
 
@@ -217,7 +229,7 @@ uv run python -m alloy_rag.contextualize --data data     # chunk contexts with C
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
-uv run pytest -q                                          # 1304 tests, no network
+uv run pytest -q                                          # 1410 tests, no network
 ```
 
 Every command, flag and cost is documented in [data/README.md](data/README.md), including the silver pipeline. The
@@ -229,8 +241,8 @@ numeric outputs behind this page are in [results/](results/).
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
 | `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, the text, blind and judge checks, promote, the calibration and the answer gates, and the automated run. Both gates stopped it, so it produced no test2 files |
-| `tests/` | 1304 tests with fake clients and fake encoders; no network |
-| `analysis/` | The results notes, the pre-registrations, the v2 exploratory plan, and the MPEA comparison script |
+| `tests/` | 1410 tests with fake clients and fake encoders; no network |
+| `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2 and sentence entries), and the MPEA comparison script |
 | `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
 | `data/SCHEMA.md` | Every data and run file, field by field: what it holds, why it has this shape, and a real example |

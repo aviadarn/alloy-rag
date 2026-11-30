@@ -17,7 +17,7 @@ no paper text.
 | `silver-human-vs-human.txt` | The MPEA human team and the silver extractor v2, each against the LitXBench experts, on the 18 gold papers that MPEA also covers (`analysis/mpea_vs_litxbench.py`). Numbers and paper ids only |
 | `sentences-sweep-dev.md` | The dev sweep of sentence entries (S7 and the BM25-only S7b), with the quote-question counts and the verdict (`sweep --grid sentences`) |
 | `silver-answer-gate-dev.md` | The answer gate on the 6 dev gold papers (`silver.gate --report`): the questions each check removed, the kept ones, and how they compare with the experts. Numbers, qids and paper ids only |
-| `test2-*.txt` | The same kinds of files as above, for the **silver** test2 split (`score --compare`, `--aa`, `--paired`). Every printout carries the silver note: test2 labels are LLM-written and checked blind, and are reported apart from the LitXBench numbers. Not produced: the calibration stopped the pipeline |
+| `test2-*.txt` | The same kinds of files as above, for the **silver** test2 split (`score --compare`, `--aa`, `--paired`). Every printout carries the silver note: test2 labels are LLM-written and checked blind, and are reported apart from the LitXBench numbers. Not produced: both gates stopped the pipeline before test2 existed |
 
 The pre-registered comparisons are `paired-test-bm25-vs-test-hybrid.txt`,
 `paired-test-hybrid-vs-test-hybrid-ctx.txt`, `paired-test-hybrid-fixed-vs-test-hybrid.txt`, and, under its own

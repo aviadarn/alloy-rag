@@ -4,7 +4,11 @@ Written 2026-11-26, before any answer run on test2.
 
 **Status 2026-11-30: never run.** The silver pipeline stopped at its calibration (analysis/RESULTS.md,
 section 8), and the answer gate that replaced it stopped after the dev gold papers (section 10), so the test2 split
-was not built and none of the runs below exist.
+was not built and none of the runs below exist. Two notes on the text below: the answer gate added a text check and
+a judge check next to the blind check (RESULTS section 10); and the v1 miss counts in the disclosures (87 process, 39
+composition, 125 property) come from the first diagnosis, which counted a row under every field it differs in,
+while results/silver-calibration-v1.md counts each unmatched row once, under one reason (88 property, 87 process,
+82 composition).
 
 The test2 split holds questions on new papers whose ground truth was written by Claude Opus 5.5 and checked blind by
 GPT-6.2-Astra. It is not expert ground truth. Every test2 number is silver, and it is reported apart from the
