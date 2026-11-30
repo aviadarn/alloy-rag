@@ -148,10 +148,13 @@ def _judge_one(question: dict, paper_text: str, runner: Runner) -> dict:
         "passed": None,
         "reason": None,
         "seconds": 0.0,
+        "usage": None,
         "error": None,
     }
     try:
-        judgement = validate_judgement(runner(build_judge_prompt(paper_text, question), JUDGE_SCHEMA))
+        raw = runner(build_judge_prompt(paper_text, question), JUDGE_SCHEMA)
+        line["usage"] = raw.pop("_usage", None) if isinstance(raw, dict) else None
+        judgement = validate_judgement(raw)
     except Exception as error:  # noqa: BLE001 - a Codex fault is recorded and retried later, never a failed question.
         line["error"] = f"{type(error).__name__}: {error}"
     else:

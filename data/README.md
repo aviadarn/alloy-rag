@@ -236,8 +236,10 @@ worded, and runs the three checks of every question:
 A question is **kept** when all three pass; a failed check decides at once, and a check that is still needed but has
 no finished line keeps the question pending. Each kept question is then compared with the expert rows of its paper:
 the same alloy, property and test temperature (19.5-27.5 °C counts as room temperature), and the same process state
-and statistic when the experts give several values. When the experts give several values and none has the same state,
-the case is unclear and counts as wrong. **The bar of the test gate:** at least 0.95 of the comparable kept answers
+and statistic, tried exactly first and then leniently. When the expert rows of that state, or of the alloy when no row
+has the state, have several values, the case is unclear and counts as wrong. A question that the model has not worded
+yet is pending, never checked and never counted. Every GPT call records its token usage on its line, and `--check`
+prints the totals. **The bar of the test gate:** at least 0.95 of the comparable kept answers
 agree (human level: MPEA and the experts agree on 108 of 114 such values), at least 60 are comparable, nothing is
 pending and every test paper has a finished extraction. The 6 dev gold papers run first and never decide. The gate's
 files live in `DATA/silver/gate/`, with their own qids (`g0001` and up), and `--report --split test` writes
@@ -251,7 +253,9 @@ uv run python -m alloy_rag.silver.autorun --data DATA --base BASE
 
 It loops over the steps below with no person in the loop, under caps: candidate extraction $20 (batches of 15),
 candidate wording $5, test2 answer runs $35. After each batch it builds and words the questions, runs the three
-checks (again until no Codex error is left, at most 5 rounds) and promotes. It stops extracting at 20 promoted papers;
+checks (again until no Codex error is left, at most 5 rounds) and promotes. A candidate with two API errors stops
+the run, and so does a test2 run that started but did not finish. A row starts only when the money spent plus its
+projected cost (its LitXBench test cost, scaled by the number of test2 questions) stays within the cap. It stops extracting at 20 promoted papers;
 when the cap is reached or no candidate is left first, it goes on with at least 10 papers and stops with fewer. Then
 it writes the contexts, stops once so that the Frozen data section of the test2 pre-registration can be filled in and
 committed (it prints the hashes), and on the next run makes the five pre-registered test2 runs and the scores.

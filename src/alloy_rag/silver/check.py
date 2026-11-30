@@ -69,7 +69,7 @@ def codex_command(work_dir: Path, schema_path: Path, out_path: Path, reasoning: 
     return [
         "codex", "exec", "-m", CODEX_MODEL,
         "-c", f'model_reasoning_effort="{reasoning}"',
-        "-s", "read-only", "--ephemeral", "--skip-git-repo-check",
+        "-s", "read-only", "--ephemeral", "--skip-git-repo-check", "--json",
         "-C", str(work_dir),
         "--output-schema", str(schema_path),
         "-o", str(out_path),
@@ -94,6 +94,43 @@ def validate_answer(answer: object) -> dict:
     if not isinstance(where, str):
         raise CheckError(f"where is not a string: {where!r}")
     return answer
+
+
+USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+
+
+def usage_from_events(stdout: str) -> dict | None:
+    """The token usage of one Codex call, read from the JSON events that `codex exec --json` prints.
+
+    It keeps the last dict in any event that has both input_tokens and output_tokens, with the counts of USAGE_KEYS
+    that it holds. Worked example: a "turn.completed" event with {"input_tokens": 21000, "cached_input_tokens": 18000,
+    "output_tokens": 9000} gives exactly that dict. None when no event holds a usage, so a missing count is never 0.
+    """
+    found = None
+
+    def search(node) -> None:
+        nonlocal found
+        if isinstance(node, dict):
+            if "input_tokens" in node and "output_tokens" in node:
+                found = {key: int(node[key]) for key in USAGE_KEYS if isinstance(node.get(key), int | float)}
+            for value in node.values():
+                search(value)
+        elif isinstance(node, list):
+            for value in node:
+                search(value)
+
+    for line in (stdout or "").splitlines():
+        try:
+            search(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return found
+
+
+def add_usage(total: dict, usage: dict | None) -> None:
+    """Add one call's usage into a running total, in place."""
+    for key, value in (usage or {}).items():
+        total[key] = total.get(key, 0) + value
 
 
 def codex_runner(
@@ -132,7 +169,12 @@ def codex_runner(
             answer = json.loads(out_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise CheckError(f"codex output is not JSON: {error}") from error
-    return validate(answer)
+    result = dict(validate(answer))
+    usage = usage_from_events(done.stdout)
+    if usage is not None:
+        # Under a private key: the checks pop it before they validate the answer, and record it on the line.
+        result["_usage"] = usage
+    return result
 
 
 def question_sha256(question_text: str) -> str:
@@ -222,10 +264,13 @@ def _check_one(question: dict, paper_text: str, runner: Runner) -> dict:
         "passed": None,
         "reason": None,
         "seconds": 0.0,
+        "usage": None,
         "error": None,
     }
     try:
-        answer = validate_answer(runner(build_check_prompt(paper_text, question["question"]), ANSWER_SCHEMA))
+        raw = runner(build_check_prompt(paper_text, question["question"]), ANSWER_SCHEMA)
+        line["usage"] = raw.pop("_usage", None) if isinstance(raw, dict) else None
+        answer = validate_answer(raw)
     except Exception as error:  # noqa: BLE001 - a Codex fault is recorded and retried later, never a failed question.
         line["error"] = f"{type(error).__name__}: {error}"
     else:
@@ -269,13 +314,14 @@ def run_pool(todo: list[dict], ask: Callable[[dict], dict], out_path: Path, work
     check both use it, so both keep the same resume and error rules.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    result = {"asked": len(todo), "passed": 0, "failed": 0, "errors": 0, "by_paper": {}}
+    result = {"asked": len(todo), "passed": 0, "failed": 0, "errors": 0, "by_paper": {}, "usage": {}}
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
         futures = [pool.submit(ask, q) for q in todo]
         for future in as_completed(futures):
             line = future.result()
             append_jsonl(out_path, line)
+            add_usage(result["usage"], line.get("usage"))
             key = "errors" if line["passed"] is None else ("passed" if line["passed"] else "failed")
             result[key] += 1
             result["by_paper"].setdefault(line["paper_id"], Counter())[key] += 1

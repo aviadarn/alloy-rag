@@ -171,8 +171,9 @@ def compare_question(question: dict, row: GroundTruthRow, expert_rows: list[Grou
 
     Returns "agree", "disagree", "unclear" or "not_comparable" (design: the gate).
     - Answerable: the expert rows with the same alloy, property and test temperature are its candidates; none
-      means not comparable. When some have the same process state (lenient) and statistic, the gold value must
-      match one of them. Otherwise, when all candidates have one value, the gold value must match it; when they have
+      means not comparable. When some have the same process state (lenient) and statistic, they must have one
+      value, which the gold value must match; when they have several values, the case is unclear (final review:
+      an empty silver temperature fits several expert states). Otherwise, when all candidates have one value, the gold value must match it; when they have
       several values and none has the same state, the case is unclear (it may be a wrong-state answer).
     - Property swap: disagree when an expert row has the swapped property for the same alloy and process state, so
       the paper does report it; otherwise not comparable.
@@ -188,11 +189,18 @@ def compare_question(question: dict, row: GroundTruthRow, expert_rows: list[Grou
         ]
         if not candidates:
             return NOT_COMPARABLE
-        same_state = [
-            e for e in candidates if _same_process(silver, e, strict=False) and _same_statistic(silver, e, strict=False)
-        ]
-        if same_state:
-            return AGREE if any(_same_value(silver, e) for e in same_state) else DISAGREE
+        # An exact state (strict: every field equal, preparation steps kept) is tried first, and only then the
+        # lenient one, so an expert row that leaves a field empty never hides the row that matches exactly.
+        for strict in (True, False):
+            same_state = [
+                e for e in candidates if _same_process(silver, e, strict) and _same_statistic(silver, e, strict)
+            ]
+            if same_state:
+                # When the state fits expert rows of different values (an empty silver temperature fits both
+                # 700 °C and 900 °C), it does not pick one value, so a match could be a wrong-state answer.
+                if not all(_same_value(e, same_state[0]) for e in same_state):
+                    return UNCLEAR
+                return AGREE if _same_value(silver, same_state[0]) else DISAGREE
         if all(_same_value(c, candidates[0]) for c in candidates):
             return AGREE if _same_value(silver, candidates[0]) else DISAGREE
         return UNCLEAR
@@ -211,6 +219,21 @@ def compare_question(question: dict, row: GroundTruthRow, expert_rows: list[Grou
 
 
 # --- The report and the decision ---
+
+
+def with_wording(combined: dict[str, dict], by_qid: dict[str, dict]) -> dict[str, dict]:
+    """The combined lines, with every question that the model has not worded yet set to pending.
+
+    A question whose wording is still "template" is not the question a candidate would get, so it is never checked
+    and never counted until it is worded. "template_fallback" (the model refused or failed twice) is final, as it is
+    for the candidates. Worked example: after a --build without --llm, every question is pending on its wording.
+    """
+    out = {}
+    for qid, line in combined.items():
+        if by_qid[qid].get("wording") == "template":
+            line = line | {"error": "pending: wording", "passed": None, "reason": None}
+        out[qid] = line
+    return out
 
 
 def decide_gate(n_pending: int, n_missing: int, comparable: int, agree: int) -> bool:
@@ -247,11 +270,14 @@ def gate_report(data_dir: Path, split: str, experts: dict[str, list[GroundTruthR
     eligible = eligible_papers(questions)
     counted = [q for q in questions if q["paper_id"] in eligible]
     by_qid = {q["qid"]: q for q in counted}
-    combined = combined_checks(
+    combined = with_wording(
+        combined_checks(
+            by_qid,
+            read_jsonl(gate_path(data_dir, CHECK_FILE)),
+            read_jsonl(gate_path(data_dir, JUDGE_FILE)),
+            lambda paper_id: gold_text(data_dir, paper_id),
+        ),
         by_qid,
-        read_jsonl(gate_path(data_dir, CHECK_FILE)),
-        read_jsonl(gate_path(data_dir, JUDGE_FILE)),
-        lambda paper_id: gold_text(data_dir, paper_id),
     )
     experts = experts if experts is not None else _expert_rows(papers)
     rows = {paper_id: silver_rows(paper_id, annotation) for paper_id, annotation in annotations.items()}
@@ -407,6 +433,7 @@ def run_gate_checks(
         combined = combined_checks(
             by_qid, read_jsonl(gate_path(data_dir, CHECK_FILE)), read_jsonl(gate_path(data_dir, JUDGE_FILE)), text_of
         )
+        combined = with_wording(combined, by_qid)
         return {qid for qid, line in combined.items() if line["error"] == f"pending: {which} check"}
 
     blind = run_checks(
@@ -421,8 +448,10 @@ def run_gate_checks(
 
 
 def _print_counts(name: str, result: dict) -> None:
+    usage = result.get("usage") or {}
+    tokens = ", ".join(f"{key} {value:,}" for key, value in sorted(usage.items())) or "no token counts"
     print(f"{name}: {result['asked']} asked, {result['passed']} passed, {result['failed']} failed, "
-          f"{result['errors']} errors")  # fmt: skip
+          f"{result['errors']} errors; {tokens}")  # fmt: skip
 
 
 def main(argv: list[str] | None = None, client_factory: Callable[[], object] = anthropic.Anthropic) -> None:

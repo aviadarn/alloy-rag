@@ -21,6 +21,9 @@ def state(**changes):
         "runs_done": [],
         "answer_spent": 0.0,
         "scored": False,
+        "repeated_api_errors": 0,
+        "question_scale": 1.0,
+        "runs_incomplete": [],
     }
     return base | changes
 
@@ -134,3 +137,56 @@ def test_the_state_of_a_fresh_data_folder(data_v2, tmp_path):
     # Nothing promoted yet, so promote runs first; with no candidate left and none promoted, the run then stops.
     assert next_action(after) == "promote"
     assert next_action(after | {"promote_fresh": True}) == "stop_too_few"
+
+
+def test_a_paper_that_fails_twice_with_an_api_error_stops_the_run():
+    assert next_action(state(repeated_api_errors=1)) == "stop_extract_errors"
+
+
+def test_a_row_whose_projected_cost_would_pass_the_cap_does_not_start():
+    done = list(TEST2_ROWS[:3])
+    ready = state(promoted=20, contexts_done=True, frozen=True, runs_done=done)
+    # The v2 row is projected at about $10.50 for 190 questions.
+    assert next_action(ready | {"answer_spent": CAPS["answers"] - 11}) == "test2_run:test2-v2-best"
+    assert next_action(ready | {"answer_spent": CAPS["answers"] - 10}) == "stop_budget"
+    assert next_action(ready | {"answer_spent": CAPS["answers"] - 11, "question_scale": 1.5}) == "stop_budget"
+
+
+def test_a_run_that_started_and_did_not_finish_stops_the_run():
+    ready = state(promoted=20, contexts_done=True, frozen=True, runs_done=["test2-closed-book"])
+    assert next_action(ready | {"runs_incomplete": ["test2-hybrid-ctx"]}) == "stop_run_incomplete"
+
+
+@pytest.mark.parametrize(
+    ("committed", "worktree", "frozen"),
+    [
+        ("hash-a hash-b", "hash-a hash-b", True),
+        ("hash-a", "hash-a hash-b", False),  # pasted but not committed
+        (None, "hash-a hash-b", False),  # not tracked by git
+        ("hash-a hash-b", "hash-a hash-b changed", False),  # committed, then changed
+    ],
+)
+def test_frozen_means_committed_with_every_hash(committed, worktree, frozen):
+    assert autorun.is_frozen({"x": "hash-a", "y": "hash-b"}, committed, worktree) is frozen
+
+
+def test_a_paper_built_with_no_questions_is_not_open(data_v2):
+    from alloy_rag.silver.extract import EXTRACT_FILE
+    from alloy_rag.silver.ledger import append_jsonl, silver_path
+
+    append_jsonl(
+        silver_path(data_v2, EXTRACT_FILE),
+        {"paper_id": "PMC500", "kind": "candidate", "ok": True, "stop": "submitted", "cost_usd": 0.3},
+    )
+    assert autorun.open_papers(data_v2) == 1  # extracted, questions not built yet
+    autorun._save(data_v2, built_for=["PMC500"])  # the questions step ran; it made no question for PMC500
+    assert autorun.open_papers(data_v2) == 0
+
+
+def test_a_failed_command_leaves_no_output_file(tmp_path):
+    import subprocess
+
+    out = tmp_path / "results" / "test2-compare.txt"
+    with pytest.raises(subprocess.CalledProcessError):
+        autorun._module("alloy_rag.no_such_module", [], out)
+    assert not out.exists()

@@ -834,7 +834,9 @@ before the alloy was promoted.
 
 One line per judged test2 question, written like a `check.jsonl` line: `qid`, `paper_id`, `question_sha256`,
 `answerable`, `gold_value`, `gold_unit`, `qualifier`, the judge's `reported_exactly`, `sibling_risk`,
-`wording_changes_answer` and `note`, then `passed`, `reason`, `seconds` and `error`. A line counts only for the exact
+`wording_changes_answer` and `note`, then `passed`, `reason`, `seconds`, `usage` and `error`. `usage` (also on every
+`check.jsonl` line since the answer gate) is the call's token counts from `codex exec --json`, such as
+`{"input_tokens": 21000, "cached_input_tokens": 18000, "output_tokens": 9000}`, or null when Codex reported none. A line counts only for the exact
 question text, gold value and unit it judged; an error line is asked again.
 
 ### 10.14 `DATA/silver/gate/` and `DATA/silver/answer_gate.json` (the answer gate)
@@ -857,5 +859,6 @@ A silver question record (`questions.jsonl`, both test2 and gate) also has `row_
 
 ### 10.15 `DATA/silver/autorun.json` (the automated run)
 
-`{"promote_fresh", "check_rounds", "contexts"}`: whether promote ran after the last checks, how many check rounds ran
-since the last extraction batch, and the path of the new contexts file once it is written.
+`{"promote_fresh", "check_rounds", "contexts", "built_for"}`: whether promote ran after the last checks, how many
+check rounds ran since the last extraction batch, the path of the new contexts file once it is written, and the
+candidates that the questions step has built (so a paper whose rows make no question is not waited for).

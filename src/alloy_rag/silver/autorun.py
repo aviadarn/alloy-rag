@@ -37,7 +37,16 @@ PREREG = "analysis/PREREGISTRATION-test2.md"
 V2_BEST = "embedder=large,context_in=both,neighbours=1,fusion=rrf,table_rows=0,query_expansion=1"
 TEST2_ROWS = ("test2-closed-book", "test2-hybrid-ctx", "test2-hybrid-ctx-aa", "test2-v2-best", "test2-whole-paper")
 STATE_FILE = "autorun.json"
-STOPS = ("stop_gate", "stop_too_few", "stop_checks", "stop_budget", "freeze", "done")
+STOPS = ("stop_gate", "stop_too_few", "stop_checks", "stop_extract_errors", "stop_budget", "stop_run_incomplete",
+         "freeze", "done")  # fmt: skip
+# What each row cost on the 190 headline questions of the LitXBench test split, rounded up by about 10 %. A row may
+# start only when the money already spent plus its projection, scaled by the number of test2 headline questions,
+# stays within CAPS["answers"]. Worked example: with $24 spent and 190 questions, the v2 row ($10.50) may start; with
+# $25 it may not, because $35.50 would pass the $35 cap.
+PROJECTED_USD = {"test2-closed-book": 1.0, "test2-hybrid-ctx": 7.5, "test2-hybrid-ctx-aa": 7.5, "test2-v2-best": 10.5,
+                 "test2-whole-paper": 2.5}  # fmt: skip
+LITXBENCH_TEST_HEADLINE = 190
+SCORED_FILE = "paired-test2-hybrid-ctx-vs-test2-v2-best.txt"  # the last score file; it exists only when all ran
 
 
 def next_action(state: dict) -> str:
@@ -46,6 +55,8 @@ def next_action(state: dict) -> str:
     if not state["gate_passed"]:
         return "stop_gate"
     if not state["contexts_done"]:
+        if state["repeated_api_errors"] > 0:
+            return "stop_extract_errors"
         if state["open_papers"] > 0:
             return "stop_checks" if state["check_rounds"] >= MAX_CHECK_ROUNDS else "questions_and_checks"
         if not state["promote_fresh"]:
@@ -57,9 +68,12 @@ def next_action(state: dict) -> str:
         return "contexts" if state["promoted"] >= MIN_PROMOTED else "stop_too_few"
     if not state["frozen"]:
         return "freeze"
+    if state["runs_incomplete"]:
+        return "stop_run_incomplete"
     for row in TEST2_ROWS:
         if row not in state["runs_done"]:
-            return "stop_budget" if state["answer_spent"] >= CAPS["answers"] else f"test2_run:{row}"
+            projected = PROJECTED_USD[row] * state["question_scale"]
+            return "stop_budget" if state["answer_spent"] + projected > CAPS["answers"] else f"test2_run:{row}"
     return "done" if state["scored"] else "score"
 
 
@@ -83,7 +97,7 @@ def row_command(row: str, data_dir: Path, contexts: str) -> list[str]:
 def _saved(data_dir: Path) -> dict:
     path = silver_path(data_dir, STATE_FILE)
     saved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    return {"promote_fresh": False, "check_rounds": 0, "contexts": None} | saved
+    return {"promote_fresh": False, "check_rounds": 0, "contexts": None, "built_for": []} | saved
 
 
 def _save(data_dir: Path, **changes) -> None:
@@ -102,17 +116,27 @@ def _candidate_combined(data_dir: Path) -> tuple[list[dict], dict[str, dict]]:
     return records, combined
 
 
-def open_papers(data_dir: Path) -> int:
-    """Candidates with an ok extraction whose questions are not built yet, or still have a pending check."""
+def _ok_candidates(data_dir: Path) -> set[str]:
     lines = [line for line in read_jsonl(silver_path(data_dir, extract.EXTRACT_FILE)) if line["kind"] == "candidate"]
-    ok = {paper_id for paper_id, line in latest_by(lines).items() if line["ok"]}
+    return {paper_id for paper_id, line in latest_by(lines).items() if line["ok"]}
+
+
+def open_papers(data_dir: Path) -> int:
+    """Candidates with an ok extraction that still need the questions step or a check.
+
+    A paper is open when the questions step has not run since it was extracted (it is not in built_for and has no
+    question yet), or when one of its eligible questions is unworded ("template") or still pending on a check. A
+    paper whose rows made no question at all is built once the questions step has run, so it never stays open.
+    """
     records, combined = _candidate_combined(data_dir)
-    built = {q["paper_id"] for q in records}
+    built = {q["paper_id"] for q in records} | set(_saved(data_dir)["built_for"])
     eligible = questions.eligible_papers(records)
     pending = {
-        combined[q["qid"]]["paper_id"] for q in records if q["paper_id"] in eligible and combined[q["qid"]]["error"]
+        q["paper_id"]
+        for q in records
+        if q["paper_id"] in eligible and (combined[q["qid"]]["error"] or q.get("wording") == "template")
     }
-    return len((ok - built) | pending)
+    return len((_ok_candidates(data_dir) - built) | pending)
 
 
 def candidates_left(data_dir: Path) -> int:
@@ -126,6 +150,45 @@ def candidates_left(data_dir: Path) -> int:
         if entry["skip"] is None
         and (entry["paper_id"] not in latest or latest[entry["paper_id"]]["stop"] == "api_error")
     )
+
+
+def repeated_api_errors(data_dir: Path) -> int:
+    """Candidates with two or more api_error lines: a step that failed twice stops the run (design)."""
+    lines = [line for line in read_jsonl(silver_path(data_dir, extract.EXTRACT_FILE)) if line["kind"] == "candidate"]
+    counts: dict[str, int] = {}
+    for line in lines:
+        if line.get("stop") == "api_error":
+            counts[line["paper_id"]] = counts.get(line["paper_id"], 0) + 1
+    return sum(1 for n in counts.values() if n >= 2)
+
+
+def is_frozen(hashes: dict[str, str], committed: str | None, worktree: str) -> bool:
+    """True when the committed pre-registration names every corpus hash and the file has no uncommitted change.
+
+    Worked example: hashes pasted into the file but not committed are not frozen; neither is a committed file that
+    was changed afterwards, nor a file that git does not track (committed is None).
+    """
+    return (
+        bool(hashes)
+        and committed is not None
+        and committed == worktree
+        and all(digest in committed for digest in hashes.values())
+    )
+
+
+def _committed_text(repo: Path, name: str) -> str | None:
+    """The file as it is in HEAD, or None when git does not track it."""
+    done = subprocess.run(["git", "-C", str(repo), "show", f"HEAD:{name}"], capture_output=True, text=True, check=False)
+    return done.stdout if done.returncode == 0 else None
+
+
+def _question_scale(data_dir: Path) -> float:
+    """The test2 headline questions (not figure-only) over the 190 of LitXBench test; 1.0 before any exists."""
+    path = data_dir / "questions.jsonl"
+    test2 = (
+        [q for q in read_jsonl(path) if q.get("split") == "test2" and not q.get("figure_only")] if path.exists() else []
+    )
+    return len(test2) / LITXBENCH_TEST_HEADLINE if test2 else 1.0
 
 
 def corpus_hashes(data_dir: Path) -> dict[str, str]:
@@ -145,9 +208,9 @@ def read_state(data_dir: Path, runs_dir: Path, results_dir: Path, repo: Path) ->
     promoted_path = silver_path(data_dir, collision.PROMOTED_FILE)
     promoted = json.loads(promoted_path.read_text(encoding="utf-8"))["promoted"] if promoted_path.exists() else []
     lines = [line for line in read_jsonl(silver_path(data_dir, extract.EXTRACT_FILE)) if line["kind"] == "candidate"]
-    prereg = (repo / PREREG).read_text(encoding="utf-8")
     hashes = corpus_hashes(data_dir)
     runs_done = [row for row in TEST2_ROWS if (runs_dir / row / "cost.json").exists()]
+    runs_incomplete = [row for row in TEST2_ROWS if (runs_dir / row).exists() and row not in runs_done]
     answer_spent = sum(
         json.loads((runs_dir / row / "cost.json").read_text(encoding="utf-8")).get("est_usd", 0.0) for row in runs_done
     )
@@ -160,10 +223,13 @@ def read_state(data_dir: Path, runs_dir: Path, results_dir: Path, repo: Path) ->
         "promote_fresh": saved["promote_fresh"],
         "check_rounds": saved["check_rounds"],
         "contexts_done": saved["contexts"] is not None,
-        "frozen": bool(hashes) and all(digest in prereg for digest in hashes.values()),
+        "frozen": is_frozen(hashes, _committed_text(repo, PREREG), (repo / PREREG).read_text(encoding="utf-8")),
         "runs_done": runs_done,
         "answer_spent": answer_spent,
-        "scored": (results_dir / "test2-compare.txt").exists(),
+        "scored": (results_dir / SCORED_FILE).exists(),
+        "repeated_api_errors": repeated_api_errors(data_dir),
+        "question_scale": _question_scale(data_dir),
+        "runs_incomplete": runs_incomplete,
     }
 
 
@@ -176,18 +242,27 @@ def _module(name: str, args: list[str], out: Path | None = None) -> None:
     print("+ " + " ".join(command), flush=True)
     if out is None:
         subprocess.run(command, check=True)
-    else:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("w", encoding="utf-8") as f:
+        return
+    # The output goes to a temporary file that replaces out only when the command succeeded, so a failed score
+    # step never leaves a file that looks finished.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    temporary = out.with_name(out.name + ".part")
+    try:
+        with temporary.open("w", encoding="utf-8") as f:
             subprocess.run(command, check=True, stdout=f)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    temporary.replace(out)
 
 
 def _run_candidate_checks(data_dir: Path, reasoning: str, workers: int) -> None:
     """The blind check, then the judge check, of the candidate questions that still need them."""
 
     def pending_on(which: str) -> set[str]:
-        _, combined = _candidate_combined(data_dir)
-        return {qid for qid, line in combined.items() if line["error"] == f"pending: {which} check"}
+        records, combined = _candidate_combined(data_dir)
+        worded = {q["qid"] for q in records if q.get("wording") != "template"}
+        return {qid for qid, line in combined.items() if line["error"] == f"pending: {which} check" and qid in worded}
 
     check.run_checks(
         data_dir, lambda p, s: check.codex_runner(p, s, reasoning=reasoning), workers, only=pending_on("blind")
@@ -203,6 +278,7 @@ def act(action: str, data_dir: Path, base_dir: Path, runs_dir: Path, results_dir
         _save(data_dir, promote_fresh=False, check_rounds=0)
     elif action == "questions_and_checks":
         _module("alloy_rag.silver.questions", ["--data", data, "--llm", "--budget-usd", str(CAPS["wording"])])
+        _save(data_dir, built_for=sorted(_ok_candidates(data_dir)))
         _run_candidate_checks(data_dir, args.reasoning, args.workers)
         _save(data_dir, promote_fresh=False, check_rounds=_saved(data_dir)["check_rounds"] + 1)
     elif action == "promote":

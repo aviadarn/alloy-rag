@@ -168,8 +168,11 @@ def fake_runners(records):
     return blind, judge
 
 
-def build_and_check(data_dir, split):
+def build_and_check(data_dir, split, worded=True):
     records = gate.build_gate_questions(data_dir, split)
+    if worded:
+        for record in records:
+            record["wording"] = "llm"  # as if the model worded every question
     gate.write_gate_questions(data_dir, split, records)
     blind, judge = fake_runners(records)
     gate.run_gate_checks(data_dir, split, blind, judge, workers=2)
@@ -251,3 +254,31 @@ def test_candidates_need_a_passed_answer_gate_not_the_old_calibration(data_v2, m
     extract.main(args)  # no candidates scored, so nothing runs, but it is not refused
     assert "refused" not in capsys.readouterr().out
     assert read_jsonl(silver_path(data_v2, EXTRACT_FILE)) == []
+
+
+def test_an_empty_silver_temperature_that_fits_siblings_of_different_values_is_unclear():
+    # The silver annealing has no temperature, so it fits both expert states leniently; the value cannot pick one.
+    experts = [row(400.0, process=ANNEALED_700), row(500.0, process=ANNEALED_900)]
+    silver_process = (("ArcMelting", None), ("Annealing", None))
+    assert gate.compare_question(ANSWERABLE, row(400.0, process=silver_process), experts) == "unclear"
+    assert gate.compare_question(ANSWERABLE, row(500.0, process=silver_process), experts) == "unclear"
+
+
+def test_unworded_questions_keep_the_test_gate_pending(data_v2, monkeypatch):
+    monkeypatch.setattr(gate, "split_papers", lambda split: TEST_PAPERS)
+    for paper_id in TEST_PAPERS:
+        add_gold_extraction(data_v2, paper_id)
+    build_and_check(data_v2, "test", worded=False)
+
+    report = gate.gate_report(data_v2, "test")
+
+    assert report["n_pending"] == report["n_questions"] > 0 and report["passed"] is False
+    # Nothing was sent to GPT: an unworded question is not the question the candidates would get.
+    assert read_jsonl(gate.gate_path(data_v2, gate.CHECK_FILE)) == []
+
+
+def test_an_exact_state_match_wins_over_a_loose_one():
+    # The silver row is exactly the 700 °C expert row; an expert row without a temperature also fits loosely.
+    experts = [row(400.0, process=ANNEALED_700), row(500.0, process=(("ArcMelting", None), ("Annealing", None)))]
+    assert gate.compare_question(ANSWERABLE, row(400.0, process=ANNEALED_700), experts) == "agree"
+    assert gate.compare_question(ANSWERABLE, row(500.0, process=ANNEALED_700), experts) == "disagree"

@@ -230,7 +230,7 @@ def test_five_workers_write_every_question_once(data_v2):
     assert result["passed"] == 12 and len(seen) == 5
     assert set(lines[0]) == {
         "qid", "paper_id", "question_sha256", "answerable", "gold_value", "gold_unit", "qualifier",
-        "value", "unit", "not_found", "where", "passed", "reason", "seconds", "error",
+        "value", "unit", "not_found", "where", "passed", "reason", "seconds", "usage", "error",
     }  # fmt: skip
 
 
@@ -396,3 +396,35 @@ def test_only_asks_the_named_questions_but_eligibility_counts_them_all(data_v2):
     result = run_checks(data_v2, lambda prompt, schema: found(), workers=1, only={"q0400", "q0401"})
     assert result["asked"] == 2
     assert {line["qid"] for line in read_jsonl(silver_path(data_v2, CHECK_FILE))} == {"q0400", "q0401"}
+
+
+USAGE_EVENTS = "\n".join(
+    [
+        json.dumps({"type": "thread.started"}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 21000, "cached_input_tokens": 18000,
+                                                        "output_tokens": 9000}}),
+    ]
+)  # fmt: skip
+
+
+def test_the_codex_command_prints_its_events_as_json(tmp_path):
+    assert "--json" in codex_command(tmp_path, tmp_path / "s.json", tmp_path / "o.json")
+
+
+def test_codex_runner_returns_the_token_usage_of_the_call(monkeypatch):
+    def run(command, **kwargs):
+        write_output(command, json.dumps(found()))
+        return subprocess.CompletedProcess(command, 0, stdout=USAGE_EVENTS, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    answer = codex_runner("the prompt", ANSWER_SCHEMA)
+    assert answer["_usage"] == {"input_tokens": 21000, "cached_input_tokens": 18000, "output_tokens": 9000}
+
+
+def test_a_check_line_records_the_usage_and_the_run_adds_it_up(data_v2):
+    setup_questions(data_v2, paper_questions(5))
+    usage = {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10}
+    result = run_checks(data_v2, lambda prompt, schema: found() | {"_usage": usage}, workers=1)
+    lines = read_jsonl(silver_path(data_v2, CHECK_FILE))
+    assert all(line["usage"] == usage and line["passed"] for line in lines)
+    assert result["usage"] == {"input_tokens": 500, "cached_input_tokens": 0, "output_tokens": 50}
