@@ -17,6 +17,8 @@ from alloy_rag.retrieval_v2 import (
     add_neighbours,
     collapse_rows,
     interleave,
+    sentence_chunks,
+    split_sentences,
     table_row_chunks,
 )
 from alloy_rag.tokenize import tokenize
@@ -594,3 +596,62 @@ def test_another_embedder_gets_its_own_cache_file(tmp_path):
         "BAAI--bge-large-en-v1.5",
         "BAAI--bge-small-en-v1.5",
     ]
+
+
+# --- S7: sentence entries (2026-11-30) ---
+
+
+def test_the_sentences_switch_is_off_by_default_and_leaves_old_settings_strings_as_they_were():
+    old = "embedder=large,context_in=both,neighbours=1,fusion=rrf,table_rows=0,query_expansion=1"
+    assert V2Settings.parse(old).as_string() == old  # the pre-registered strings still match
+    assert "sentences" not in V2Settings().as_dict()
+    on = V2Settings.parse("embedder=large,sentences=1")
+    assert on.as_string().endswith(",sentences=1") and V2Settings.parse(on.as_string()) == on
+    assert on.label() == "embedder=large,sentences=1" and on.as_dict()["sentences"] == 1
+
+
+def test_sentences_split_at_full_stops_but_not_inside_numbers_or_after_abbreviations():
+    text = (
+        "The yield strength was 1.5 GPa (Fig. 2). It rose after annealing, as Smith et al. 2020 found. "
+        "We added e.g. Ni and Co. Then it fell! Was it 0.5 wt. % Al? Yes."
+    )
+    assert split_sentences(text) == [
+        "The yield strength was 1.5 GPa (Fig. 2).",
+        "It rose after annealing, as Smith et al. 2020 found.",
+        "We added e.g. Ni and Co.",
+        "Then it fell!",
+        "Was it 0.5 wt. % Al?",
+        "Yes.",
+    ]
+
+
+def test_each_sentence_with_a_number_becomes_an_entry_with_the_sentence_before_it():
+    body = "Ingots were arc melted. The yield strength of CoCrFeNi reached 400 MPa. It is ductile. Hardness was 150 HV."
+    chunk = text_chunk("p1::0000", body, context="ZEBRA")
+    entries = sentence_chunks([chunk, table_chunk("p1::0001")])
+    assert [e.chunk_id for e in entries] == ["p1::0000#s1", "p1::0000#s2"]
+    assert entries[0].body == "Ingots were arc melted. The yield strength of CoCrFeNi reached 400 MPa."
+    assert entries[1].body == "It is ductile. Hardness was 150 HV."
+    assert all(e.header == chunk.header and e.context == "ZEBRA" and e.kind == "text" for e in entries)
+
+
+def test_a_sentence_hit_counts_for_its_chunk_at_the_best_rank():
+    chunks = {c.chunk_id: c for c in CORPUS}
+    found = [(replace(CORPUS[1], chunk_id="p1::0001#s1"), 3.0), (CORPUS[0], 2.0), (CORPUS[1], 1.0)]
+    assert [c.chunk_id for c, _ in collapse_rows(found, chunks)] == ["p1::0001", "p1::0000"]
+
+
+NUMERIC_CORPUS = [
+    text_chunk("p1::0000", "Ingots were cast. " * 30 + "The yield strength of the cast ingot reached 400 MPa."),
+    text_chunk("p1::0001", "annealed alloy hardness rose to 150 HV after annealing at 700 C"),
+    table_chunk("p1::0002"),
+    text_chunk("p2::0000", "corrosion rate in seawater was 0.02 mm per year"),
+]
+
+
+def test_with_sentences_no_sentence_id_ever_leaves_the_retriever_and_each_chunk_comes_once():
+    retriever = v2(contexts_for(NUMERIC_CORPUS), "sentences=1")
+    for query in ("yield strength 400 MPa", "hardness 150 HV", "corrosion rate"):
+        ids = [chunk.chunk_id for chunk, _ in retriever.search(query, 3)]
+        assert all("#" not in chunk_id for chunk_id in ids) and len(ids) == len(set(ids)) == 3
+    assert retriever.n_rows == len(sentence_chunks(NUMERIC_CORPUS)) > 0

@@ -104,10 +104,19 @@ GRIDS: dict[str, list[GridRow]] = {
         _row("R1", ""),
         _row("BEST", "embedder=large,neighbours=1,query_expansion=1"),
     ],
+    # The grid of analysis/EXPLORATORY-sentences.md (2026-11-30): sentence entries on top of R1 and of BEST, fixed in
+    # that file before any of its numbers existed.
+    "sentences": [
+        _row("R1", ""),
+        _row("S7", "sentences=1"),
+        _row("BEST", "embedder=large,neighbours=1,query_expansion=1"),
+        _row("BEST-S7", "embedder=large,neighbours=1,query_expansion=1,sentences=1"),
+    ],
 }
 # A note that sweep.md prints under its title, for the grids that need one.
 GRID_NOTES = {
     "best": "BEST was picked from the dev sweep (runs/sweep-dev), so its dev numbers are tuned on dev, optimistic.",
+    "sentences": "BEST was picked from the dev sweep (runs/sweep-dev), so its dev numbers are tuned on dev, optimistic.",
 }
 
 

@@ -13,6 +13,10 @@ context_in=none gives exactly today's hybrid row without them. The other values 
 - S5 table_rows: with 1, each data row of a table is also indexed as its own small entry (a "mini-chunk").
 - S6 query_expansion: with 1, BM25 searches with the question plus abbreviations and alloy spellings
   (query_expansion.py). Dense always gets the original question.
+- S7 sentences (added 2026-11-30, analysis/EXPLORATORY-sentences.md): with 1, each prose sentence that holds a number
+  is also indexed as its own small entry, with the sentence before it, so a value quoted in running text is not
+  drowned out by the rest of a long chunk. It is left out of the settings string while it is 0, so the strings of
+  the earlier pre-registrations stay exactly as they were.
 
 Every result is a canonical corpus chunk: the chunk object that was passed in, with its context, looked up by
 chunk_id. The copies made inside (a chunk without its context, a table row mini-chunk) never leave the retriever. So
@@ -38,7 +42,11 @@ SWITCHES: dict[str, tuple] = {
     "fusion": ("rrf", "slots", "rerank_union", "rerank_rrf"),
     "table_rows": (0, 1),
     "query_expansion": (0, 1),
+    "sentences": (0, 1),
 }
+# The switches that a settings string and as_dict name only when they are on, because they came after the
+# pre-registrations were written: "...,query_expansion=1" stays the very string those files hold.
+LATER_SWITCHES = ("sentences",)
 # Today's hybrid: each list gives its top 100, and k_rrf = 60 (HybridRetriever explains RRF).
 RRF_DEPTH = 100
 RRF_K = 60
@@ -48,6 +56,16 @@ RERANK_DEPTH = 30
 NEIGHBOUR_SOURCES = 5
 # S5: a mini-chunk's id is its table's id, this mark, and the row number: "paper::0012#r3" is row 3 of paper::0012.
 ROW_MARK = "#r"
+# S7: a sentence entry's id is its chunk's id, this mark, and the number of the entry within the chunk.
+SENTENCE_MARK = "#s"
+_ENTRY_MARK = re.compile(r"#[rs]\d+$")
+# A sentence ends at ".", "!" or "?" followed by a space and a capital letter or an opening bracket, so "1.5" and
+# "approx. 5" never end one. A piece that ends with a common abbreviation or one capital initial is joined to the next.
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z(\[])")
+_ABBREVIATION_END = re.compile(
+    r"(?:\b(?:Fig|Figs|Eq|Eqs|Ref|Refs|Tab|Sec|No|ca|cf|vs|approx|resp|wt|at|vol|al)|\be\.g|\bi\.e|\b[A-Z])\.$"
+)
+_DIGIT = re.compile(r"\d")
 # A markdown separator line, such as "| --- | --- |" or "|:---|---:|": only bars, dashes, colons and spaces.
 SEPARATOR_LINE = re.compile(r"^\|[\s:|-]*-[\s:|-]*$")
 
@@ -62,6 +80,7 @@ class V2Settings:
     fusion: str = "rrf"
     table_rows: int = 0
     query_expansion: int = 0
+    sentences: int = 0
 
     def __post_init__(self):
         for name, values in SWITCHES.items():
@@ -92,12 +111,27 @@ class V2Settings:
             values[name] = by_text[value]
         return cls(**values)
 
+    def _named(self) -> list[str]:
+        """The switches a string names: all of them, except a LATER_SWITCHES one while it has its default."""
+        default = V2Settings()
+        return [
+            f.name
+            for f in fields(self)
+            if f.name not in LATER_SWITCHES or getattr(self, f.name) != getattr(default, f.name)
+        ]
+
     def as_dict(self) -> dict:
-        return asdict(self)
+        values = asdict(self)
+        return {name: values[name] for name in self._named()}
 
     def as_string(self) -> str:
-        """Every switch with its value, in the SWITCHES order, so equal settings always give the same string."""
-        return ",".join(f"{field.name}={getattr(self, field.name)}" for field in fields(self))
+        """Every switch with its value, in the SWITCHES order, so equal settings always give the same string.
+
+        A later switch is named only when it is on. Worked example: BEST is still
+        "embedder=large,context_in=both,neighbours=1,fusion=rrf,table_rows=0,query_expansion=1", and BEST with
+        sentence entries is the same string followed by ",sentences=1".
+        """
+        return ",".join(f"{name}={getattr(self, name)}" for name in self._named())
 
     def label(self) -> str:
         """Only the switches that differ from the defaults, such as "embedder=base,table_rows=1", or "defaults"."""
@@ -150,7 +184,9 @@ class V2Retriever:
         self.position = document_positions(self.by_paper)  # for neighbours: built once, used by every search
         _check_contexts(self.chunks, settings)
 
+        # S5 and S7: the extra entries (table rows and sentences), indexed beside the chunks and collapsed back.
         rows = table_row_chunks(self.chunks) if settings.table_rows else []
+        rows += sentence_chunks(self.chunks) if settings.sentences else []
         self.n_rows = len(rows)
         # S2: the text each index sees. A copy without its context is used only inside the index.
         bm25_sees_context = settings.context_in in ("both", "bm25")
@@ -349,6 +385,46 @@ def table_row_chunks(chunks: list[Chunk]) -> list[Chunk]:
     return rows
 
 
+def split_sentences(text: str) -> list[str]:
+    """The sentences of a text, with its white space made single.
+
+    Worked example: "It was 1.5 GPa (Fig. 2). We added e.g. Ni and Co. Yes." gives "It was 1.5 GPa (Fig. 2).",
+    "We added e.g. Ni and Co." and "Yes.": a decimal point, "Fig. 2" and "e.g. Ni" never end a sentence.
+    """
+    sentences: list[str] = []
+    for piece in _SENTENCE_END.split(" ".join(text.split())):
+        if not piece:
+            continue
+        if sentences and _ABBREVIATION_END.search(sentences[-1]):
+            sentences[-1] += " " + piece
+        else:
+            sentences.append(piece)
+    return sentences
+
+
+def sentence_chunks(chunks: list[Chunk]) -> list[Chunk]:
+    """One entry for every sentence that holds a digit, in every prose (non-table) chunk, in chunk order.
+
+    The entry's body is the sentence before it (when there is one) and the sentence, so the entry keeps the alloy that
+    the sentence before often names. Its id is f"{chunk id}#s{n}", with n counting the chunk's entries from 1, and its
+    header, context, paper and section are the chunk's. Worked example: "Ingots were arc melted. The yield strength
+    reached 400 MPa." gives one entry, "paper::0003#s1", with both sentences as its body.
+    """
+    entries: list[Chunk] = []
+    for chunk in chunks:
+        if chunk.kind == "table":
+            continue
+        sentences = split_sentences(chunk.body)
+        n = 0
+        for i, sentence in enumerate(sentences):
+            if not _DIGIT.search(sentence):
+                continue
+            n += 1
+            body = " ".join(sentences[max(0, i - 1) : i + 1])
+            entries.append(replace(chunk, chunk_id=f"{chunk.chunk_id}{SENTENCE_MARK}{n}", body=body, oversize=False))
+    return entries
+
+
 def collapse_rows(found: list[tuple[Chunk, float]], chunks_by_id: dict[str, Chunk]) -> list[tuple[Chunk, float]]:
     """A ranked list of index entries turned into canonical chunks: a row counts as its table, at the row's rank.
 
@@ -357,7 +433,7 @@ def collapse_rows(found: list[tuple[Chunk, float]], chunks_by_id: dict[str, Chun
     """
     collapsed: dict[str, tuple[Chunk, float]] = {}
     for entry, score in found:
-        parent_id = entry.chunk_id.split(ROW_MARK)[0]
+        parent_id = _ENTRY_MARK.sub("", entry.chunk_id)
         if parent_id not in collapsed:
             collapsed[parent_id] = (chunks_by_id[parent_id], score)
     return list(collapsed.values())

@@ -621,3 +621,15 @@ def test_compare_leaves_figure_only_questions_out():
     result = compare(baseline, row, {"a": "p1", "b": "p1"})
     assert result["wins"] == []
     assert result["paired"]["hit@ctx"]["n_rows"] == 1
+
+
+def test_the_sentences_grid_has_its_four_pre_written_rows():
+    from alloy_rag.sweep import GRIDS
+
+    rows = {row.name: row.settings.label() for row in GRIDS["sentences"]}
+    assert rows == {
+        "R1": "defaults",
+        "S7": "sentences=1",
+        "BEST": "embedder=large,neighbours=1,query_expansion=1",
+        "BEST-S7": "embedder=large,neighbours=1,query_expansion=1,sentences=1",
+    }
