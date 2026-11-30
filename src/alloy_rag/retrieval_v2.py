@@ -15,8 +15,9 @@ context_in=none gives exactly today's hybrid row without them. The other values 
   (query_expansion.py). Dense always gets the original question.
 - S7 sentences (added 2026-11-30, analysis/EXPLORATORY-sentences.md): with 1, each prose sentence that holds a number
   is also indexed as its own small entry, with the sentence before it, so a value quoted in running text is not
-  drowned out by the rest of a long chunk. It is left out of the settings string while it is 0, so the strings of
-  the earlier pre-registrations stay exactly as they were.
+  drowned out by the rest of a long chunk. With "bm25", only BM25 indexes them and dense sees the chunks alone (a
+  variant added after the first dev numbers showed the entries pushing tables down). It is left out of the settings
+  string while it is 0, so the strings of the earlier pre-registrations stay exactly as they were.
 
 Every result is a canonical corpus chunk: the chunk object that was passed in, with its context, looked up by
 chunk_id. The copies made inside (a chunk without its context, a table row mini-chunk) never leave the retriever. So
@@ -42,7 +43,7 @@ SWITCHES: dict[str, tuple] = {
     "fusion": ("rrf", "slots", "rerank_union", "rerank_rrf"),
     "table_rows": (0, 1),
     "query_expansion": (0, 1),
-    "sentences": (0, 1),
+    "sentences": (0, 1, "bm25"),
 }
 # The switches that a settings string and as_dict name only when they are on, because they came after the
 # pre-registrations were written: "...,query_expansion=1" stays the very string those files hold.
@@ -80,7 +81,7 @@ class V2Settings:
     fusion: str = "rrf"
     table_rows: int = 0
     query_expansion: int = 0
-    sentences: int = 0
+    sentences: int | str = 0
 
     def __post_init__(self):
         for name, values in SWITCHES.items():
@@ -184,9 +185,12 @@ class V2Retriever:
         self.position = document_positions(self.by_paper)  # for neighbours: built once, used by every search
         _check_contexts(self.chunks, settings)
 
-        # S5 and S7: the extra entries (table rows and sentences), indexed beside the chunks and collapsed back.
-        rows = table_row_chunks(self.chunks) if settings.table_rows else []
-        rows += sentence_chunks(self.chunks) if settings.sentences else []
+        # S5 and S7: the extra entries (table rows and sentences), indexed beside the chunks and collapsed back. With
+        # sentences="bm25" only BM25 gets the sentence entries; dense gets the table rows alone.
+        table_rows = table_row_chunks(self.chunks) if settings.table_rows else []
+        sentence_rows = sentence_chunks(self.chunks) if settings.sentences else []
+        rows = table_rows + sentence_rows
+        dense_rows = table_rows + (sentence_rows if settings.sentences == 1 else [])
         self.n_rows = len(rows)
         # S2: the text each index sees. A copy without its context is used only inside the index.
         bm25_sees_context = settings.context_in in ("both", "bm25")
@@ -215,9 +219,9 @@ class V2Retriever:
         )
         self.encoder = chunk_block.encoder
         row_block = None
-        if rows:
+        if dense_rows:
             row_block = DenseRetriever(
-                [dense_view(row) for row in rows],
+                [dense_view(row) for row in dense_rows],
                 model_name=settings.model_name,
                 encoder=self.encoder,
                 cache_dir=cache_dir,

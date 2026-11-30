@@ -655,3 +655,14 @@ def test_with_sentences_no_sentence_id_ever_leaves_the_retriever_and_each_chunk_
         ids = [chunk.chunk_id for chunk, _ in retriever.search(query, 3)]
         assert all("#" not in chunk_id for chunk_id in ids) and len(ids) == len(set(ids)) == 3
     assert retriever.n_rows == len(sentence_chunks(NUMERIC_CORPUS)) > 0
+
+
+def test_sentences_bm25_puts_the_sentence_entries_in_bm25_only():
+    chunks = contexts_for(NUMERIC_CORPUS)
+    both, bm25_only = v2(chunks, "sentences=1"), v2(chunks, "sentences=bm25")
+    n = len(sentence_chunks(NUMERIC_CORPUS))
+    assert both.n_rows == bm25_only.n_rows == n > 0  # BM25 indexes the entries in both
+    assert both.dense.row_block is not None and bm25_only.dense.row_block is None  # dense only with sentences=1
+    assert V2Settings.parse("sentences=bm25").as_string().endswith(",sentences=bm25")
+    ids = [chunk.chunk_id for chunk, _ in bm25_only.search("yield strength 400 MPa", 3)]
+    assert all("#" not in chunk_id for chunk_id in ids) and len(set(ids)) == 3

@@ -29,3 +29,11 @@ BEST). S7 against R1 and the 22 dev quote questions are reported apart and do no
 The room is small: on dev, BEST already finds a gold chunk for about 98 % of the located questions, and for 89.5 %
 of the 19 located quote questions in its top 10. A gain of 1 or 2 questions is the most this grid can show, so it can
 at best say "worth one test run". A kept S7 does not run on test without its own pre-registration and Aviad's go.
+
+## Addendum (2026-11-30, after the first four rows were seen)
+The first four rows gave: S7 against R1 won 1 quote question and lost 28 table questions on hit@ctx; BEST-S7 against
+BEST won 1 and lost 1 (hit@ctx 98.0 % for both, hit@10 96.0 % against 89.9 %). So the entries push tables down.
+After seeing this, one variant was added: `sentences=bm25`, with the entries in BM25 only, as rows S7b (R1 plus it)
+and BEST-S7b (BEST plus it). It is chosen with the dev numbers in view, so its dev numbers are tuned on dev. The rule
+for it is the same: BEST-S7b is kept when it wins at least 1 question on hit@ctx against BEST and loses at most 1.
+No test run follows without its own pre-registration and Aviad's go.

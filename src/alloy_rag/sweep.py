@@ -111,6 +111,9 @@ GRIDS: dict[str, list[GridRow]] = {
         _row("S7", "sentences=1"),
         _row("BEST", "embedder=large,neighbours=1,query_expansion=1"),
         _row("BEST-S7", "embedder=large,neighbours=1,query_expansion=1,sentences=1"),
+        # Added after the first four rows were seen (analysis/EXPLORATORY-sentences.md, "Addendum").
+        _row("S7b", "sentences=bm25"),
+        _row("BEST-S7b", "embedder=large,neighbours=1,query_expansion=1,sentences=bm25"),
     ],
 }
 # A note that sweep.md prints under its title, for the grids that need one.

@@ -632,4 +632,6 @@ def test_the_sentences_grid_has_its_four_pre_written_rows():
         "S7": "sentences=1",
         "BEST": "embedder=large,neighbours=1,query_expansion=1",
         "BEST-S7": "embedder=large,neighbours=1,query_expansion=1,sentences=1",
+        "S7b": "sentences=bm25",
+        "BEST-S7b": "embedder=large,neighbours=1,query_expansion=1,sentences=bm25",
     }
