@@ -35,7 +35,7 @@ Words used below:
 | `data/cache/contexts/`, `data/cache/embeddings/` | Gitignored | The contexts are sentences about the paper text; the embeddings are a cache. Commands rebuild both. |
 | `runs/` | Gitignored | Full answer records. `inspect.html` in a run folder holds paper text. |
 | `results/` | Committed | Numbers, question ids and short notes copied from `runs/`. No paper text. |
-| `data/silver/` | Committed | Three text-free files of the silver pipeline (section 10). The rest of `data-v2` stays outside the repository. |
+| `data/silver/` | Committed when written | Three text-free files of the silver pipeline (section 10). Not produced: the pipeline stopped at its calibration. The rest of `data-v2` stays outside the repository. |
 
 ## 1. `data/ground_truth.csv` (committed)
 
@@ -198,7 +198,7 @@ Example 1, answerable: q0267 (16 siblings, 14 cut).
 The paper reports more than one grain size after the same treatment. The gold value is 39.5 μm, and the sibling
 list holds 127 μm and 90 μm, the means of two other materials with the same process text. An answer of 127 μm is
 therefore scored `wrong_state`, not just wrong. The question does not say which mean it asks for, so 127 μm is a
-second valid reading. The scoring stays as pre-registered; [RESULTS.md, section 10](../analysis/RESULTS.md#10-question-check-50-random-questions)
+second valid reading. The scoring stays as pre-registered; [RESULTS.md, section 7](../analysis/RESULTS.md#7-checking-the-questions-50-random-questions)
 says what it costs (about 0.6 points for some rows).
 
 Example 2, unanswerable (temperature shift): q0172. The real material was sintered at 1150 °C. The question moves
@@ -353,7 +353,7 @@ noise floor) read it.
 The oracle row also gets `oracle_skipped`, the number of questions with no located gold chunk. Runs made before a
 setting existed have no key for it (the `test-hybrid-ctx` config has no `v2` or `prereg`). The published history
 was rewritten before release, so `git_commit` holds ids from before the rewrite; RESULTS.md maps the one that matters
-([section 9](../analysis/RESULTS.md#one-pre-registered-test-run)).
+([section 6](../analysis/RESULTS.md#one-pre-registered-test-run)).
 
 Example: the v2 test run (`test-v2-best`).
 
@@ -541,6 +541,8 @@ These files come from the silver pipeline (commands and rules in [README.md](REA
 `DATA` is `/Users/aviad/Documents/alloy-rag/data-v2`, a copy of the built `data/` folder that lives outside this
 repository. The labels of these files are **silver**: written by Claude Opus 5.5 and checked blind by GPT-6.2-Astra,
 not by experts. The examples below use invented ids and numbers in the right shape, and no text from any paper.
+The pipeline stopped at its calibration ([RESULTS.md, section 8](../analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers)),
+so the `data/silver/` files and the test2 files below were never written; this section documents their shape.
 
 | Path | In git? | Why |
 | --- | --- | --- |

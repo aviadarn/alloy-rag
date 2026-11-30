@@ -8,7 +8,23 @@ LLM, and every headline number has a paper-level confidence interval.
 embedder and neighbour chunks find more of the right text, a reranker hurts on tables, and on a corpus this small,
 reading the whole paper beats search.
 
-Full research notes, with every number: [analysis/RESULTS.md](analysis/RESULTS.md).
+The whole project in the order it was done, with every number: [analysis/RESULTS.md](analysis/RESULTS.md).
+
+## What I did, step by step
+
+1. **Built the benchmark.** 19 expert-annotated LitXBench papers and 150 open-access distractors became one
+   corpus, and the 403 expert rows became 321 questions, split by paper into dev (6 papers) and test (13 papers).
+2. **Ran the system rows on dev.** BM25, dense, hybrid, chunk contexts, fixed windows, a dense weight of 3, an
+   agent, and the reference rows (closed book, oracle, whole paper).
+3. **Pre-registered the test analysis, then ran test.** Contexts scored 91.4 %, and no pre-registered comparison
+   was a clear accuracy win.
+4. **Checked what carried over.** Four dev findings did not hold on test.
+5. **Tried retrieval v2.** A free sweep of six retrieval ideas on dev, then one pre-registered test run: +1.7
+   points, no clear difference.
+6. **Checked the questions.** GPT-6.2-Astra confirmed the gold value of 50 of 50 random questions.
+7. **Tried to grow the test set.** An LLM labelled new papers, after a gate on the gold papers. Its labels matched
+   the experts on 69 %, under a bar of 80 % set in advance, so the extra test set was not built.
+8. **Asked how strict that bar was.** A second human team matches the same experts on only 70 %.
 
 ## Results on the test split
 
@@ -59,13 +75,10 @@ for any choice, and the analysis was pre-registered before the first test run
 6. **Two dev findings did not hold on test.** Fixed windows cost 21 points on dev but did not differ on test, and
    v2 gained 7 points on dev but 1.7 on test. With 6 dev papers, a single paper can move a result, which is why
    the test analysis was pre-registered.
-7. **Measure an LLM labeller against experts, and the experts against each other.** To add more test papers,
-   Opus wrote labels in LitXBench's format. On 13 held-out gold papers, only 69 % of its rows matched the
-   experts' rows (the bar, set in advance, was 80 %), so the extra test set was not built. But a second human
-   team (the MPEA dataset) matches the same experts on only 70 % of the values, and by that same rule Opus
-   matches 87 %. The bar asked for more than two human teams agree on: the misses are conventions, such as how
-   an alloy's composition or process chain is written, not wrong numbers
-   ([details](analysis/RESULTS.md#11-silver-papers-a-larger-test-set-that-was-not-built)).
+7. **Measure a labeller against experts, and the experts against each other.** LLM-written labels matched the
+   experts on 69 %, under a bar of 80 %. But a second human team matches the same experts on only 70 % of the
+   values, and by that same rule the LLM matches 87 %. The misses are conventions, such as how an alloy's
+   composition or process chain is written, not wrong numbers.
 
 ## Pre-registered verdicts
 
@@ -103,6 +116,23 @@ The three switches that won without a loss were combined, pre-registered
 points [+0.0, +5.8], no clear difference, as the pre-registration expected. It finds more gold chunks (hit@10
 95.1 % against 92.6 %) and fails 13 questions instead of 15. But it costs 40 % more, and it made up one answer to
 an unanswerable question, which the baseline never did.
+
+## Growing the test set (stopped)
+
+13 test papers give wide intervals, and LitXBench has no more papers. So Claude Opus 5.5 wrote LitXBench-style
+labels for new open-access papers, behind a gate: on the gold papers, at least 80 % of its rows had to match the
+experts' rows first. Two tries stopped at 0.37 and 0.69, so the extra test split (test2) was not built. The MPEA
+dataset then gave a second human team to compare with, because it labels 18 of the 19 gold papers by hand:
+
+| Against the LitXBench experts | What must agree | Agreement |
+| --- | --- | --- |
+| Silver extractor, 13 test papers (the gate) | Alloy, property, value, test temperature, process chain, statistic | 69 % (bar 80 %) |
+| MPEA, a second human team, 12 test papers | Alloy, property, value and test temperature only | 70 % |
+| Silver extractor, the same 12 test papers | Alloy, property, value and test temperature only | 87 % |
+
+The bar asked for more than two human teams agree on. The stop stands, because the bar was set in advance; a next
+try should check each answer against the paper, not against one team's style
+([details](analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers)).
 
 ## How it works
 
@@ -148,7 +178,9 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
 - **Question check.** 50 random questions were checked against their whole papers by GPT-6.2-Astra (OpenAI, max
   reasoning), a model family independent of the one that worded them. All 50 gold values were confirmed. 28 had
   wording issues that do not change the answer (mostly "23 °C" stored for "room temperature"), and 3 could allow
-  a second reading. Details in [analysis/RESULTS.md](analysis/RESULTS.md#10-question-check-50-random-questions).
+  a second reading. Details in [analysis/RESULTS.md](analysis/RESULTS.md#7-checking-the-questions-50-random-questions).
+- **A gate before any LLM label.** New LLM-written labels had to match the experts on the gold papers before any
+  of them could reach a score, and the gate itself was then measured against a second human team.
 
 ## Limitations
 
@@ -175,36 +207,34 @@ uv run python -m alloy_rag.contextualize --data data     # chunk contexts with C
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
-uv run pytest -q                                          # 1288 tests, no network
+uv run pytest -q                                          # 1304 tests, no network
 ```
 
-Every command, flag and cost is documented in [data/README.md](data/README.md). The numeric outputs behind this
-page are in [results/](results/).
+Every command, flag and cost is documented in [data/README.md](data/README.md), including the silver pipeline. The
+numeric outputs behind this page are in [results/](results/).
 
 ## Repository map
 
 | Path | What it holds |
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
+| `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, blind check, promote, and the calibration. It stopped at the calibration, so it produced no test2 files |
 | `tests/` | 1304 tests with fake clients and fake encoders; no network |
-| `analysis/` | Pre-registrations, the v2 exploratory plan, and the full results notes |
-| `results/` | Score tables, paired comparisons, A/A, error counts and sweep tables (numbers only, no paper text) |
+| `analysis/` | The results notes, the pre-registrations, the v2 exploratory plan, and the MPEA comparison script |
+| `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
-| `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, blind check, promote, and the calibration |
-| `data/silver/` | Not produced: the silver pipeline stopped at its calibration, so there are no test2 labels or questions (see [analysis/RESULTS.md](analysis/RESULTS.md#11-silver-papers-a-larger-test-set-that-was-not-built)) |
 | `data/SCHEMA.md` | Every data and run file, field by field: what it holds, why it has this shape, and a real example |
 
 ## Credits
 
 The gold papers and measurement annotations come from **LitXBench** (Chong & Colindres 2026, arXiv 2604.07649, MIT
 licence). This project is independent and is not affiliated with or endorsed by Radical AI. Distractor papers are
-open-access full texts from Europe PMC, each under its own licence (listed in `data/distractors.csv`).
+open-access full texts from Europe PMC, each under its own licence (listed in `data/distractors.csv`). The second
+human team in the comparison is the **MPEA dataset** (Borg et al. 2020, Scientific Data 7, 430, Apache-2.0),
+downloaded locally and not committed.
 
 I designed the evaluation and made the main decisions; the code was written with Claude Code as a pair programmer,
 with a review on every change.
-
-The human-vs-human check in analysis/RESULTS.md section 11 uses the **MPEA dataset** (Borg et al. 2020,
-Scientific Data 7, 430, Apache-2.0), downloaded locally and not committed.
 
 ## License
 
