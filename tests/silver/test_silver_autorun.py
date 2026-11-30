@@ -24,6 +24,8 @@ def state(**changes):
         "repeated_api_errors": 0,
         "question_scale": 1.0,
         "runs_incomplete": [],
+        "openai_spent": 0.0,
+        "openai_cap": 150.0,
     }
     return base | changes
 
@@ -190,3 +192,8 @@ def test_a_failed_command_leaves_no_output_file(tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         autorun._module("alloy_rag.no_such_module", [], out)
     assert not out.exists()
+
+
+def test_the_openai_cap_stops_the_candidate_checks():
+    assert next_action(state(open_papers=2, openai_spent=150.0)) == "stop_openai_budget"
+    assert next_action(state(open_papers=2, openai_spent=149.0)) == "questions_and_checks"

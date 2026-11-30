@@ -218,7 +218,7 @@ sections 8 and 9). The answer gate below now decides whether the candidates run.
 
 ```
 uv run python -m alloy_rag.silver.gate --data DATA --split dev|test --build --llm --budget-usd 3
-uv run python -m alloy_rag.silver.gate --data DATA --split dev|test --check [--workers 5] [--reasoning max]
+uv run python -m alloy_rag.silver.gate --data DATA --split dev|test --check --openai-budget-usd N [--workers 5]
 uv run python -m alloy_rag.silver.gate --data DATA --split dev|test --report --out results/silver-answer-gate.md
 ```
 
@@ -239,7 +239,11 @@ the same alloy, property and test temperature (19.5-27.5 °C counts as room temp
 and statistic, tried exactly first and then leniently. When the expert rows of that state, or of the alloy when no row
 has the state, have several values, the case is unclear and counts as wrong. A question that the model has not worded
 yet is pending, never checked and never counted. Every GPT call records its token usage on its line, and `--check`
-prints the totals. **The bar of the test gate:** at least 0.95 of the comparable kept answers
+prints the totals. **The Codex calls are billed to the OpenAI API key Codex is logged in with**, so `--check` and
+`autorun` need `--openai-budget-usd`: no question starts once the recorded cost of all silver Codex calls (the gate's
+and the candidates') has reached it, priced with `check.USD_PER_MILLION` ($8 input, $0.40 cached input, $40 output
+per million tokens, which may be twice the real price). The questions of one paper run one after another, one paper
+per worker, so each call after the first can reuse OpenAI's cached copy of the paper text. **The bar of the test gate:** at least 0.95 of the comparable kept answers
 agree (human level: MPEA and the experts agree on 108 of 114 such values), at least 60 are comparable, nothing is
 pending and every test paper has a finished extraction. The 6 dev gold papers run first and never decide. The gate's
 files live in `DATA/silver/gate/`, with their own qids (`g0001` and up), and `--report --split test` writes
@@ -248,7 +252,7 @@ files live in `DATA/silver/gate/`, with their own qids (`g0001` and up), and `--
 ### The automated run after the gate
 
 ```
-uv run python -m alloy_rag.silver.autorun --data DATA --base BASE
+uv run python -m alloy_rag.silver.autorun --data DATA --base BASE --openai-budget-usd N
 ```
 
 It loops over the steps below with no person in the loop, under caps: candidate extraction $20 (batches of 15),
@@ -403,7 +407,7 @@ uv run python -m alloy_rag.silver.check --data DATA --workers 5 [--limit N] [--r
 The default reasoning is `max`; use `xhigh` if Codex rejects `max`.
 
 GPT-6.2-Astra runs through the Codex CLI (`codex exec`), read-only and ephemeral, in a fresh empty folder for each
-question, 5 in parallel. It gets the paper, the question and the value rules, **never the gold value**, and answers
+question, one paper per worker and 5 papers in parallel. It gets the paper, the question and the value rules, **never the gold value**, and answers
 with a value and a unit or with "not found". The project's own scorer then decides: an answerable question passes
 when the answer, converted to the gold unit, is within the tolerance of the gold value, and an unanswerable one
 passes when GPT says "not found". Worked example: the gold value is 400 MPa and GPT answers 0.4 GPa, so it passes.

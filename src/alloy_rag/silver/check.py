@@ -22,12 +22,14 @@ again, and promote treats the old line as pending.
 import argparse
 import hashlib
 import json
+import queue
 import subprocess
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from alloy_rag.answer import VALUE_RULES
@@ -97,6 +99,29 @@ def validate_answer(answer: object) -> dict:
 
 
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+# The OpenAI price of GPT-6.2-Astra in US dollars per million tokens, as the third-party pages and the indexed OpenAI
+# page give it on 2026-11-30 (Standard tier: $8 input, $0.40 cached input, $40 output). It may be half of that, so a
+# budget that uses it stops early rather than late. Reasoning tokens are part of the output tokens.
+USD_PER_MILLION = {"input": 8.0, "cached_input": 0.40, "output": 40.0}
+
+
+def openai_cost(usage: dict) -> float:
+    """The cost in US dollars of a token usage, with the cached part of the input at the cached price.
+
+    Worked example: 1 M input of which 0.5 M cached, and 0.1 M output, cost 0.5 x 8 + 0.5 x 0.40 + 0.1 x 40 = $8.20.
+    """
+    cached = usage.get("cached_input_tokens", 0)
+    fresh = usage.get("input_tokens", 0) - cached
+    return (
+        fresh * USD_PER_MILLION["input"]
+        + cached * USD_PER_MILLION["cached_input"]
+        + usage.get("output_tokens", 0) * USD_PER_MILLION["output"]
+    ) / 1_000_000
+
+
+def openai_spent(paths: list[Path]) -> float:
+    """The recorded OpenAI cost of every line in these check files; a line without usage counts nothing."""
+    return sum(openai_cost(line.get("usage") or {}) for path in paths for line in read_jsonl(path))
 
 
 def usage_from_events(stdout: str) -> dict | None:
@@ -306,27 +331,75 @@ def unfinished_questions(
     return todo if limit is None else todo[:limit]
 
 
-def run_pool(todo: list[dict], ask: Callable[[dict], dict], out_path: Path, workers: int) -> dict:
-    """Ask every question of todo in a thread pool, and append each line to out_path from the main thread only.
+def run_pool(
+    todo: list[dict],
+    ask: Callable[[dict], dict],
+    out_path: Path,
+    workers: int,
+    should_stop: Callable[[dict], bool] | None = None,
+) -> dict:
+    """Ask every question of todo, one paper per worker, and append each line to out_path from the main thread only.
+
+    The questions of one paper are asked one after another by one worker, and different papers run at the same
+    time. Every prompt of a paper starts with the same rules and the same paper text, so each call after the first
+    can reuse what OpenAI cached from the call before it, which costs about a twentieth of fresh input. Worked
+    example: 3 papers of 10 questions and 5 workers run the 3 papers at once, each paper's 10 calls in a row.
 
     ask turns one question into its line, whose "passed" is True, False or None (None is a Codex error, asked again
-    on the next run). Returns {"asked", "passed", "failed", "errors", "by_paper"}. The blind check and the judge
-    check both use it, so both keep the same resume and error rules.
+    on the next run). should_stop gets the running result after each line; when it says True, no further question
+    starts and result["stopped"] is "budget". Returns {"asked", "passed", "failed", "errors", "by_paper", "usage",
+    "stopped"}. The blind check and the judge check both use it, so both keep the same rules.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    result = {"asked": len(todo), "passed": 0, "failed": 0, "errors": 0, "by_paper": {}, "usage": {}}
-    pool = ThreadPoolExecutor(max_workers=workers)
+    result = {"asked": len(todo), "passed": 0, "failed": 0, "errors": 0, "by_paper": {}, "usage": {}, "stopped": ""}
+    by_paper: dict[str, list[dict]] = {}
+    for question in todo:
+        by_paper.setdefault(question["paper_id"], []).append(question)
+    lines: queue.Queue = queue.Queue()
+    stop = threading.Event()  # no further question starts
+    abort = threading.Event()  # the main thread has failed: a waiting worker gives up at once
+
+    def work(questions: list[dict]) -> None:
+        # A worker hands each line to the main thread and waits until it is written and the budget checked, so a
+        # stop takes effect before the worker's next call, and at most one call per worker is ever in flight.
+        for question in questions:
+            if stop.is_set():
+                return
+            written = threading.Event()
+            lines.put((ask(question), written))
+            while not written.wait(timeout=0.1):
+                if abort.is_set():
+                    return
+
+    if should_stop is not None and todo and should_stop(result):
+        result["stopped"] = "budget"  # the budget was spent before this run, so no question starts
+        return result
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
     try:
-        futures = [pool.submit(ask, q) for q in todo]
-        for future in as_completed(futures):
-            line = future.result()
+        futures = [pool.submit(work, questions) for questions in by_paper.values()]
+        while True:
+            try:
+                line, written = lines.get(timeout=0.05)
+            except queue.Empty:
+                for future in futures:
+                    if future.done() and future.exception() is not None:
+                        raise future.exception()
+                if all(future.done() for future in futures) and lines.empty():
+                    break
+                continue
             append_jsonl(out_path, line)
             add_usage(result["usage"], line.get("usage"))
             key = "errors" if line["passed"] is None else ("passed" if line["passed"] else "failed")
             result[key] += 1
             result["by_paper"].setdefault(line["paper_id"], Counter())[key] += 1
+            if should_stop is not None and not stop.is_set() and should_stop(result):
+                stop.set()
+                result["stopped"] = "budget"
+            written.set()
     finally:
-        # On Ctrl-C or an exception, queued questions must not start. One that is already running may finish.
+        # On a stop, Ctrl-C or an exception, no further question starts. One that is already running may finish.
+        stop.set()
+        abort.set()
         pool.shutdown(wait=False, cancel_futures=True)
     return result
 
@@ -341,6 +414,7 @@ def run_checks(
     check_path: Path | None = None,
     text_of: Callable[[str], str] | None = None,
     only: set[str] | None = None,
+    should_stop: Callable[[dict], bool] | None = None,
 ) -> dict:
     """Check the questions of the eligible papers that have no finished line yet. Returns the counts of this run.
 
@@ -355,7 +429,7 @@ def run_checks(
     text_of = text_of or (lambda paper_id: candidate_text(data_dir, paper_id))
     todo = unfinished_questions(questions, read_jsonl(check_path), limit, only)
     texts = {paper_id: text_of(paper_id) for paper_id in dict.fromkeys(q["paper_id"] for q in todo)}
-    return run_pool(todo, lambda q: _check_one(q, texts[q["paper_id"]], runner), check_path, workers)
+    return run_pool(todo, lambda q: _check_one(q, texts[q["paper_id"]], runner), check_path, workers, should_stop)
 
 
 def main(argv: list[str] | None = None) -> None:

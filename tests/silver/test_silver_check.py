@@ -214,7 +214,10 @@ def test_an_answer_that_does_not_fit_the_schema_is_an_error_line(data_v2):
 
 
 def test_five_workers_write_every_question_once(data_v2):
-    setup_questions(data_v2, paper_questions(12))
+    # Five papers, so five workers can each take one paper at the same time.
+    papers = [f"PMC{i}" for i in range(1, 6)]
+    qs = [q for i, paper in enumerate(papers) for q in paper_questions(5, paper=paper, start=400 + 10 * i)]
+    setup_questions(data_v2, qs, papers=papers)
     seen = set()
     barrier = threading.Barrier(5, timeout=10)
 
@@ -226,8 +229,8 @@ def test_five_workers_write_every_question_once(data_v2):
 
     result = run_checks(data_v2, runner, workers=5)
     lines = read_jsonl(silver_path(data_v2, CHECK_FILE))
-    assert sorted(line["qid"] for line in lines) == [f"q{400 + i:04d}" for i in range(12)]
-    assert result["passed"] == 12 and len(seen) == 5
+    assert sorted(line["qid"] for line in lines) == sorted(q["qid"] for q in qs)
+    assert result["passed"] == 25 and len(seen) == 5
     assert set(lines[0]) == {
         "qid", "paper_id", "question_sha256", "answerable", "gold_value", "gold_unit", "qualifier",
         "value", "unit", "not_found", "where", "passed", "reason", "seconds", "usage", "error",
@@ -428,3 +431,52 @@ def test_a_check_line_records_the_usage_and_the_run_adds_it_up(data_v2):
     lines = read_jsonl(silver_path(data_v2, CHECK_FILE))
     assert all(line["usage"] == usage and line["passed"] for line in lines)
     assert result["usage"] == {"input_tokens": 500, "cached_input_tokens": 0, "output_tokens": 50}
+
+
+def test_the_questions_of_one_paper_are_asked_one_after_another(data_v2):
+    # Two papers and two workers: the papers run at the same time, the questions of one paper never do, so each
+    # call can reuse the cached paper text of the call before it.
+    import time
+
+    qs = paper_questions(5, paper="PMC1") + paper_questions(5, paper="PMC2", start=500)
+    setup_questions(data_v2, qs, papers=("PMC1", "PMC2"))
+    lock = threading.Lock()
+    running: dict[str, int] = {}
+    overlap = {"same": 0, "other": 0}
+
+    def runner(prompt, schema):
+        paper = "PMC1" if "Paper PMC1" in prompt else "PMC2"
+        with lock:
+            running[paper] = running.get(paper, 0) + 1
+            if running[paper] > 1:
+                overlap["same"] += 1
+            if all(running.get(p, 0) for p in ("PMC1", "PMC2")):
+                overlap["other"] += 1
+        time.sleep(0.02)
+        with lock:
+            running[paper] -= 1
+        return found()
+
+    result = run_checks(data_v2, runner, workers=2)
+    assert result["passed"] == 10 and overlap["same"] == 0 and overlap["other"] > 0
+
+
+def test_a_run_stops_when_its_budget_check_says_so(data_v2):
+    setup_questions(data_v2, paper_questions(10))
+    usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 0}
+    result = run_checks(
+        data_v2,
+        lambda prompt, schema: found() | {"_usage": dict(usage)},
+        workers=1,
+        should_stop=lambda running: check.openai_cost(running["usage"]) >= 16.0,
+    )
+    # $8 a call: the second call reaches $16, so no third question starts.
+    assert result["asked"] == 10 and result["passed"] == 2 and result["stopped"] == "budget"
+    assert len(read_jsonl(silver_path(data_v2, CHECK_FILE))) == 2
+
+
+def test_the_openai_cost_of_a_usage():
+    usage = {"input_tokens": 1_000_000, "cached_input_tokens": 500_000, "output_tokens": 100_000}
+    # 0.5 M fresh input at $8, 0.5 M cached at $0.40 and 0.1 M output at $40 per million.
+    assert check.openai_cost(usage) == pytest.approx(4.0 + 0.2 + 4.0)
+    assert check.openai_cost({}) == 0.0

@@ -39,7 +39,7 @@ from alloy_rag.silver.calibrate import (
     _same_value,
     process_signature,
 )
-from alloy_rag.silver.check import CODEX_REASONING, WORKERS, Runner, codex_runner, run_checks
+from alloy_rag.silver.check import CODEX_REASONING, WORKERS, Runner, codex_runner, openai_spent, run_checks
 from alloy_rag.silver.extract import ANNOTATION_DIR, ANSWER_GATE_FILE, EXTRACT_FILE
 from alloy_rag.silver.judge import codex_judge_runner, run_judge
 from alloy_rag.silver.kept import combined_checks
@@ -51,6 +51,9 @@ from alloy_rag.splits import GOLD_DEV_PAPER_IDS
 from alloy_rag.wording import reuse_saved_wordings
 
 GATE_DIR = "gate"
+# Every file whose lines record a billed Codex call: the test2 checks and the gate's checks. The OpenAI budget of a
+# run counts all of them, so one cap covers the gate and the candidates together.
+OPENAI_FILES = ("check.jsonl", "judge.jsonl", "gate/check.jsonl", "gate/judge.jsonl")
 SPLITS = ("dev", "test")
 QIDS_FILE = "qids.jsonl"
 WORDING_FILE = "wording_progress.jsonl"
@@ -414,9 +417,23 @@ def _left_out(report: dict) -> str:
 # --- Running the checks of the gate ---
 
 
+def openai_spent_total(data_dir: Path) -> float:
+    """The recorded OpenAI cost of every Codex call of the silver work so far (check.openai_cost per line)."""
+    return openai_spent([silver_path(data_dir, name) for name in OPENAI_FILES])
+
+
+def openai_budget_stop(data_dir: Path, budget_usd: float) -> Callable[[dict], bool]:
+    """A should_stop for run_pool: True once the recorded OpenAI cost of all calls has reached budget_usd.
+
+    It reads the files again each time, so it counts the lines this run has just written. Worked example: with $14
+    recorded and a $16 budget, a call that costs $2 is the last one.
+    """
+    return lambda _running: openai_spent_total(data_dir) >= budget_usd
+
+
 def run_gate_checks(
     data_dir: Path, split: str, blind_runner: Runner, judge_runner: Runner, workers: int = WORKERS,
-    limit: int | None = None,
+    limit: int | None = None, should_stop: Callable[[dict], bool] | None = None,
 ) -> dict:  # fmt: skip
     """Run the blind check, then the judge check, on the gate questions that still need them.
 
@@ -438,11 +455,11 @@ def run_gate_checks(
 
     blind = run_checks(
         data_dir, blind_runner, workers, limit, questions=questions, check_path=gate_path(data_dir, CHECK_FILE),
-        text_of=text_of, only=pending_on("blind"),
+        text_of=text_of, only=pending_on("blind"), should_stop=should_stop,
     )  # fmt: skip
     judged = run_judge(
         data_dir, judge_runner, workers, limit, questions=questions, judge_path=gate_path(data_dir, JUDGE_FILE),
-        text_of=text_of, only=pending_on("judge"),
+        text_of=text_of, only=pending_on("judge"), should_stop=should_stop,
     )  # fmt: skip
     return {"blind": blind, "judge": judged}
 
@@ -468,9 +485,13 @@ def main(argv: list[str] | None = None, client_factory: Callable[[], object] = a
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--reasoning", default=CODEX_REASONING)
     parser.add_argument("--out", type=Path, default=None, help="with --report, the markdown file to write")
+    parser.add_argument("--openai-budget-usd", type=float, default=None,
+                        help="with --check: stop once the recorded OpenAI cost of all silver Codex calls reaches this")  # fmt: skip
     args = parser.parse_args(argv)
     if args.llm and args.budget_usd is None:
         parser.error("--llm needs --budget-usd")
+    if args.check and args.openai_budget_usd is None:
+        parser.error("--check needs --openai-budget-usd: the Codex calls are billed to the OpenAI API key")
 
     if args.build:
         records = build_gate_questions(args.data, args.split)
@@ -490,9 +511,13 @@ def main(argv: list[str] | None = None, client_factory: Callable[[], object] = a
         result = run_gate_checks(
             args.data, args.split, lambda p, s: codex_runner(p, s, reasoning=args.reasoning),
             codex_judge_runner(args.reasoning), args.workers, args.limit,
+            openai_budget_stop(args.data, args.openai_budget_usd),
         )  # fmt: skip
         _print_counts("blind check", result["blind"])
         _print_counts("judge check", result["judge"])
+        print(f"OpenAI: ${openai_spent_total(args.data):.2f} recorded in total, budget ${args.openai_budget_usd:.2f}"
+              + (", stopped by the budget" if "budget" in (result["blind"]["stopped"], result["judge"]["stopped"])
+                 else ""))  # fmt: skip
     else:
         report = gate_report(args.data, args.split)
         write_json(gate_path(args.data, f"report_{args.split}.json"), report)

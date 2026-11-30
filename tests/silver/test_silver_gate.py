@@ -282,3 +282,30 @@ def test_an_exact_state_match_wins_over_a_loose_one():
     experts = [row(400.0, process=ANNEALED_700), row(500.0, process=(("ArcMelting", None), ("Annealing", None)))]
     assert gate.compare_question(ANSWERABLE, row(400.0, process=ANNEALED_700), experts) == "agree"
     assert gate.compare_question(ANSWERABLE, row(500.0, process=ANNEALED_700), experts) == "disagree"
+
+
+def test_the_gate_check_needs_an_openai_budget(data_v2):
+    with pytest.raises(SystemExit):
+        gate.main(["--data", str(data_v2), "--split", "dev", "--check"])
+
+
+def test_the_gate_checks_stop_at_the_openai_budget(data_v2):
+    add_gold_extraction(data_v2, DEV_PAPER)
+    records = gate.build_gate_questions(data_v2, "dev")
+    for record in records:
+        record["wording"] = "llm"
+    gate.write_gate_questions(data_v2, "dev", records)
+    blind, judge = fake_runners(records)
+    dollars_8 = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 0}
+
+    def paid(runner):
+        return lambda prompt, schema: runner(prompt, schema) | {"_usage": dict(dollars_8)}
+
+    result = gate.run_gate_checks(
+        data_v2, "dev", paid(blind), paid(judge), workers=1, should_stop=gate.openai_budget_stop(data_v2, 16.0)
+    )
+
+    assert result["blind"]["stopped"] == "budget" and result["blind"]["passed"] + result["blind"]["failed"] == 2
+    # The budget is spent before the judge starts, so no judge call is made.
+    assert result["judge"]["stopped"] == "budget" and result["judge"]["passed"] + result["judge"]["failed"] == 0
+    assert gate.openai_spent_total(data_v2) == pytest.approx(16.0)

@@ -24,7 +24,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from alloy_rag.silver import check, collision, extract, judge, kept, questions
+from alloy_rag.silver import check, collision, extract, gate, judge, kept, questions
 from alloy_rag.silver.ledger import latest_by, read_jsonl, silver_path, spent_usd, write_json
 from alloy_rag.silver.pool import candidate_text
 
@@ -37,8 +37,8 @@ PREREG = "analysis/PREREGISTRATION-test2.md"
 V2_BEST = "embedder=large,context_in=both,neighbours=1,fusion=rrf,table_rows=0,query_expansion=1"
 TEST2_ROWS = ("test2-closed-book", "test2-hybrid-ctx", "test2-hybrid-ctx-aa", "test2-v2-best", "test2-whole-paper")
 STATE_FILE = "autorun.json"
-STOPS = ("stop_gate", "stop_too_few", "stop_checks", "stop_extract_errors", "stop_budget", "stop_run_incomplete",
-         "freeze", "done")  # fmt: skip
+STOPS = ("stop_gate", "stop_too_few", "stop_checks", "stop_extract_errors", "stop_openai_budget", "stop_budget",
+         "stop_run_incomplete", "freeze", "done")  # fmt: skip
 # What each row cost on the 190 headline questions of the LitXBench test split, rounded up by about 10 %. A row may
 # start only when the money already spent plus its projection, scaled by the number of test2 headline questions,
 # stays within CAPS["answers"]. Worked example: with $24 spent and 190 questions, the v2 row ($10.50) may start; with
@@ -58,6 +58,8 @@ def next_action(state: dict) -> str:
         if state["repeated_api_errors"] > 0:
             return "stop_extract_errors"
         if state["open_papers"] > 0:
+            if state["openai_spent"] >= state["openai_cap"]:
+                return "stop_openai_budget"
             return "stop_checks" if state["check_rounds"] >= MAX_CHECK_ROUNDS else "questions_and_checks"
         if not state["promote_fresh"]:
             return "promote"
@@ -203,7 +205,7 @@ def corpus_hashes(data_dir: Path) -> dict[str, str]:
     }
 
 
-def read_state(data_dir: Path, runs_dir: Path, results_dir: Path, repo: Path) -> dict:
+def read_state(data_dir: Path, runs_dir: Path, results_dir: Path, repo: Path, openai_cap: float = 0.0) -> dict:
     saved = _saved(data_dir)
     promoted_path = silver_path(data_dir, collision.PROMOTED_FILE)
     promoted = json.loads(promoted_path.read_text(encoding="utf-8"))["promoted"] if promoted_path.exists() else []
@@ -230,6 +232,8 @@ def read_state(data_dir: Path, runs_dir: Path, results_dir: Path, repo: Path) ->
         "repeated_api_errors": repeated_api_errors(data_dir),
         "question_scale": _question_scale(data_dir),
         "runs_incomplete": runs_incomplete,
+        "openai_spent": gate.openai_spent_total(data_dir),
+        "openai_cap": openai_cap,
     }
 
 
@@ -256,7 +260,7 @@ def _module(name: str, args: list[str], out: Path | None = None) -> None:
     temporary.replace(out)
 
 
-def _run_candidate_checks(data_dir: Path, reasoning: str, workers: int) -> None:
+def _run_candidate_checks(data_dir: Path, reasoning: str, workers: int, openai_cap: float) -> None:
     """The blind check, then the judge check, of the candidate questions that still need them."""
 
     def pending_on(which: str) -> set[str]:
@@ -264,10 +268,15 @@ def _run_candidate_checks(data_dir: Path, reasoning: str, workers: int) -> None:
         worded = {q["qid"] for q in records if q.get("wording") != "template"}
         return {qid for qid, line in combined.items() if line["error"] == f"pending: {which} check" and qid in worded}
 
+    stop = gate.openai_budget_stop(data_dir, openai_cap)
     check.run_checks(
-        data_dir, lambda p, s: check.codex_runner(p, s, reasoning=reasoning), workers, only=pending_on("blind")
+        data_dir,
+        lambda p, s: check.codex_runner(p, s, reasoning=reasoning),
+        workers,
+        only=pending_on("blind"),
+        should_stop=stop,
     )
-    judge.run_judge(data_dir, judge.codex_judge_runner(reasoning), workers, only=pending_on("judge"))
+    judge.run_judge(data_dir, judge.codex_judge_runner(reasoning), workers, only=pending_on("judge"), should_stop=stop)
 
 
 def act(action: str, data_dir: Path, base_dir: Path, runs_dir: Path, results_dir: Path, args) -> None:
@@ -279,7 +288,7 @@ def act(action: str, data_dir: Path, base_dir: Path, runs_dir: Path, results_dir
     elif action == "questions_and_checks":
         _module("alloy_rag.silver.questions", ["--data", data, "--llm", "--budget-usd", str(CAPS["wording"])])
         _save(data_dir, built_for=sorted(_ok_candidates(data_dir)))
-        _run_candidate_checks(data_dir, args.reasoning, args.workers)
+        _run_candidate_checks(data_dir, args.reasoning, args.workers, args.openai_budget_usd)
         _save(data_dir, promote_fresh=False, check_rounds=_saved(data_dir)["check_rounds"] + 1)
     elif action == "promote":
         _module("alloy_rag.silver.promote", ["--data", data, "--base", str(base_dir), "--target", str(TARGET)])
@@ -312,7 +321,7 @@ def run(data_dir: Path, base_dir: Path, runs_dir: Path, results_dir: Path, repo:
         do: Callable[..., None] = act, max_steps: int = 200) -> str:  # fmt: skip
     """Loop: read the state, print it and the next action, and do it, until a stop. Returns the final action."""
     for _ in range(max_steps):
-        state = read_state(data_dir, runs_dir, results_dir, repo)
+        state = read_state(data_dir, runs_dir, results_dir, repo, args.openai_budget_usd)
         action = next_action(state)
         print(f"autorun: {action} (promoted {state['promoted']}, extraction ${state['extract_spent']:.2f}, "
               f"answers ${state['answer_spent']:.2f})", flush=True)  # fmt: skip
@@ -334,6 +343,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--results", type=Path, default=Path("results"))
     parser.add_argument("--workers", type=int, default=check.WORKERS)
     parser.add_argument("--reasoning", default=check.CODEX_REASONING)
+    parser.add_argument("--openai-budget-usd", type=float, required=True,
+                        help="stop once the recorded OpenAI cost of all silver Codex calls reaches this")  # fmt: skip
     args = parser.parse_args(argv)
     final = run(args.data, args.base, args.runs_dir, args.results, Path.cwd(), args)
     print(f"autorun: stopped at {final}")
