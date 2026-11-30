@@ -121,7 +121,9 @@ The three switches that won without a loss were combined, pre-registered
 ([analysis/PREREGISTRATION-v2-test.md](analysis/PREREGISTRATION-v2-test.md)) and run once on test. Result: +1.7
 points [+0.0, +5.8], no clear difference, as the pre-registration expected. It finds more gold chunks (hit@10
 95.1 % against 92.6 %) and fails 13 questions instead of 15. But it costs 40 % more, and it made up one answer to
-an unanswerable question, which the baseline never did.
+an unanswerable question, which the baseline never did. A later switch that indexed each sentence holding a number,
+to help values quoted in running text, won one such question on dev but pushed tables down, so it was not run on
+test ([details](analysis/RESULTS.md#sentence-entries-for-values-quoted-in-prose-dev-only)).
 
 ## Growing the test set (stopped)
 

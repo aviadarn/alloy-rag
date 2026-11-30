@@ -37,3 +37,8 @@ After seeing this, one variant was added: `sentences=bm25`, with the entries in 
 and BEST-S7b (BEST plus it). It is chosen with the dev numbers in view, so its dev numbers are tuned on dev. The rule
 for it is the same: BEST-S7b is kept when it wins at least 1 question on hit@ctx against BEST and loses at most 1.
 No test run follows without its own pre-registration and Aviad's go.
+
+## Result (2026-11-30)
+BEST-S7 and BEST-S7b each won 1 question and lost 1 against BEST, so by the rule both are kept; on R1 the entries
+lost 28 (S7) and 7 (S7b) table questions for 1 quote question. They push the gold chunk down for most questions, so
+the net gain is zero, and Aviad agreed not to spend a test run on them. Numbers: results/sentences-sweep-dev.md.

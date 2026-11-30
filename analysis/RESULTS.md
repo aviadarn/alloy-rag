@@ -278,6 +278,28 @@ tree is 0b1f03a in both.
 one paper left out, +0.6 to +2.2 points. v2 finds more gold chunks and gives up less often, but it made up one
 answer to an unanswerable question, and it costs 40 % more because neighbours add about 50 % more text.
 
+### Sentence entries for values quoted in prose (dev only)
+Values quoted in running text stay the weakest type (v2-best: 83.9 % on the 31 test ones). A seventh switch, S7,
+indexes each prose sentence that holds a number as its own small entry, with the sentence before it, which counts
+for its chunk as table rows do. Its grid and its rule were written down first
+([analysis/EXPLORATORY-sentences.md](EXPLORATORY-sentences.md)); a BM25-only variant, S7b, was added after the first
+numbers and is marked as chosen on dev. The numbers are in
+[results/sentences-sweep-dev.md](../results/sentences-sweep-dev.md).
+
+| Dev, retrieval only | hit@5 | hit@10 | hit@ctx | Won/lost on hit@ctx |
+| --- | --- | --- | --- | --- |
+| R1 (hybrid + contexts) | 54.5 | 90.9 | 90.9 | - |
+| S7 (R1 + sentence entries) | 40.4 | 63.6 | 63.6 | 1/28 against R1 |
+| S7b (R1 + entries in BM25 only) | 43.4 | 84.8 | 84.8 | 1/7 against R1 |
+| BEST | 79.8 | 96.0 | 98.0 | - |
+| BEST-S7 | 59.6 | 89.9 | 98.0 | 1/1 against BEST |
+| BEST-S7b | 64.6 | 94.9 | 98.0 | 1/1 against BEST |
+
+**Verdict: not run on test.** Each row wins one quote question and loses table questions: the many small entries
+push the gold chunk down (with S7b, lower for 43 questions and higher for 4 against BEST). The rows on BEST meet the
+written rule (1 won, 1 lost) only because neighbours bring the chunks back into the list, so the net gain is zero and
+a test run (about $10) was not worth it. The switch stays in the code, off by default.
+
 ## 7. Checking the questions (50 random questions)
 
 The question builder drew 50 random answerable questions for a hand check (data/questions_review.csv). Each was
@@ -518,8 +540,8 @@ The retrieval-only sweep, the comparison with MPEA and every test of the code co
 
 ## 14. What I would try next
 
-- **Quote questions (77.4 %).** Better retrieval for prose: a sentence-level index or a small window around each
-  number.
+- **Quote questions (83.9 % with v2-best).** Sentence entries did not help (section 6), because they push tables
+  down; re-ranking prose chunks only, with tables passed through, is the next idea to try.
 - **The agent with v2 retrieval.** Plus an explicit "abstain unless a chunk states the value" check, to stop the
   made-up answers.
 - **A table-aware reranker.** Or rerank only text chunks and pass tables through.
