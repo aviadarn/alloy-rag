@@ -209,6 +209,11 @@ labels are called **silver**. The questions on the new papers form a third split
 number is silver**: it is reported apart from the LitXBench numbers, and every score printout carries a note that
 says so.
 
+**Status (2026-11-30): stopped at the calibration.** Both calibration runs were under the 0.80 bar (lenient
+precision 0.37, then 0.69 on the 13 test gold papers), so no candidate paper was extracted and the test2 split
+does not exist. The steps below describe the pipeline as it was built. The results are in
+[analysis/RESULTS.md](../analysis/RESULTS.md#11-silver-papers-a-larger-test-set-that-was-not-built), section 11.
+
 The pipeline has five steps, one command each, and a step 0 that fetches the papers. Run every command from the
 repository root. `BASE` stands for the built `data/` folder (`/Users/aviad/Documents/alloy-rag/data`, with its
 papers), which is never changed. `DATA` stands for `/Users/aviad/Documents/alloy-rag/data-v2`, a folder outside this

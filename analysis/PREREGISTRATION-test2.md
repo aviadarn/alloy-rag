@@ -2,6 +2,9 @@
 
 Written 2026-11-26, before any answer run on test2.
 
+**Status 2026-11-30: never run.** The silver pipeline stopped at its calibration (analysis/RESULTS.md,
+section 11), so the test2 split was not built and none of the runs below exist.
+
 The test2 split holds questions on new papers whose ground truth was written by Claude Opus 5.5 and checked blind by
 GPT-6.2-Astra. It is not expert ground truth. Every test2 number is silver, and it is reported apart from the
 LitXBench numbers. The pipeline is described in data/README.md ("Silver papers and the test2 split").

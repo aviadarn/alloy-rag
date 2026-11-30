@@ -59,6 +59,11 @@ for any choice, and the analysis was pre-registered before the first test run
 6. **Two dev findings did not hold on test.** Fixed windows cost 21 points on dev but did not differ on test, and
    v2 gained 7 points on dev but 1.7 on test. With 6 dev papers, a single paper can move a result, which is why
    the test analysis was pre-registered.
+7. **Check an LLM labeller against experts before trusting it.** To add more test papers, Opus wrote labels in
+   LitXBench's format. On 13 held-out gold papers, only 69 % of its rows matched the experts' rows (the bar, set
+   in advance, was 80 %), so the extra test set was not built. Where the alloy and property matched, the values were
+   almost always right; the misses were the experts' conventions, such as how an alloy's composition or process chain is written
+   ([details](analysis/RESULTS.md#11-silver-papers-a-larger-test-set-that-was-not-built)).
 
 ## Pre-registered verdicts
 
@@ -152,6 +157,8 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
   them but can count a coincidental number.
 - The answer model is one model at one setting (Claude Opus 5.5, effort low).
 - The question check used a strong LLM, not a human expert.
+- A try to add more test papers with LLM-written labels stopped at its own quality gate, so every test number
+  rests on 13 papers.
 
 ## Reproduce
 
@@ -177,12 +184,12 @@ page are in [results/](results/).
 | Path | What it holds |
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
-| `tests/` | 1288 tests with fake clients and fake encoders; no network |
+| `tests/` | 1304 tests with fake clients and fake encoders; no network |
 | `analysis/` | Pre-registrations, the v2 exploratory plan, and the full results notes |
 | `results/` | Score tables, paired comparisons, A/A, error counts and sweep tables (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
 | `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, blind check, promote, and the calibration |
-| `data/silver/` | Text-free silver files: the test2 labels, the test2 questions with their check verdicts, and every candidate's status (the paper text stays outside the repository) |
+| `data/silver/` | Not produced: the silver pipeline stopped at its calibration, so there are no test2 labels or questions (see [analysis/RESULTS.md](analysis/RESULTS.md#11-silver-papers-a-larger-test-set-that-was-not-built)) |
 | `data/SCHEMA.md` | Every data and run file, field by field: what it holds, why it has this shape, and a real example |
 
 ## Credits

@@ -1,6 +1,7 @@
 # Results and research notes
 
-Written 2026-11-25, after every planned run was finished. All numbers below come from the files in
+Written 2026-11-25, after every planned run was finished; section 11 (silver papers) was added on 2026-11-30.
+All numbers below come from the files in
 [`results/`](../results/). Percentages are rounded to one decimal place; intervals are 95 % paired or unpaired
 paper-level cluster bootstraps (B = 2000, seed 0) unless the line says otherwise.
 
@@ -17,6 +18,9 @@ paper-level cluster bootstraps (B = 2000, seed 0) unless the line says otherwise
   looked better on 6 dev papers than they turned out on 13 test papers.
 - **On this corpus, reading the whole paper is better and cheaper than searching** (96.6 % for $2.08 with prompt
   caching). The search rows measure retrieval quality for corpora too large to read.
+- **More test papers with LLM-written labels did not pass the quality gate.** On 13 held-out gold papers, 69 %
+  of the rows Claude Opus 5.5 wrote matched an expert row, against a bar of 80 % set in advance, so the silver
+  test2 split was not built (section 11).
 
 ## 2. Setup
 
@@ -290,7 +294,69 @@ wording. About 3 in 50 questions (6 %, Wilson 95 % interval 2-16 %) may allow a 
 ceiling below 100 % and would not change any verdict. Four items are worth a human expert's look: q0288, q0267,
 q0078 and q0022. This is an LLM check, not an expert review.
 
-## 11. Cost
+## 11. Silver papers: a larger test set that was not built
+
+**Why.** 13 test papers give wide intervals, and LitXBench 0.1.3 has no more annotated papers. The plan was a second
+test split, test2, made of open-access alloy papers outside LitXBench. Claude Opus 5.5 would write their ground
+truth in LitXBench's format, and GPT-6.2-Astra would check every question blind. The code is in
+`src/alloy_rag/silver/`, the steps are in [data/README.md](../data/README.md), and the test2 analysis was
+pre-registered in [PREREGISTRATION-test2.md](PREREGISTRATION-test2.md).
+
+**The quality gate.** Before any new paper, the extractor annotates the 19 gold papers, and its rows are compared
+with the experts' rows. A row matches when the alloy, the property, the value (within the scorer's tolerance), the
+test temperature, the process chain and the statistic all agree, because a silver question prints all of them.
+Precision decides: an extracted row that matches no expert row would become a question with a wrong label. Recall
+only sets how many questions there are. The bar, set before the first run, is a lenient precision of at least 0.80.
+The lenient match forgives a field that one side leaves empty; for example, the experts often leave room
+temperature empty. The full rules are in [results/silver-calibration.md](../results/silver-calibration.md).
+
+Before the gate, 263 candidate papers were fetched from Europe PMC, and Claude Haiku 5.5 scored their quality
+against a rubric drawn from the gold papers: 143 passed. No candidate paper was extracted.
+
+**Two tries, both stopped.**
+
+| Try | Papers that decide | Lenient precision | Lenient recall | Strict precision | Cost |
+| --- | --- | --- | --- | --- | --- |
+| v1 | all 19 | 0.37 (153/413) | 0.49 (153/311) | 0.21 (86/413) | $5.59 |
+| v2 | 13 test | **0.69** (135/197) | 0.70 (135/193) | 0.48 (95/197) | $4.97 |
+
+- **v1 read the numbers but not the conventions.** Of its 260 unmatched rows, only 1 differed in its value alone
+  and 2 in the test temperature alone. The others used a property that the experts did not label for that alloy (88), wrote the process chain
+  differently (87), or gave a composition that no expert row has (82).
+- **v2 was taught the experts' conventions from the 6 dev papers only:** three dev papers as worked examples (v1
+  had used two test papers), three process rules (milling powders together is mechanical alloying, the melt
+  temperature goes on the melting step, and the steps that made the starting powder come first), and a closed list
+  of 41 property names. Because the rules come from dev, only the 13 test papers decide.
+- **Like for like, over all 19 papers,** precision rose from 0.37 to 0.66 (209/318) and recall from 0.49 to 0.67:
+
+| Unmatched rows, all 19 papers | v1 | v2 |
+| --- | --- | --- |
+| Property the experts did not label | 88 | 24 |
+| Process chain written differently | 87 | 34 |
+| Composition no expert row has | 82 | 47 |
+| Value or test temperature alone | 3 | 4 |
+
+**What still misses on the 13 test papers (62 rows):** property 24, composition 19, process 19, and no row on its
+value alone. The papers are mostly all or nothing: 3 match fully, 6 match nothing, and the other 4 lie between 0.75
+and 0.87. In the 3 zero papers whose rows I looked at (see the disclosures), one convention touched all of a
+paper's rows, such as measured instead of nominal compositions; the numbers were not the problem. On the dev
+papers, one coatings paper misses all 28 of its rows, because the experts' conversion of its weight percents is not
+stated in the paper.
+
+**Verdict: stop.** test2 was not built, so the corpus and every number in sections 1-10 stay as they were. A third try
+would tune on the 13 papers that decide, and lowering the bar after seeing 0.69 would move the goalposts.
+
+**What this means.** An LLM that reads the values right is not yet a drop-in annotator for an expert benchmark. Its
+misses are the benchmark's conventions (which composition, which property name, how a process chain is written),
+not its numbers. The gate did its job: it caught this on papers with expert labels, before any silver label reached
+a score.
+
+**Disclosures.** While diagnosing v1, I looked at the rows of 3 test papers (2157592, s41467_019_08460_2,
+met9030351); no v2 rule comes from what was seen only there. Claude Opus 5.5 may have seen LitXBench's annotations
+in training, which would make both tries look better than they would on new papers. The silver run cost $10.84
+(section 12).
+
+## 12. Cost
 
 | Item | Cost |
 | --- | --- |
@@ -299,16 +365,20 @@ q0078 and q0022. This is an LLM check, not an expert review.
 | Dev answer runs (10 rows, including the agent and its smoke test) | $32.18 |
 | Test answer runs (11 rows) | $54.13 |
 | v2 dev and test answer runs | $15.74 |
-| **Total (Anthropic API)** | **$105.18** |
+| Silver quality score (Claude Haiku 5.5) | $0.28 |
+| Silver calibration v1 and v2 (Claude Opus 5.5, 19 gold papers each) | $10.56 |
+| **Total (Anthropic API)** | **$116.02** |
 
 The retrieval-only sweep and every test of the code cost nothing.
 
-## 12. Limitations
+## 13. Limitations
 
 - **Small sample.** 19 gold papers: 6 for dev and 13 for test. Intervals are wide, and section 8 shows how far a
   dev result can move.
 - **Partial gold location.** hit@k exists only where the gold chunk can be located (81 of 175 answerable test
   questions). value@k covers everything, but it can count a coincidental number.
+- **No second test set.** The silver test2 split stopped at its quality gate (section 11), so every test number
+  rests on the 13 LitXBench test papers.
 - **One domain.** High-entropy alloys from one benchmark.
 - **One answer model.** Claude Opus 5.5 at effort low; other models may abstain less and guess more.
 - **Interval coverage.** With 13 clusters, the bootstrap covers about 91 % for a nominal 95 %.
@@ -316,7 +386,7 @@ The retrieval-only sweep and every test of the code cost nothing.
 - **One test question has two valid readings.** q0267 accepts only one of two grain sizes the paper reports for
   the same treatment, which costs some rows about 0.6 points (section 10).
 
-## 13. What I would try next
+## 14. What I would try next
 
 - **Quote questions (77.4 %).** Better retrieval for prose: a sentence-level index or a small window around each
   number.
@@ -324,3 +394,6 @@ The retrieval-only sweep and every test of the code cost nothing.
   made-up answers.
 - **A table-aware reranker.** Or rerank only text chunks and pass tables through.
 - **A larger corpus.** The whole-paper row stops being possible there, so search quality matters more.
+- **A human check of silver labels.** The silver misses are conventions, not values (section 11). An expert who
+  checks a sample of silver papers would show whether fixing the conventions by hand is cheap enough to build
+  test2.
