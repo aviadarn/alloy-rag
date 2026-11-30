@@ -59,10 +59,12 @@ for any choice, and the analysis was pre-registered before the first test run
 6. **Two dev findings did not hold on test.** Fixed windows cost 21 points on dev but did not differ on test, and
    v2 gained 7 points on dev but 1.7 on test. With 6 dev papers, a single paper can move a result, which is why
    the test analysis was pre-registered.
-7. **Check an LLM labeller against experts before trusting it.** To add more test papers, Opus wrote labels in
-   LitXBench's format. On 13 held-out gold papers, only 69 % of its rows matched the experts' rows (the bar, set
-   in advance, was 80 %), so the extra test set was not built. Where the alloy and property matched, the values were
-   almost always right; the misses were the experts' conventions, such as how an alloy's composition or process chain is written
+7. **Measure an LLM labeller against experts, and the experts against each other.** To add more test papers,
+   Opus wrote labels in LitXBench's format. On 13 held-out gold papers, only 69 % of its rows matched the
+   experts' rows (the bar, set in advance, was 80 %), so the extra test set was not built. But a second human
+   team (the MPEA dataset) matches the same experts on only 70 % of the values, and by that same rule Opus
+   matches 87 %. The bar asked for more than two human teams agree on: the misses are conventions, such as how
+   an alloy's composition or process chain is written, not wrong numbers
    ([details](analysis/RESULTS.md#11-silver-papers-a-larger-test-set-that-was-not-built)).
 
 ## Pre-registered verdicts
@@ -200,6 +202,9 @@ open-access full texts from Europe PMC, each under its own licence (listed in `d
 
 I designed the evaluation and made the main decisions; the code was written with Claude Code as a pair programmer,
 with a review on every change.
+
+The human-vs-human check in analysis/RESULTS.md section 11 uses the **MPEA dataset** (Borg et al. 2020,
+Scientific Data 7, 430, Apache-2.0), downloaded locally and not committed.
 
 ## License
 

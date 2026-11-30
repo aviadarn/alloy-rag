@@ -20,7 +20,9 @@ paper-level cluster bootstraps (B = 2000, seed 0) unless the line says otherwise
   caching). The search rows measure retrieval quality for corpora too large to read.
 - **More test papers with LLM-written labels did not pass the quality gate.** On 13 held-out gold papers, 69 %
   of the rows Claude Opus 5.5 wrote matched an expert row, against a bar of 80 % set in advance, so the silver
-  test2 split was not built (section 11).
+  test2 split was not built (section 11). A second human team (the MPEA dataset) agrees with the same experts
+  on only 70 % of the values, and by that rule the extractor agrees on 87 %: the bar asked for more than human
+  agreement.
 
 ## 2. Setup
 
@@ -346,10 +348,41 @@ stated in the paper.
 **Verdict: stop.** test2 was not built, so the corpus and every number in sections 1-10 stay as they were. A third try
 would tune on the 13 papers that decide, and lowering the bar after seeing 0.69 would move the goalposts.
 
-**What this means.** An LLM that reads the values right is not yet a drop-in annotator for an expert benchmark. Its
-misses are the benchmark's conventions (which composition, which property name, how a process chain is written),
-not its numbers. The gate did its job: it caught this on papers with expert labels, before any silver label reached
-a score.
+**How strict was the bar? A second human team** (added 2026-11-30). The MPEA dataset (Borg et al. 2020,
+Scientific Data 7, 430, Apache-2.0) is a hand-curated table of 1,545 rows from 265 papers, and 18 of the 19 gold
+papers are among them. So those 18 papers have a second human annotation, made by another team.
+[mpea_vs_litxbench.py](mpea_vs_litxbench.py) compares MPEA and the v2 extractor with the LitXBench experts by one
+rule: the same alloy, property, value (the scorer's tolerance) and test temperature, where 19.5-27.5 °C counts as
+room temperature. The process is ignored, because MPEA writes it only as CAST, WROUGHT, ANNEAL, POWDER or OTHER, and
+only MPEA's properties are compared: strength, fracture strain, Vickers hardness, density, Young's modulus and grain
+size. The output is in [results/silver-human-vs-human.txt](../results/silver-human-vs-human.txt).
+
+| Against the LitXBench experts | Precision, 12 test papers | Recall, 12 test papers | Precision, all 18 papers |
+| --- | --- | --- | --- |
+| MPEA (a second human team) | 0.70 (108/155) | 0.70 (112/161) | 0.65 (159/246) |
+| Silver extractor v2 | **0.87** (149/172) | 0.94 (151/161) | 0.88 (220/249) |
+
+- **Two human teams agree on about 70 % of the values.** MPEA's misses on the test papers are an alloy the experts
+  did not label or wrote differently (25), a property the experts did not label for that alloy (16), and a
+  different value (6). With a 5 % value tolerance, MPEA's test precision is still only 0.71.
+- **By the same rule, the extractor agrees with the experts more often than the second team does.** Its 23 misses
+  on the test papers are 21 values that the experts did not label and 2 alloys. The gap between this 0.87 and the
+  gate's 0.69 comes from what this rule leaves out: the process chain, the properties outside MPEA's list, and the
+  one test paper that MPEA does not cover.
+- **So the bar asked for more than two human teams agree on.** It asked the extractor to reproduce one team's whole
+  labelling style, process chains included, and a second team of experts would have failed it even without the
+  process. This does not turn the stop into a pass: the bar was set in advance, and test2 stays unbuilt. It changes
+  what a next try should measure: whether each question's answer is right as worded, not whether it matches one
+  team's style.
+- **Limits.** The extractor was taught LitXBench's conventions from the dev papers and may have seen LitXBench's
+  annotations in training; the MPEA team had neither. MPEA had its own goals (a property database, with values read
+  off plots with a digitizer), so its disagreements are differences of convention as much as errors. And this rule
+  ignores the process, which a silver question prints.
+
+**What this means.** The extractor reads the values right about as often as a second expert team agrees with the
+first. The gate measured agreement with one team's conventions (which composition, which property name, how a
+process chain is written). It did its job of keeping unchecked labels out of the scores, but a fair gate for silver
+labels checks each answer against the paper, with a bar set from how often humans agree.
 
 **Disclosures.** While diagnosing v1, I looked at the rows of 3 test papers (2157592, s41467_019_08460_2,
 met9030351); no v2 rule comes from what was seen only there. Claude Opus 5.5 may have seen LitXBench's annotations
@@ -394,6 +427,6 @@ The retrieval-only sweep and every test of the code cost nothing.
   made-up answers.
 - **A table-aware reranker.** Or rerank only text chunks and pass tables through.
 - **A larger corpus.** The whole-paper row stops being possible there, so search quality matters more.
-- **A human check of silver labels.** The silver misses are conventions, not values (section 11). An expert who
-  checks a sample of silver papers would show whether fixing the conventions by hand is cheap enough to build
-  test2.
+- **Check silver answers, not style.** Keep an LLM-written question only when its value is in the paper text and
+  a second model, reading the paper blind, gives the same answer. Then measure the error rate by hand on a sample,
+  against a bar set from how often humans agree (section 11).

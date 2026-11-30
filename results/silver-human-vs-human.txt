@@ -1,0 +1,40 @@
+Gold papers that MPEA also covers: 18 (12 test, 6 dev)
+Each side against the LitXBench experts: same alloy, property, value and test temperature; process ignored.
+
+The scorer's value tolerance:
+| Side | Papers | Precision | Recall | Misses |
+| --- | --- | --- | --- | --- |
+| MPEA (human team) | test | 0.70 (108/155) | 0.70 (112/161) | alloy 25, property 16, value 6 |
+| MPEA (human team) | all 18 | 0.65 (159/246) | 0.68 (161/238) | alloy 32, value 29, property 26 |
+| Silver extractor v2 | test | 0.87 (149/172) | 0.94 (151/161) | property 21, alloy 2 |
+| Silver extractor v2 | all 18 | 0.88 (220/249) | 0.93 (222/238) | property 21, alloy 6, value 2 |
+
+A 5 % value tolerance:
+| Side | Papers | Precision | Recall | Misses |
+| --- | --- | --- | --- | --- |
+| MPEA (human team) | test | 0.71 (110/155) | 0.71 (114/161) | alloy 25, property 16, value 4 |
+| MPEA (human team) | all 18 | 0.70 (171/246) | 0.71 (168/238) | alloy 32, property 26, value 17 |
+| Silver extractor v2 | test | 0.87 (149/172) | 0.94 (151/161) | property 21, alloy 2 |
+| Silver extractor v2 | all 18 | 0.89 (221/249) | 0.93 (222/238) | property 21, alloy 6, value 1 |
+
+Per paper, the scorer's tolerance (matched/rows):
+| Paper | Split | MPEA | Extractor v2 | Expert rows |
+| --- | --- | --- | --- | --- |
+| doi_10_1016__j_proeng_2012_03_043 | test | 4/4 | 4/4 | 4 |
+| doi_10_1038__ncomms10602 | dev | 1/1 | 9/9 | 9 |
+| doi_10_1038__s41467_019_08460_2 | test | 2/6 | 2/3 | 5 |
+| doi_10_1038__s41467_019_10533_1 | test | 7/7 | 7/7 | 7 |
+| doi_10_1038__s41598_017_16509_9 | test | 1/8 | 2/5 | 3 |
+| doi_10_1038__s41598_019_43329_w | test | 8/20 | 30/30 | 30 |
+| doi_10_1155__2019__2157592 | test | 0/9 | 0/2 | 3 |
+| doi_10_3390__coatings9010016 | dev | 0/7 | 0/4 | 5 |
+| doi_10_3390__e16020870 | dev | 10/20 | 18/19 | 18 |
+| doi_10_3390__e18050189 | test | 4/5 | 3/4 | 4 |
+| doi_10_3390__e21010015 | test | 27/27 | 39/51 | 39 |
+| doi_10_3390__e21020114 | test | 40/40 | 40/40 | 40 |
+| doi_10_3390__e21020122 | dev | 5/10 | 6/6 | 6 |
+| doi_10_3390__e21020169 | dev | 30/30 | 31/32 | 32 |
+| doi_10_3390__e21030288 | test | 6/13 | 6/8 | 8 |
+| doi_10_3390__e21050448 | dev | 5/23 | 7/7 | 7 |
+| doi_10_3390__ma12071136 | test | 8/15 | 13/15 | 15 |
+| doi_10_3390__met9030351 | test | 1/1 | 3/3 | 3 |
