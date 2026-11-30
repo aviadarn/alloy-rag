@@ -829,3 +829,33 @@ before the alloy was promoted.
 {"target": 20, "removed_total": 1,
  "promoted": [{"paper_id": "PMC1234567", "alloys": ["Co0.238Cr0.238Fe0.238Mo0.048Ni0.238"], "removed": {"PMC7000001": 6}}]}
 ```
+
+### 10.13 `DATA/silver/judge.jsonl` (the judge check)
+
+One line per judged test2 question, written like a `check.jsonl` line: `qid`, `paper_id`, `question_sha256`,
+`answerable`, `gold_value`, `gold_unit`, `qualifier`, the judge's `reported_exactly`, `sibling_risk`,
+`wording_changes_answer` and `note`, then `passed`, `reason`, `seconds` and `error`. A line counts only for the exact
+question text, gold value and unit it judged; an error line is asked again.
+
+### 10.14 `DATA/silver/gate/` and `DATA/silver/answer_gate.json` (the answer gate)
+
+`gate/` holds the gate's own files: `qids.jsonl` (qids `g0001` and up), `wording_progress.jsonl`,
+`questions_dev.jsonl` and `questions_test.jsonl` (silver questions of the gold papers, with `row_id`, split
+`gate_dev` or `gate_test`, never in a corpus), `check.jsonl`, `judge.jsonl`, and `report_<split>.json`. The report
+(and, for the test split, `answer_gate.json`) has `split`, `papers`, `papers_missing`, `papers_not_eligible`,
+`n_questions`, `removed` (questions each check removed), `n_pending`, `pending`, `n_kept`, `results` (agree,
+disagree, unclear, not_comparable), `comparable`, `agree`, `accuracy` (unclear counted as disagree; this decides),
+`accuracy_unclear_left_out`, `wilson`, `paper_rule` (the same for papers that pass promote's paper rule),
+`disagreements` (qid, paper, kind, result), `bar` and `passed` (null for dev). Text-free: numbers and ids only.
+
+```json
+{"split": "test", "n_kept": 160, "comparable": 120, "agree": 116, "accuracy": 0.967, "passed": true}
+```
+
+A silver question record (`questions.jsonl`, both test2 and gate) also has `row_id`, the index of its row in
+`silver_rows(paper_id, annotation)`, and a temperature-shift record has `shifted_process_events_json`.
+
+### 10.15 `DATA/silver/autorun.json` (the automated run)
+
+`{"promote_fresh", "check_rounds", "contexts"}`: whether promote ran after the last checks, how many check rounds ran
+since the last extraction batch, and the path of the new contexts file once it is written.

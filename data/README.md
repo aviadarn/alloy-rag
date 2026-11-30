@@ -209,10 +209,52 @@ labels are called **silver**. The questions on the new papers form a third split
 number is silver**: it is reported apart from the LitXBench numbers, and every score printout carries a note that
 says so.
 
-**Status (2026-11-30): stopped at the calibration.** Both calibration runs were under the 0.80 bar (lenient
-precision 0.37, then 0.69 on the 13 test gold papers), so no candidate paper was extracted and the test2 split
-does not exist. The steps below describe the pipeline as it was built. The results are in
-[analysis/RESULTS.md](../analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers), sections 8 and 9.
+**Status (2026-11-30): the calibration gate stopped twice and was replaced by the answer gate.** Both calibration
+runs were under the 0.80 bar (lenient precision 0.37, then 0.69 on the 13 test gold papers), and a second human team
+agrees with the same experts on only 0.70 of the values ([analysis/RESULTS.md](../analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers),
+sections 8 and 9). The answer gate below now decides whether the candidates run.
+
+### The answer gate (replaces the calibration gate)
+
+```
+uv run python -m alloy_rag.silver.gate --data DATA --split dev|test --build --llm --budget-usd 3
+uv run python -m alloy_rag.silver.gate --data DATA --split dev|test --check [--workers 5] [--reasoning max]
+uv run python -m alloy_rag.silver.gate --data DATA --split dev|test --report --out results/silver-answer-gate.md
+```
+
+The gate asks whether the questions that survive the checks have the experts' answers. It builds the silver
+questions of the gold papers from their v2 extraction (already paid for), words them as candidate questions are
+worded, and runs the three checks of every question:
+1. **Text check (free):** the gold value is written as a number in the paper's own text. "1,250", "~1.5" and "−23"
+   count; a value read off a plot or converted into a unit the paper does not use fails.
+2. **Blind check:** step 4 below, unchanged.
+3. **Judge check:** a second GPT-6.2-Astra session gets the paper, the question and the gold answer, and says
+   whether the paper reports this value for exactly this alloy, process and condition, whether a reader could reach
+   a sibling value instead, and whether the wording changes the answer. An unanswerable question passes when the
+   judge finds no value.
+
+A question is **kept** when all three pass; a failed check decides at once, and a check that is still needed but has
+no finished line keeps the question pending. Each kept question is then compared with the expert rows of its paper:
+the same alloy, property and test temperature (19.5-27.5 °C counts as room temperature), and the same process state
+and statistic when the experts give several values. When the experts give several values and none has the same state,
+the case is unclear and counts as wrong. **The bar of the test gate:** at least 0.95 of the comparable kept answers
+agree (human level: MPEA and the experts agree on 108 of 114 such values), at least 60 are comparable, nothing is
+pending and every test paper has a finished extraction. The 6 dev gold papers run first and never decide. The gate's
+files live in `DATA/silver/gate/`, with their own qids (`g0001` and up), and `--report --split test` writes
+`DATA/silver/answer_gate.json`, the only file that lets `extract --candidates` run.
+
+### The automated run after the gate
+
+```
+uv run python -m alloy_rag.silver.autorun --data DATA --base BASE
+```
+
+It loops over the steps below with no person in the loop, under caps: candidate extraction $20 (batches of 15),
+candidate wording $5, test2 answer runs $35. After each batch it builds and words the questions, runs the three
+checks (again until no Codex error is left, at most 5 rounds) and promotes. It stops extracting at 20 promoted papers;
+when the cap is reached or no candidate is left first, it goes on with at least 10 papers and stops with fewer. Then
+it writes the contexts, stops once so that the Frozen data section of the test2 pre-registration can be filled in and
+committed (it prints the hashes), and on the next run makes the five pre-registered test2 runs and the scores.
 
 The pipeline has five steps, one command each, and a step 0 that fetches the papers. Run every command from the
 repository root. `BASE` stands for the built `data/` folder (`/Users/aviad/Documents/alloy-rag/data`, with its
@@ -378,8 +420,8 @@ until then.
 uv run python -m alloy_rag.silver.promote --data DATA --base BASE --target 20
 ```
 
-A **paper passes** when at least 80 % of its questions pass and at least 5 of the passing ones are answerable. Only
-its passing questions are kept. Worked examples: 5 answerable questions pass and 1 unanswerable fails, so 5 of 6
+A **paper passes** when at least 80 % of its questions are kept (they passed the text, blind and judge checks of
+the answer gate above) and at least 5 of the kept ones are answerable. Only its kept questions go to test2. Worked examples: 5 answerable questions pass and 1 unanswerable fails, so 5 of 6
 (83 %) pass; 8 of 10 passes, 7 of 10 fails; all 5 questions pass but only 4 are answerable, so the paper fails.
 
 A passing paper then meets the collision rules, one at a time. It is dropped if it studies a LitXBench gold alloy or
