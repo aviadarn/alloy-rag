@@ -200,3 +200,8 @@ open-access full texts from Europe PMC, each under its own licence (listed in `d
 
 I designed the evaluation and made the main decisions; the code was written with Claude Code as a pair programmer,
 with a review on every change.
+
+## License
+
+The code and docs are under the MIT licence ([LICENSE](LICENSE)). The LitXBench annotations keep their own MIT
+licence ([data/LICENSE-litxbench.txt](data/LICENSE-litxbench.txt)), and each distractor paper keeps its own licence.
