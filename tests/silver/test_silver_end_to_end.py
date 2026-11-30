@@ -26,7 +26,7 @@ import pytest
 from litxbench.litxalloy import papers as litxbench_papers
 
 from alloy_rag.data.gold import export_gold_papers, gold_paper_ids
-from alloy_rag.silver import calibrate, check, collision, extract, judge, pool, promote, questions, score
+from alloy_rag.silver import calibrate, check, collision, extract, gate, judge, pool, promote, questions, score
 from alloy_rag.silver.ledger import read_jsonl, silver_path
 from alloy_rag.silver.schema import MATERIAL_PROPERTIES, annotation_from_experiments, validate_annotation
 
@@ -216,6 +216,35 @@ def test_the_whole_silver_pipeline_runs_offline_and_promote_is_stable(world, mon
     assert calibration["passed"] is True and calibration["n_incomplete"] == 0
     assert "PASS" in capsys.readouterr().out
     assert extract.calibration_problem(data) is None
+
+    # The answer gate opens the candidates: its questions are built from the gold extractions, checked by fake GPT
+    # runners that answer each question's gold value and confirm it, and compared with the experts' rows. Here the
+    # extractions are the experts' own annotations, so every comparable answer agrees.
+    assert "missing" in extract.answer_gate_problem(data)
+    gate.main(["--data", str(data), "--split", "test", "--build"])
+    gate_questions = read_jsonl(gate.questions_path(data, "test"))
+    by_text = {q["question"]: q for q in gate_questions}
+
+    def asked(prompt: str) -> dict:
+        return next(q for text, q in by_text.items() if f"QUESTION\n========\n{text}" in prompt)
+
+    def blind(prompt: str, schema: dict) -> dict:
+        q = asked(prompt)
+        if not q["answerable"]:
+            return {"value": None, "unit": None, "not_found": True, "where": ""}
+        return {"value": q["gold_value"], "unit": q["gold_unit"], "not_found": False, "where": "Table 1"}
+
+    def confirm(prompt: str, schema: dict) -> dict:
+        q = asked(prompt)
+        return {"reported_exactly": q["answerable"], "sibling_risk": False, "wording_changes_answer": False, "note": ""}
+
+    gate.run_gate_checks(data, "test", blind, confirm, workers=3)
+    gate.main(["--data", str(data), "--split", "test", "--report", "--out", str(world.tmp / "gate.md")])
+    report = json.loads(silver_path(data, extract.ANSWER_GATE_FILE).read_text(encoding="utf-8"))
+    assert report["n_pending"] == 0 and report["comparable"] >= gate.MIN_COMPARABLE, report
+    assert report["accuracy"] == 1.0, report["disagreements"]
+    assert report["passed"] is True and extract.answer_gate_problem(data) is None
+    capsys.readouterr()
 
     extract.main(["--data", str(data), "--candidates", "--budget-usd", "60"])
     candidate_lines = [

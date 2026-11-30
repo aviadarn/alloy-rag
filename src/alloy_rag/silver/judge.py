@@ -170,6 +170,7 @@ def run_judge(
     questions: list[dict] | None = None,
     judge_path: Path | None = None,
     text_of: Callable[[str], str] | None = None,
+    only: set[str] | None = None,
 ) -> dict:
     """Judge the questions of the eligible papers that have no finished judge line yet. Returns the run's counts.
 
@@ -179,7 +180,7 @@ def run_judge(
         questions = read_jsonl(silver_path(data_dir, QUESTIONS_FILE))
     judge_path = judge_path or silver_path(data_dir, JUDGE_FILE)
     text_of = text_of or (lambda paper_id: candidate_text(data_dir, paper_id))
-    todo = unfinished_questions(questions, read_jsonl(judge_path), limit)
+    todo = unfinished_questions(questions, read_jsonl(judge_path), limit, only)
     texts = {paper_id: text_of(paper_id) for paper_id in dict.fromkeys(q["paper_id"] for q in todo)}
     return run_pool(todo, lambda q: _judge_one(q, texts[q["paper_id"]], runner), judge_path, workers)
 

@@ -613,6 +613,7 @@ def _tool_result(call_id: str, content: str, is_error: bool = False) -> dict:
 EXTRACT_FILE = "extract.jsonl"
 ANNOTATION_DIR = "annotations"
 CALIBRATION_FILE = "calibration.json"
+ANSWER_GATE_FILE = "answer_gate.json"
 MIN_CALIBRATION_PRECISION = 0.80
 # The two stops of a candidate that is skipped before extraction, for free. Neither is final (ruling R22): every run
 # computes the skips again from the plan of now, so a paper that is no longer skipped is extracted.
@@ -774,6 +775,29 @@ def calibration_problem(data_dir: Path) -> str | None:
     return None
 
 
+def answer_gate_problem(data_dir: Path) -> str | None:
+    """Why candidates may not run yet, or None when the answer gate passed on the 13 test gold papers.
+
+    The answer gate (gate.py) replaced the calibration gate on 2026-11-30, after the calibration stopped twice: it
+    measures whether the questions that survive the text, blind and judge checks have the experts' answers, instead
+    of whether the extractor writes the experts' style. Only silver/answer_gate.json decides, and only when it is the
+    test report and says "passed": true; calibration.json is kept as a record and no longer opens anything.
+    Worked examples: no file is refused; a dev report is refused even with passed true; a test report with passed
+    false is refused with its accuracy; a test report with passed true lets the candidates run.
+    """
+    path = silver_path(data_dir, ANSWER_GATE_FILE)
+    if not path.exists():
+        return f"{path} is missing: run the answer gate on the 13 test gold papers first"
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if report.get("split") != "test":
+        return f"{ANSWER_GATE_FILE} is not the report of the test gold papers (split is {report.get('split')!r})"
+    if report.get("passed") is not True:
+        return (
+            f"the answer gate did not pass (accuracy {report.get('accuracy')}, comparable {report.get('comparable')})"
+        )
+    return None
+
+
 def run_extraction(
     jobs: list[tuple[str, str]],
     kind: str,
@@ -929,7 +953,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--budget-usd is required unless --dry-run")
 
     kind = "gold" if args.gold else "candidate"
-    problem = None if args.gold else calibration_problem(args.data)
+    problem = None if args.gold else answer_gate_problem(args.data)
     plan: list[dict] = []
     skip: dict[str, dict] | None = None
     if args.gold:

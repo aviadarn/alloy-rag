@@ -236,8 +236,14 @@ def _check_one(question: dict, paper_text: str, runner: Runner) -> dict:
     return line
 
 
-def unfinished_questions(questions: list[dict], lines: list[dict], limit: int | None = None) -> list[dict]:
+def unfinished_questions(
+    questions: list[dict], lines: list[dict], limit: int | None = None, only: set[str] | None = None
+) -> list[dict]:
     """The questions of the eligible papers that no line finished yet, in file order, at most limit of them.
+
+    Eligibility is counted on all the questions given, and only then does only (a set of qids, or None for all)
+    narrow the list. So asking two questions of a paper with five answerable ones still asks them: the paper stays
+    eligible. The answer gate uses only to skip questions that an earlier check already failed.
 
     A finished line is one that is_finished_check accepts for the question as it is now: its error is null, and it
     checked this question text against this gold value and unit. Any other line does not count, so that question is
@@ -251,7 +257,7 @@ def unfinished_questions(questions: list[dict], lines: list[dict], limit: int | 
     def done(question: dict) -> bool:
         return any(is_finished_check(line, question) for line in lines_by_qid.get(question["qid"], []))
 
-    todo = [q for q in questions if q["paper_id"] in papers and not done(q)]
+    todo = [q for q in questions if q["paper_id"] in papers and not done(q) and (only is None or q["qid"] in only)]
     return todo if limit is None else todo[:limit]
 
 
@@ -288,6 +294,7 @@ def run_checks(
     questions: list[dict] | None = None,
     check_path: Path | None = None,
     text_of: Callable[[str], str] | None = None,
+    only: set[str] | None = None,
 ) -> dict:
     """Check the questions of the eligible papers that have no finished line yet. Returns the counts of this run.
 
@@ -300,7 +307,7 @@ def run_checks(
         questions = read_jsonl(silver_path(data_dir, QUESTIONS_FILE))
     check_path = check_path or silver_path(data_dir, CHECK_FILE)
     text_of = text_of or (lambda paper_id: candidate_text(data_dir, paper_id))
-    todo = unfinished_questions(questions, read_jsonl(check_path), limit)
+    todo = unfinished_questions(questions, read_jsonl(check_path), limit, only)
     texts = {paper_id: text_of(paper_id) for paper_id in dict.fromkeys(q["paper_id"] for q in todo)}
     return run_pool(todo, lambda q: _check_one(q, texts[q["paper_id"]], runner), check_path, workers)
 

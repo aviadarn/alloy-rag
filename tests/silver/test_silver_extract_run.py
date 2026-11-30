@@ -251,7 +251,7 @@ def test_a_promoted_alloy_skip_comes_before_a_cost_skip(data_v2):
     assert (entry["skip"], entry["removed_estimate"]) == (SKIPPED_COLLISION_STOP, 6)
 
 
-def test_candidates_are_refused_without_a_passing_calibration(data_v2, capsys, monkeypatch):
+def test_candidates_are_refused_without_a_passing_answer_gate(data_v2, capsys, monkeypatch):
     add_scores(data_v2, {"PMC301": (8, "We made Al0.3CoCrFeNi here. " * 5)})
     built = []
     monkeypatch.setattr(anthropic, "Anthropic", lambda *a, **k: built.append(1) or object())
@@ -261,28 +261,22 @@ def test_candidates_are_refused_without_a_passing_calibration(data_v2, capsys, m
         lambda *a, **k: ({"ok": False, "stop": "refusal", "n_turns": 1, "n_validations": 0, "cost_usd": 0.5}, None),
     )
     args = ["--data", str(data_v2), "--candidates", "--budget-usd", "5"]
+    gate_file = silver_path(data_v2, extract.ANSWER_GATE_FILE)
 
-    assert calibration_problem(data_v2) is not None
+    # A passing calibration no longer opens the candidates (the answer gate replaced it on 2026-11-30).
+    write_calibration(data_v2, 0.90)
+    assert extract.answer_gate_problem(data_v2) is not None
     with pytest.raises(SystemExit):
         extract.main(args)
     assert "missing" in capsys.readouterr().out
 
-    write_calibration(data_v2, 0.79)
-    assert "0.79" in calibration_problem(data_v2)
-    with pytest.raises(SystemExit):
-        extract.main(args)
-    assert built == []
-
-    # A precision over 0.80 is still refused when the calibration did not pass, for example when it is incomplete.
-    write_calibration(data_v2, 0.85, passed=False)
-    assert calibration_problem(data_v2) is not None
+    gate_file.write_text(json.dumps({"split": "test", "passed": False, "accuracy": 0.9, "comparable": 80}))
     with pytest.raises(SystemExit):
         extract.main(args)
     assert "refused" in capsys.readouterr().out
     assert built == []
 
-    write_calibration(data_v2, 0.80)
-    assert calibration_problem(data_v2) is None
+    gate_file.write_text(json.dumps({"split": "test", "passed": True, "accuracy": 0.97, "comparable": 80}))
     extract.main(args)
     out = capsys.readouterr().out
     assert "PMC301: refusal after 1 turns, 0 validations, $0.50" in out

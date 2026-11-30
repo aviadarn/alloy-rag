@@ -112,3 +112,10 @@ def test_a_runner_exception_is_an_error_line_never_a_failed_question(data_v2, tm
 
     assert result["errors"] == 5 and result["failed"] == 0
     assert all(line["passed"] is None and "RuntimeError" in line["error"] for line in read_jsonl(out))
+
+
+def test_only_judges_the_named_questions(data_v2):
+    result = run_judge(
+        data_v2, lambda p, s: judgement(), workers=1, questions=five(), text_of=lambda p: "TEXT", only={"g0003"}
+    )
+    assert result["asked"] == 1

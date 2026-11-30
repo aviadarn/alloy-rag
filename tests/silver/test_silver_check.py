@@ -387,3 +387,12 @@ def test_run_checks_with_explicit_questions_file_and_texts_reads_nothing_of_test
     assert result["passed"] == 5 and texts == ["GOLD1"]
     assert all("GOLD PAPER TEXT" in p for p in prompts)
     assert len(read_jsonl(out)) == 5 and not silver_path(data_v2, CHECK_FILE).exists()
+
+
+def test_only_asks_the_named_questions_but_eligibility_counts_them_all(data_v2):
+    # Five answerable questions make the paper eligible; asking only two of them must still ask those two.
+    qs = paper_questions(5)
+    setup_questions(data_v2, qs)
+    result = run_checks(data_v2, lambda prompt, schema: found(), workers=1, only={"q0400", "q0401"})
+    assert result["asked"] == 2
+    assert {line["qid"] for line in read_jsonl(silver_path(data_v2, CHECK_FILE))} == {"q0400", "q0401"}
