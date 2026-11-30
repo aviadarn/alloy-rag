@@ -270,3 +270,73 @@ def test_llm_run_uses_the_client_built_in_main_and_prints_the_cost_line(data_v2,
 
     assert built == [1]
     assert "budget $5.00" in capsys.readouterr().out
+
+
+# --- Row ids for the answer gate (silver answer gate, Task 1) ---
+
+SHIFT_SOURCES = (
+    "doi_10_3390__e21020114",
+    "doi_10_3390__e21010015",
+    "doi_10_3390__e21020169",
+    "doi_10_3390__ma12071136",
+    "doi_10_1038__s41598_019_43329_w",
+)
+
+
+def test_the_default_question_build_carries_no_row_ids():
+    from alloy_rag.data.ground_truth import build_ground_truth
+    from alloy_rag.questions import build_question_records
+
+    records, _ = build_question_records(build_ground_truth(), seed=0)
+
+    assert not any("row_id" in r or "shifted_process_events_json" in r for r in records)
+
+
+def test_silver_records_point_at_their_rows_and_shifts_carry_their_new_events():
+    from alloy_rag.silver.schema import silver_rows
+
+    shifts = 0
+    for source in SHIFT_SOURCES:
+        annotation = annotation_from_experiments(papers[source])
+        records, _ = paper_questions("PMC9", annotation, gold_paper_text(source), seed=0)
+        rows = silver_rows("PMC9", annotation)
+        for record in records:
+            row = rows[record["row_id"]]
+            assert row.material_id == record["material_id"]
+            if record["answerable"]:
+                assert (row.property, row.value_num) == (record["property"], record["gold_value"])
+            if record.get("unanswerable_kind") == "temperature_shift":
+                shifts += 1
+                old = json.loads(row.process_events_json)
+                new = json.loads(record["shifted_process_events_json"])
+                changed = [(a, b) for a, b in zip(old, new, strict=True) if a != b]
+                # Only temperatures move, all from one old value to one new value.
+                assert changed and all({k for k in a if a[k] != b[k]} == {"temperature"} for a, b in changed)
+                assert (
+                    len({a["temperature"] for a, _ in changed}) == 1
+                    and len({b["temperature"] for _, b in changed}) == 1
+                )
+            else:
+                assert "shifted_process_events_json" not in record
+    assert shifts > 0
+
+
+def test_assign_qids_takes_a_prefix(tmp_path):
+    records = [{"paper_id": "P", "question": "a"}, {"paper_id": "P", "question": "b"}]
+
+    assign_qids(records, tmp_path / "qids.jsonl", 1, prefix="g")
+
+    assert [r["qid"] for r in records] == ["g0001", "g0002"]
+    assert [line["qid"] for line in read_jsonl(tmp_path / "qids.jsonl")] == ["g0001", "g0002"]
+
+
+def test_wording_can_save_its_progress_in_another_file(data_v2, tmp_path):
+    add_extraction(data_v2, "PMC1")
+    records = build_silver_questions(data_v2, seed=0)
+    progress = tmp_path / "gate" / "wording_progress.jsonl"
+
+    result = word_silver_questions(FakeClient(records), records, data_v2, budget_usd=100.0, progress=progress)
+
+    assert result["papers_worded"] == 1
+    assert len(read_jsonl(progress)) == len(records)
+    assert not silver_path(data_v2, WORDING_FILE).exists()

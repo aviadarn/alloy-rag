@@ -327,6 +327,7 @@ def build_question_records(
     seed: int,
     paper_text: Callable[[str], str] = gold_paper_text,
     strict_unanswerable: bool = True,
+    with_row_ids: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Build every question: one per usable ground-truth row, plus about 10% unanswerable ones.
 
@@ -337,6 +338,12 @@ def build_question_records(
     Returns (records, dropped). Each dropped item is {row_id, reason}. The row_id is the row's index in `rows`,
     which is also its line in data/ground_truth.csv. The `split` field stays empty here: split_papers and
     assign_split fill it in, because the split needs the finished records.
+
+    With `with_row_ids` true, every record also says which row it came from, so the silver answer gate can compare
+    it with the experts' rows: "row_id" is that row's index in `rows`, and a temperature-shift record also has
+    "shifted_process_events_json", its process with the moved temperature, in the format of process_events_json.
+    Worked example: a question built from rows[7] has row_id 7; its temperature-shift twin also has row_id 7 and
+    events in which 700 became 750. The LitXBench build leaves it false, so its records stay exactly as they were.
     """
     in_scope = [(row_id, row) for row_id, row in enumerate(rows) if _in_scope(row)]
     lookup = _Lookup(all_rows=rows, in_scope_rows=[row for _, row in in_scope], names=_alloy_names(rows, paper_text))
@@ -348,6 +355,17 @@ def build_question_records(
     answerable = [_answerable_record(row, lookup) for row in kept]
     n_unanswerable = round(UNANSWERABLE_SHARE * len(answerable))
     unanswerable = _unanswerable_records(kept, n_unanswerable, random.Random(seed), lookup, strict_unanswerable)
+    # The unanswerable records carry their source row and new events under private keys until here.
+    row_index = {id(row): row_id for row_id, row in enumerate(rows)}
+    for record, row in zip(answerable, kept, strict=True):
+        if with_row_ids:
+            record["row_id"] = row_index[id(row)]
+    for record in unanswerable:
+        source_row, shifted = record.pop("_source_row"), record.pop("_shifted_events", None)
+        if with_row_ids:
+            record["row_id"] = row_index[id(source_row)]
+            if shifted is not None:
+                record["shifted_process_events_json"] = json.dumps(shifted, ensure_ascii=False)
 
     # Number the questions after a seeded shuffle, so the unanswerable ones are not one block at the end.
     records = answerable + unanswerable
@@ -587,6 +605,7 @@ def _temperature_shift_record(row: GroundTruthRow, new_events: list[dict], looku
     # Every real value of this alloy and property comes from another state, so all of them are siblings.
     record["sibling_values"] = [_sibling(other) for other in _same_alloy_and_property(row, lookup)]
     _clear_answer(record, "temperature_shift")
+    record["_source_row"], record["_shifted_events"] = row, new_events
     return record
 
 
@@ -600,6 +619,7 @@ def _property_swap_record(row: GroundTruthRow, new_property: str, lookup: _Looku
     # The property was never measured for this alloy, so no value can be confused with it.
     record["sibling_values"] = []
     _clear_answer(record, "property_swap")
+    record["_source_row"] = row
     return record
 
 

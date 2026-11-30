@@ -60,7 +60,7 @@ def paper_questions(paper_id: str, annotation: dict, paper_text: str, seed: int)
     """
     rows = silver_rows(paper_id, annotation)
     records, dropped = build_question_records(
-        rows, seed, paper_text=lambda _paper_id: paper_text, strict_unanswerable=False
+        rows, seed, paper_text=lambda _paper_id: paper_text, strict_unanswerable=False, with_row_ids=True
     )
     for record in records:
         record["split"] = SPLIT
@@ -99,11 +99,12 @@ def next_qid_number(data_dir: Path) -> int:
     return max(numbers, default=0) + 1
 
 
-def assign_qids(records: list[dict], registry: Path, next_number: int) -> None:
+def assign_qids(records: list[dict], registry: Path, next_number: int, prefix: str = "q") -> None:
     """Give every record its qid from the registry, in place. The key is (paper_id, template question).
 
     A known key keeps its qid. A new key gets the next number, in the order of the records, and a registry line is
-    appended at once. Two records with the same key would share a qid, so that is an error.
+    appended at once. Two records with the same key would share a qid, so that is an error. The prefix starts each
+    new qid: the test2 questions use "q", and the answer gate's own gold-paper questions use "g", as in "g0001".
     """
     known = {(line["paper_id"], line["question"]): line["qid"] for line in read_jsonl(registry)}
     seen = set()
@@ -113,7 +114,7 @@ def assign_qids(records: list[dict], registry: Path, next_number: int) -> None:
             raise ValueError(f"two questions of {record['paper_id']} have the same text: {record['question']}")
         seen.add(key)
         if key not in known:
-            known[key] = f"q{next_number:04d}"
+            known[key] = f"{prefix}{next_number:04d}"
             next_number += 1
             append_jsonl(registry, {"paper_id": key[0], "question": key[1], "qid": known[key]})
         record["qid"] = known[key]
@@ -160,7 +161,12 @@ def _saved_cost(progress: Path) -> dict:
 
 
 def word_silver_questions(
-    client, records: list[dict], data_dir: Path, budget_usd: float, limit: int | None = None
+    client,
+    records: list[dict],
+    data_dir: Path,
+    budget_usd: float,
+    limit: int | None = None,
+    progress: Path | None = None,
 ) -> dict:
     """Word the questions of the eligible papers with the model, one paper at a time, under a budget.
 
@@ -171,8 +177,11 @@ def word_silver_questions(
 
     Returns {"stopped": "" | "budget" | "limit", "papers_worded", "papers_eligible", "this_run_usd",
     "total_usd", "cost"}, where cost is the cost_summary of all saved usages.
+    progress is the file that saves the wordings and their cost; None means the test2 file, silver/WORDING_FILE.
+    The answer gate passes its own file, so its wordings and its budget never mix with the test2 ones.
     """
-    progress = silver_path(data_dir, WORDING_FILE)
+    progress = progress or silver_path(data_dir, WORDING_FILE)
+    progress.parent.mkdir(parents=True, exist_ok=True)
     eligible = eligible_papers(records)
     by_paper: dict[str, list[dict]] = {}
     for record in records:
