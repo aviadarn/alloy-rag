@@ -64,13 +64,19 @@ def build_judge_prompt(paper_text: str, question: dict) -> str:
         task = [
             "Below is one scientific paper about alloys, one question about it, and the answer that was written for it.",
             "Judge the answer from the paper only, and set three fields:",
-            "- reported_exactly: true if the paper reports this value for exactly the alloy, process and condition that"
-            " the question names.",
-            "- sibling_risk: true if a careful reader of the paper could reach a different value of the same alloy"
-            " instead (another processing state, statistic or test condition), because the question does not tell"
-            " them apart.",
-            "- wording_changes_answer: true if anything in the question is worded so that the right answer would be a"
-            " different value.",
+            (
+                "- reported_exactly: true if the paper reports this value for exactly the alloy, process and condition that"
+                " the question names."
+            ),
+            (
+                "- sibling_risk: true if a careful reader of the paper could reach a different value of the same alloy"
+                " instead (another processing state, statistic or test condition), because the question does not tell"
+                " them apart."
+            ),
+            (
+                "- wording_changes_answer: true if anything in the question is worded so that the right answer would be a"
+                " different value."
+            ),
             '- In "note", say in one short sentence why.',
         ]
         answer = ["", "ANSWER", "======", _gold_answer_text(question)]
@@ -78,8 +84,10 @@ def build_judge_prompt(paper_text: str, question: dict) -> str:
         task = [
             "Below is one scientific paper about alloys and one question about it.",
             "The question was written to have no answer in this paper.",
-            "- reported_exactly: true if the paper does report a value for exactly what the question asks (the same"
-            " alloy, process, condition and property), so the question does have an answer after all.",
+            (
+                "- reported_exactly: true if the paper does report a value for exactly what the question asks (the same"
+                " alloy, process, condition and property), so the question does have an answer after all."
+            ),
             "- Set sibling_risk and wording_changes_answer to false.",
             '- In "note", say in one short sentence why.',
         ]
