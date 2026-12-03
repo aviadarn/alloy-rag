@@ -5,7 +5,8 @@ run, the retrieval v2 experiment, a check of the questions, and two tries to add
 LLM-written labels (called **silver** labels, as opposed to the experts' gold ones). All numbers come from
 the files in [`results/`](../results/). Percentages are rounded to one decimal place; intervals are 95 % paired or
 unpaired paper-level cluster bootstraps (B = 2000, seed 0) unless the line says otherwise. The answer runs finished
-on 2026-11-25, and the silver work of sections 8 to 10 ran from 2026-11-27 to 2026-11-30.
+on 2026-11-25, and the silver work of sections 8 to 10 ran from 2026-11-27 to 2026-11-30, with one exploratory look
+back at section 10 on 2026-12-03.
 
 ## 1. Summary
 
@@ -25,6 +26,7 @@ does it break, and which changes really help?
 | Silver papers (section 8) | Before labelling new papers, an LLM labels the 19 gold papers as a gate | Precision 0.37 (all 19 papers), then 0.69 on the 13 test papers (0.66 on all 19), against a bar of 0.80: stopped |
 | An independent annotation (section 9) | MPEA, a hand-curated dataset, against the same LitXBench rows | 0.70 of MPEA's rows have a matching LitXBench row, mostly missing for coverage; where both annotate the same alloy and property, 108 of 114 values agree. The extractor: 0.87 by the same rule |
 | Answer gate (section 10) | Text, blind and judge checks of the silver answers, on the 6 dev gold papers | 54 of 131 questions kept; 37 of the 41 comparable ones agree with LitXBench (0.90); about $10 of GPT checks per paper: stopped before the test papers |
+| Which check worked (section 10, after the stop) | Each check scored as a confidence signal by its AUC, on all 91 comparable dev questions | One judge flag, "a sibling value a reader could take", carries the signal (AUC 0.87); the blind check carries none (0.51). Found after the run, so it decides nothing |
 
 **What came out.**
 - **Search is the bottleneck.** Given the right chunk, the answer model is right on 93.8-100 % of questions.
@@ -506,6 +508,39 @@ candidate papers about 940 (about $250), against the $150 OpenAI budget set for 
 alone would pass the cap. No test paper was checked, so the bar was never applied, test2 stays unbuilt, and the 13
 test papers stay unseen by this gate.
 
+### After the stop: which check carried the signal (exploratory, dev only)
+
+**Why.** The gate used its three checks as one yes/no filter. On 2026-12-03, after the stop, I scored each check and
+each of the judge's three flags as a confidence signal instead, the way work on black-box confidence scores its
+signals: by the AUC of separating the answers that agree with LitXBench from the ones that do not (0.5 is a coin
+flip). Every dev question was compared with the experts here, kept or dropped, by the gate's own rule: 91 of the 131
+are comparable (71 agree, 17 unclear, 3 disagree). The script is
+[answer_gate_signals.py](answer_gate_signals.py), and the full tables are in
+[results/silver-answer-gate-signals-dev.md](../results/silver-answer-gate-signals-dev.md). It made no API call.
+
+| Signal (unclear and disagree count as wrong) | Passes, of 91 | AUC [95 % interval over questions] |
+| --- | --- | --- |
+| Text check | 91 | 0.50 (it passed every comparable question) |
+| Blind check | 88 | 0.51 [0.47, 0.57] |
+| Judge check | 41 | 0.66 [0.55, 0.76] |
+| Judge flag: reported exactly for this alloy, process and condition | 54 | **0.37** [0.27, 0.48] |
+| Judge flag: no sibling value a reader could take | 71 | **0.87** [0.77, 0.96] |
+| Judge flag: the wording does not change the answer | 85 | 0.49 [0.44, 0.55] |
+
+- **One flag carries the signal, and another works against it.** The sibling flag alone ranks right answers above
+  wrong ones 87 % of the time. The "reported exactly" flag ranks them the wrong way round: it rejected 31 answers
+  that agree with the experts, mostly over the project's own conventions (section 10).
+- **A rule with the sibling flag only** (text and blind checks, plus that flag) would have kept 95 of the 131
+  questions, with 0.94 of the 71 comparable ones agreeing, against 54 questions and 0.90 for the gate.
+- **The checks catch ambiguous questions, not wrong values.** Where the experts give one clear value, the extractor
+  agrees with it on 71 of 74 questions (0.96) before any check. The sibling flag and the "unclear" verdict both mark a
+  paper that gives several values for the alloy, so the 0.87 is partly the same thing measured twice. Against the 3
+  real disagreements alone, no signal can be told apart from a coin flip (the intervals run from about 0.2 to 0.99).
+- **Cross-model agreement gave nothing here.** The blind GPT reads the same paper and copies the same number, so its
+  agreement says nothing about which state the number belongs to.
+- **Status.** Chosen after the stop, on 91 questions from 6 papers, with intervals over questions that understate the
+  uncertainty. It decides nothing; a gate with the sibling flag only would need its own pre-registered test run.
+
 ## 11. What it all means
 
 - **For this system, search is the limit.** With the gold chunk in hand, the answer step is right on 93.8-100 % of
@@ -523,6 +558,9 @@ test papers stay unseen by this gate.
   the kept answers from 0.78 to 0.90, but kept only 41 % of the questions and cost about 40 times the labelling
   (section 10).
   A check that reads the whole paper per question needs a cached prompt to be affordable.
+- **Score each check, not only the filter.** Scored one by one after the stop, the checks mostly caught ambiguous
+  questions rather than wrong values: one judge flag carried the signal (AUC 0.87), another worked against it (0.37),
+  and the blind re-answer carried none (0.51), because it copies the same number from the same text (section 10).
 
 ## 12. Cost
 
@@ -566,4 +604,5 @@ The retrieval-only sweep, the comparison with MPEA and every test of the code co
 - **A larger corpus.** The whole-paper row stops being possible there, so search quality matters more.
 - **A cheaper, better-taught answer gate.** Run the checks through an API that caches the paper text (one paper,
   many questions), and tell the judge this project's question conventions ("23 °C" means room temperature); then the
-  answer gate of section 10 could run on the test papers for a fraction of its cost.
+  answer gate of section 10 could run on the test papers for a fraction of its cost. On dev, the judge's sibling flag
+  alone did better than the whole judge, so a pre-registered test of that simpler gate is the first run to try.

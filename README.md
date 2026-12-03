@@ -155,6 +155,9 @@ each answer against the paper instead: on the 6 dev papers it kept 54 of 131 que
 agreed with LitXBench (0.90, under its bar of 0.95), and the checks cost about $10 per paper, so it stopped before
 the test papers ([details](analysis/RESULTS.md#8-growing-the-test-set-with-silver-papers),
 [the answer gate](analysis/RESULTS.md#10-checking-answers-instead-of-conventions-stopped-after-the-dev-papers)).
+Scored one by one after the stop, the checks mostly caught ambiguous questions, not wrong values: the judge's "sibling
+value" flag carried the signal (AUC 0.87), and the blind re-answer carried none (0.51)
+([after the stop](analysis/RESULTS.md#after-the-stop-which-check-carried-the-signal-exploratory-dev-only)).
 
 ## How it works
 
@@ -242,7 +245,7 @@ numeric outputs behind this page are in [results/](results/).
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
 | `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, the text, blind and judge checks, promote, the calibration and the answer gates, and the automated run. Both gates stopped it, so it produced no test2 files |
 | `tests/` | 1410 tests with fake clients and fake encoders; no network |
-| `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2 and sentence entries), and the MPEA comparison script |
+| `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2 and sentence entries), the MPEA comparison script, and the answer-gate signals script |
 | `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
 | `data/SCHEMA.md` | Every data and run file, field by field: what it holds, why it has this shape, and a real example |
