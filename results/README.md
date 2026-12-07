@@ -18,6 +18,7 @@ no paper text.
 | `sentences-sweep-dev.md` | The dev sweep of sentence entries (S7 and the BM25-only S7b), with the quote-question counts and the verdict (`sweep --grid sentences`) |
 | `silver-answer-gate-dev.md` | The answer gate on the 6 dev gold papers (`silver.gate --report`): the questions each check removed, the kept ones, and how they compare with the experts. Numbers, qids and paper ids only |
 | `silver-answer-gate-signals-dev.md` | Exploratory, chosen after the dev gate stopped: every dev gate question, kept or dropped, compared with the experts, and each check and judge flag scored as a confidence signal by its AUC, with four keep rules (`analysis/answer_gate_signals.py`). Numbers and qids only |
+| `mpea-test-split-funnel.md` | MPEA's own rows as human labels for new papers: where the full text is free, which 11 papers could be obtained, and how many questions survive the free checks (5 papers, 47 questions, against a bar of 10 and 100: stopped before any paid step). Numbers, DOIs and notes only |
 | `test2-*.txt` | The same kinds of files as above, for the **silver** test2 split (`score --compare`, `--aa`, `--paired`). Every printout carries the silver note: test2 labels are LLM-written and checked blind, and are reported apart from the LitXBench numbers. Not produced: both gates stopped the pipeline before test2 existed |
 
 The pre-registered comparisons are `paired-test-bm25-vs-test-hybrid.txt`,

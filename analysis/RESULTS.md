@@ -25,6 +25,7 @@ does it break, and which changes really help?
 | Question check (section 7) | GPT-6.2-Astra checked 50 random questions against their papers | All 50 gold values hold; 3 questions may allow a second reading |
 | Silver papers (section 8) | Before labelling new papers, an LLM labels the 19 gold papers as a gate | Precision 0.37 (all 19 papers), then 0.69 on the 13 test papers (0.66 on all 19), against a bar of 0.80: stopped |
 | An independent annotation (section 9) | MPEA, a hand-curated dataset, against the same LitXBench rows | 0.70 of MPEA's rows have a matching LitXBench row, mostly missing for coverage; where both annotate the same alloy and property, 108 of 114 values agree. The extractor: 0.87 by the same rule |
+| Human labels for new papers (section 9) | MPEA's own rows for papers outside LitXBench, through free checks only | 11 papers have a free full text; 5 papers and 47 questions survive the free checks, against a bar of 10 and 100 set in advance: stopped, $0 |
 | Answer gate (section 10) | Text, blind and judge checks of the silver answers, on the 6 dev gold papers | 54 of 131 questions kept; 37 of the 41 comparable ones agree with LitXBench (0.90); about $10 of GPT checks per paper: stopped before the test papers |
 | Which check worked (section 10, after the stop) | Each check scored as a confidence signal by its AUC, on all 91 comparable dev questions | One judge flag, "a sibling value a reader could take", carries the signal (AUC 0.87); the blind check carries none (0.51). Found after the run, so it decides nothing |
 
@@ -48,7 +49,9 @@ does it break, and which changes really help?
   same alloy and property, 108 of 114 values agree, and by the same rule the extractor matches 87 %. So the bar
   measured agreement with one annotation set's coverage and conventions as much as correctness. A second gate that
   checks each answer against the paper kept 54 of 131 dev questions, 37 of the 41 comparable ones agreed with
-  LitXBench, and the checks cost about $10 per paper, so it stopped before the test papers (section 10).
+  LitXBench, and the checks cost about $10 per paper, so it stopped before the test papers (section 10). Human
+  labels for new papers, MPEA's own rows, stopped at a free check: most MPEA papers are paywalled, and about half of
+  its values on the free ones are not written in the text (section 9).
 
 ## 2. Setup
 
@@ -456,6 +459,24 @@ size. The output is in [results/silver-human-vs-human.txt](../results/silver-hum
   values read off plots), so its differences are of scope and convention as much as of value. And this rule ignores
   the process, which a silver question prints.
 
+### Human labels for new papers: MPEA's own rows (stopped before any paid step)
+
+MPEA annotates 247 papers outside LitXBench, so its own rows could label a test set of new papers by hand. The stop
+rule was set before the count: at least 10 papers and 100 answerable questions after every free check, or stop
+before any paid step. The full funnel is in
+[results/mpea-test-split-funnel.md](../results/mpea-test-split-funnel.md).
+
+- **Free full text is rare.** Europe PMC, the source of the distractors, has open full text for none of the 247 new
+  papers. By OpenAlex, 71 % of MPEA's papers are closed, mostly Elsevier, and a personal Elsevier key does not reach
+  ScienceDirect's full text. 19 papers were candidates once alloys shared with LitXBench or with each other were
+  removed, and 11 of them could be obtained, from the publisher, OSTI, university repositories or arXiv.
+- **About half of MPEA's values are not in the text.** On the 11 papers, 73 of 152 MPEA values fail the text
+  check, and 67 of them are absent even after a unit change, so they were most likely read off figures. After the
+  one-property rule, the ambiguity drop, the text check and the minimum of 5 questions per paper, **5 papers and 47
+  questions** remain, against the bar of 10 and 100. The work stopped there, at $0.
+- **What it means.** A test set with human labels for this field cannot grow much from open text alone: the papers
+  are mostly paywalled, and a property database like MPEA records many values that only a figure shows.
+
 ## 10. Checking answers instead of conventions (stopped after the dev papers)
 
 **Why.** Section 9 showed that the calibration gate measured agreement with LitXBench's coverage and conventions as
@@ -577,7 +598,7 @@ are comparable (71 agree, 17 unclear, 3 disagree). The script is
 | **Total (Anthropic API)** | **$116.52** |
 | Answer gate: dev GPT checks (OpenAI API through the Codex CLI, estimated from the token counts) | about $60 |
 
-The retrieval-only sweep, the comparison with MPEA and every test of the code cost nothing.
+The retrieval-only sweep, the comparison with MPEA, the MPEA funnel and every test of the code cost nothing.
 
 ## 13. Limitations
 
@@ -586,7 +607,8 @@ The retrieval-only sweep, the comparison with MPEA and every test of the code co
 - **Partial gold location.** hit@k exists only where the gold chunk can be located (81 of 175 answerable test
   questions). value@k covers everything, but it can count a coincidental number.
 - **No second test set.** The silver test2 split stopped at its quality gate (section 8), and the answer gate
-  stopped after the dev papers (section 10), so every test number rests on the 13 LitXBench test papers.
+  stopped after the dev papers (section 10). MPEA's own labels for new papers stopped at a free check (section
+  9). So every test number rests on the 13 LitXBench test papers.
 - **One domain.** High-entropy alloys from one benchmark.
 - **One answer model.** Claude Opus 5.5 at effort low; other models may abstain less and guess more.
 - **Interval coverage.** With 13 clusters, the bootstrap covers about 91 % for a nominal 95 %.
