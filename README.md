@@ -225,8 +225,8 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
   them but can count a coincidental number.
 - The answer model is one model at one setting (Claude Opus 5.5, effort low).
 - The question check used a strong LLM, not a human expert.
-- Two tries to add more test papers with LLM-written labels stopped at their gates, so every test number rests on
-  13 papers.
+- Three tries to add more test papers stopped at their gates: two with LLM-written labels and one with MPEA's
+  human labels. So every test number rests on 13 papers.
 
 ## Reproduce
 

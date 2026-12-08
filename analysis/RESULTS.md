@@ -1,12 +1,12 @@
 # Results and research notes
 
 This document tells the whole project in the order it was done: the setup, the dev runs, the pre-registered test
-run, the retrieval v2 experiment, a check of the questions, and two tries to add more test papers with
-LLM-written labels (called **silver** labels, as opposed to the experts' gold ones). All numbers come from
-the files in [`results/`](../results/). Percentages are rounded to one decimal place; intervals are 95 % paired or
-unpaired paper-level cluster bootstraps (B = 2000, seed 0) unless the line says otherwise. The answer runs finished
-on 2026-11-25, and the silver work of sections 8 to 10 ran from 2026-11-27 to 2026-11-30, with one exploratory look
-back at section 10 on 2026-12-03.
+run, the retrieval v2 experiment, a check of the questions, two tries to add more test papers with LLM-written
+labels (called **silver** labels, as opposed to the experts' gold ones), and one try with the MPEA dataset's human
+labels. All numbers come from the files in [`results/`](../results/). Percentages are rounded to one decimal place;
+intervals are 95 % paired or unpaired paper-level cluster bootstraps (B = 2000, seed 0) unless the line says
+otherwise. The answer runs finished on 2026-11-25, and the silver work of sections 8 to 10 ran from 2026-11-27 to
+2026-11-30, with one exploratory look back at section 10 on 2026-12-03. The MPEA try of section 9 ran on 2026-12-07.
 
 ## 1. Summary
 
@@ -623,7 +623,9 @@ The retrieval-only sweep, the comparison with MPEA, the MPEA funnel and every te
 - **The agent with v2 retrieval.** Plus an explicit "abstain unless a chunk states the value" check, to stop the
   made-up answers.
 - **A table-aware reranker.** Or rerank only text chunks and pass tables through (the quote-question idea above).
-- **A larger corpus.** The whole-paper row stops being possible there, so search quality matters more.
+- **A larger corpus.** The whole-paper row stops being possible there, so search quality matters more. Papers are
+  not the limit: Europe PMC lists about 1,650 open full-text papers on high-entropy alloys (counted 2026-12-07),
+  against the 150 distractors used here.
 - **A cheaper, better-taught answer gate.** Run the checks through an API that caches the paper text (one paper,
   many questions), and tell the judge this project's question conventions ("23 °C" means room temperature); then the
   answer gate of section 10 could run on the test papers for a fraction of its cost. On dev, the judge's sibling flag
