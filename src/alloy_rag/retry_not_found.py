@@ -162,9 +162,14 @@ def write_merged(first_dir: Path, second_dir: Path, out: Path) -> None:
     run_slice._write_json(run_slice.cost_summary(lines), out / "cost.json")
 
 
+def gave_value(row: dict) -> bool:
+    """Whether a scored answer is a value. A failed call and a refusal are not: they have no citation to check."""
+    return not row["abstained"] and row["citation_ok"] is not None
+
+
 def with_wrong(rows: list[dict]) -> list[dict]:
     """The scored rows with "wrong": an answerable question that got a value, and not the right one."""
-    return [row | {"wrong": bool(row["answerable"] and not row["correct"] and not row["abstained"])} for row in rows]
+    return [row | {"wrong": bool(row["answerable"] and not row["correct"] and gave_value(row))} for row in rows]
 
 
 def second_try_counts(first: list[dict], merged: list[dict]) -> dict[str, int]:
@@ -174,10 +179,11 @@ def second_try_counts(first: list[dict], merged: list[dict]) -> dict[str, int]:
     yes, no = ([row for row in tried if row["answerable"] is kind] for kind in (True, False))
     return {
         "answerable, now right": sum(row["correct"] for row in yes),
-        "answerable, now a wrong value": sum(not row["correct"] and not row["abstained"] for row in yes),
+        "answerable, now a wrong value": sum(not row["correct"] and gave_value(row) for row in yes),
         "answerable, still not found": sum(row["abstained"] for row in yes),
         "no answer exists, still not found": sum(row["abstained"] for row in no),
-        "no answer exists, now a made-up value": sum(not row["abstained"] for row in no),
+        "no answer exists, now a made-up value": sum(gave_value(row) for row in no),
+        "the second call failed or was refused": sum(not row["abstained"] and not gave_value(row) for row in tried),
     }
 
 
@@ -272,6 +278,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.step == "report":
         text = report(RUNS / "first", RUNS / "second", MERGED, DATA)
+        MERGED.mkdir(parents=True, exist_ok=True)
         (MERGED / "report.md").write_text(text + "\n", encoding="utf-8")
         print(text)
         return

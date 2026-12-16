@@ -14,6 +14,7 @@ from alloy_rag.retry_not_found import (
     report,
     second_try_counts,
     spent,
+    with_wrong,
 )
 
 
@@ -120,15 +121,29 @@ def test_spent_counts_new_contexts_wording_and_answers(tmp_path):
     assert spent(*(tmp_path / "missing" / name for name in names)) == 0
 
 
-def test_second_try_counts_tell_right_wrong_and_made_up_answers_apart():
-    def scored(qid, answerable, correct, abstained):
-        return {"qid": qid, "answerable": answerable, "correct": correct, "abstained": abstained}
+def scored(qid: str, answerable: bool, outcome: str) -> dict:
+    """One scored row, as the scorer writes it for a right, wrong, not found or failed answer."""
+    abstained, gave_value = outcome == "not found", outcome in ("right", "wrong")
+    correct = outcome == "right" if answerable else abstained
+    cited = True if gave_value else None
+    return {"qid": qid, "answerable": answerable, "correct": correct, "abstained": abstained, "citation_ok": cited}
 
-    first = [scored("a", True, True, False)] + [scored(q, True, False, True) for q in "bcd"]
-    first += [scored(q, False, True, True) for q in "ef"]
-    merged = [first[0], scored("b", True, True, False), scored("c", True, False, False), first[3], first[4]]
-    merged.append(scored("f", False, False, False))
-    assert list(second_try_counts(first, merged).values()) == [1, 1, 1, 1, 1]
+
+def test_second_try_counts_tell_every_outcome_apart():
+    first = [scored("a", True, "right")] + [scored(q, True, "not found") for q in "bcdg"]
+    first += [scored(q, False, "not found") for q in "efh"]
+    later = {"b": "right", "c": "wrong", "d": "not found", "g": "failed", "e": "not found", "f": "wrong", "h": "failed"}
+    merged = [first[0]] + [scored(row["qid"], row["answerable"], later[row["qid"]]) for row in first[1:]]
+    counts = second_try_counts(first, merged)
+    # A failed or refused call brought no value, so it is neither a wrong value nor a made-up one.
+    assert list(counts.values()) == [1, 1, 1, 1, 1, 2]
+    assert sum(counts.values()) == 7
+
+
+def test_a_failed_call_is_not_a_wrong_value():
+    rows = [scored(outcome, True, outcome) for outcome in ("right", "wrong", "not found", "failed")]
+    rows.append(scored("made up", False, "wrong"))
+    assert [row["wrong"] for row in with_wrong(rows)] == [False, True, False, False, False]
 
 
 @pytest.fixture
@@ -180,3 +195,17 @@ def test_report_does_not_score_an_incomplete_first_step(small_runs):
     first, *rest = small_runs
     write(first / "answers.jsonl", [line("q0", 500.0, chunks=("p0::0000",))])
     assert "incomplete: 1 of 3" in report(first, *rest)
+
+
+def test_the_report_command_works_before_there_is_a_merged_row(small_runs, tmp_path, monkeypatch, capsys):
+    first, _, _, data = small_runs
+    runs = tmp_path / "runs"
+    (runs / "first").mkdir(parents=True)
+    (runs / "first" / "config.json").write_text((first / "config.json").read_text())
+    write(runs / "first" / "answers.jsonl", [line("q0", 500.0, chunks=("p0::0000",))])
+    monkeypatch.setattr(retry_not_found, "RUNS", runs)
+    monkeypatch.setattr(retry_not_found, "MERGED", tmp_path / "new" / "merged")
+    monkeypatch.setattr(retry_not_found, "DATA", data)
+    retry_not_found.main(["report"])
+    assert "incomplete: 1 of 3" in capsys.readouterr().out
+    assert "incomplete: 1 of 3" in (tmp_path / "new" / "merged" / "report.md").read_text()
