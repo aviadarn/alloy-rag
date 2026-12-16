@@ -32,8 +32,8 @@ The whole project in the order it was done, with every number: [analysis/RESULTS
    survived, 37 of the 41 that could be compared agreed with LitXBench (0.90), and the checks cost about $10 per
    paper, so it stopped before the test papers.
 10. **Tried human labels for new papers.** MPEA's own rows for 247 papers outside LitXBench: most are paywalled,
-    and about half of MPEA's values on the free ones are not written in the text, so 5 papers and 47 questions
-    survived the free checks, against a bar of 10 and 100. Stopped at $0.
+    and about half of MPEA's values on the free ones are not written in the text, so 2 papers and 14 questions
+    survived the free checks, against a bar of 10 and 100 (corrected; the first count was 5 and 47). Stopped at $0.
 11. **Searched a corpus about 9 times larger.** 1,468 papers instead of 169, with two pre-registered test runs, one of
     the search and one of the answers.
 
@@ -201,9 +201,9 @@ value" flag carried the signal (AUC 0.87), and the blind re-answer carried none 
 
 Last, MPEA's own rows were tried as human labels for new papers. Of its 247 papers outside LitXBench, 71 % are
 closed and none has an open full text on Europe PMC; 11 candidates could be obtained for free. On those, about half
-of MPEA's values are not written in the text (most likely read off figures), so after every free check 5 papers and
-47 questions remained, against a bar of 10 papers and 100 questions set in advance. It stopped there, at $0
-([the funnel](results/mpea-test-split-funnel.md)).
+of MPEA's values are not written in the text (most likely read off figures). An automatic check left 5 papers and 47
+questions, and reading them one by one left 2 papers and 14 questions, against a bar of 10 papers and 100 questions set
+in advance. It stopped there, at $0 ([the funnel](results/mpea-test-split-funnel.md)).
 
 ## How it works
 
