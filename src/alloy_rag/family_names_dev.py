@@ -74,9 +74,12 @@ def run(out: Path, device: str) -> dict:
             if search == "plain":
                 for folder in saved_runs:
                     lines = (folder / "answers.jsonl").read_text(encoding="utf-8").splitlines()
-                    if changed := changed_lists(ranked, [json.loads(line) for line in lines]):
-                        raise SystemExit(f"{len(changed)} plain lists differ from {folder}; stopped")
-                    print(f"check: the plain lists equal the {len(lines)} saved ones in {folder}", flush=True)
+                    saved = [line for line in map(json.loads, lines) if line["qid"] in ranked]
+                    if not saved or (changed := changed_lists(ranked, saved)):
+                        raise SystemExit(
+                            f"{len(changed) if saved else 'all'} plain lists differ from {folder}; stopped"
+                        )
+                    print(f"check: {len(saved)} plain lists equal the saved ones in {folder}", flush=True)
             for question in questions:
                 gold, ids = locate_gold_chunks(question, by_paper), ranked[question["qid"]]
                 rank = next((i for i, chunk_id in enumerate(ids, start=1) if chunk_id in gold), None)

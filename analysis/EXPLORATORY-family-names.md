@@ -78,3 +78,43 @@ percentages. (The 76.8 % above belongs to the two-step test, and none of these r
 
 Every lost question is listed with its cause. The switch also removes the broken pieces of names, which changes the length and the word
 weights of every chunk, so a loss can come from any question.
+
+# What came out (2026-12-16, after the run)
+Run at commit 7b8ca31 and repeated with the same result. The 293 plain lists of the answerable questions equal the saved ones. $0, no API call.
+Command: `uv run python -m alloy_rag.family_names_dev`. The papers are local only, so the run cannot be repeated from the
+repository alone.
+
+**The switch passes, but nearly all of the gain is in the two papers that gave the idea.**
+
+| hit@ctx | Questions | Without | With | Won/lost |
+| --- | --- | --- | --- | --- |
+| **All, 10 chunks (decides)** | 276 | 70.3 | **77.5** | 21/1 |
+| The two papers that gave the idea, 10 chunks | 34 | 14.7 | 67.6 | 18/0 |
+| All other papers, 10 chunks | 242 | 78.1 | 78.9 | 3/1 |
+| All, 20 chunks | 276 | 82.2 | 89.1 | 20/1 |
+| All other papers, 20 chunks | 242 | 88.8 | 88.8 | 1/1 |
+
+- Condition 1 holds: 21 won and 1 lost, and +2.8 to +8.1 points with any one paper left out. Condition 2 holds: 3 won and 1 lost
+  outside the two papers.
+- It is not "clear" in the sense of the earlier tests. The interval is +7.2 [+0.0, +17.1] and touches 0, because the gain comes
+  from 4 of the 27 papers.
+- value@ctx moves the same way: 72.9 to 79.5 with 10 chunks (20 won, 1 lost), 83.3 to 89.6 with 20.
+- The amount of text is the same (2,218 tokens against 2,234 with 10 chunks).
+- Of the 37 questions that were still "not found", 21 now have the passage among the 20 chunks, against 2 before. The switch does not help the
+  papers whose passage has no family name, as expected.
+
+**Both losses are near the cut.** r0076 goes from rank 10 to 11 (10 chunks), r0012 from 20 to 22 (20 chunks). In r0012 a chunk
+with the name AlxCoCrFeNi came in, which is the loss the plan expected: 146 chunks carry that family token. The r0076 passage did not
+get worse in BM25 (rank 25 to 24), other chunks moved above it.
+
+**Against what was expected:** 15 to 30 won and up to 8 lost (came out 21 and 1), and between -4 and +5 outside the two papers (+2).
+
+## What it says and does not say
+- The cause was found correctly, and the switch repairs it: in the two papers the share of questions with the passage goes from 5 to 23 of 34
+  with 10 chunks.
+- On the other 25 papers it does almost nothing, good or bad. So how much it helps in general depends on how many papers use a family name
+  with short labels in the table. Here it was 2 of the 21 papers of the second-try test. That is too few to give a number.
+- No answers were made. More found passages should give fewer "not found" answers, but this was not measured, and neither were wrong values.
+- A fair test needs new papers, picked without looking at how they write their names.
+
+The switch stays off by default. It can be used only from Python (BM25Retriever takes the two tokenizers), not yet from run_slice.
