@@ -2,12 +2,14 @@
 
 A question-answering system over high-entropy-alloy papers, and an evaluation that says how well it works, where
 it breaks, and which of its gains are real. The questions come from expert annotations (LitXBench), not from an
-LLM, and every test accuracy has a paper-level confidence interval.
+LLM, and every test accuracy has a paper-level confidence interval. One later test uses 21 other papers, with labels
+from five open datasets.
 
 **In one line:** search is the bottleneck. Given the right passage, the model answers 93.8-100 % of questions
 correctly. A short LLM-written context sentence per chunk raised test accuracy from 74 % to 91 %, the largest gain
 measured, although by the pre-registered rule it is not a clear one (its interval touches 0). With about 9 times more
-papers to search, accuracy fell from 91 % to 82 %, and passing 20 chunks instead of 10 brought it back to 91 %.
+papers to search, accuracy fell from 91 % to 82 %, and passing 20 chunks instead of 10 brought it back to 91 %. On 21 new
+papers, asking again with 20 chunks only after "not found" raised accuracy from 64 % to 79 %, a clear gain.
 
 The whole project in the order it was done, with every number: [analysis/RESULTS.md](analysis/RESULTS.md).
 
@@ -36,6 +38,8 @@ The whole project in the order it was done, with every number: [analysis/RESULTS
     survived the free checks, against a bar of 10 and 100 (corrected; the first count was 5 and 47). Stopped at $0.
 11. **Searched a corpus about 9 times larger.** 1,468 papers instead of 169, with two pre-registered test runs, one of
     the search and one of the answers.
+12. **Tested a second try on new papers.** Ask with 10 chunks, and again with 20 only after "not found". One
+    pre-registered run on 21 papers outside LitXBench: 64.4 % to 78.5 %, a clear gain without a new wrong value.
 
 ## Results on the test split
 
@@ -174,6 +178,38 @@ that size. Details: [search](analysis/RESULTS-corpus-scale.md) and [answers](ana
 with their pre-registrations ([search](analysis/PREREGISTRATION-corpus-scale-test.md),
 [answers](analysis/PREREGISTRATION-corpus-scale-answers.md)).
 
+## A second try after "not found", on new papers
+
+Most failures are "not found", and more chunks help. The rule tested here asks with 10 chunks, and asks again with 20 only
+when the answer is "not found". The idea came from the saved answers of the 13 test papers, so it was tested once on **21
+papers that played no part in finding it**: 177 answerable and 20 unanswerable questions, searched among 1,446 papers.
+
+| | 10 chunks | 10, then 20 after "not found" |
+| --- | --- | --- |
+| Accuracy [95 % CI] | 64.4 % [47.1, 82.5] | **78.5 %** [64.4, 92.3] |
+| Right, of the answers given | 99.1 % | 99.3 % |
+| value@ctx | 67.2 % | 80.8 % |
+| "Not found" although the paper has the answer | 35.0 % | 20.9 % |
+| Made-up answers to the 20 unanswerable questions | 0 | 0 |
+| Cost | $6.95 | $12.46 |
+
+- **The gain is clear:** +14.1 points [+6.5, +21.5], by the stricter rule of the section above. Accuracy cannot fall here,
+  because a second try only replaces "not found". So the plan also asked that at least 80 % of the new values be right.
+  All 25 are.
+- **It saves little or nothing against always passing 20 chunks** on these papers, because 82 of the 197 questions needed
+  the second try. Always passing 20 would cost about $13, by an estimate. It was not run, so nothing is claimed against it.
+- **These numbers cannot be compared with the tables above.** The papers and the questions differ, and 43 questions name
+  the alloy in a form that its paper never writes.
+- **The labels are weaker than LitXBench's.** They come from five open datasets. Two are made by hand (12 papers, 98
+  questions), one is extracted by machine and then corrected by hand (4 papers, 21 questions), and two do not say (5
+  papers, 58 questions). Claude Code read each value against its paper; no human expert did. On the 12 hand-labelled
+  papers alone the gain is +16.3 points [+7.2, +28.2].
+- **What still fails:** of the 37 questions left, the search finds the right paper for 35 and mostly misses the right
+  table in it.
+
+The rule is tested, not switched on: the answer step still asks once. Details: [plan](analysis/PREREGISTRATION-retry-not-found.md)
+and [results](analysis/RESULTS-retry-not-found.md).
+
 ## Growing the test set (stopped)
 
 13 test papers give wide intervals, and LitXBench has no more papers. So the plan was a second test split (test2) of
@@ -204,6 +240,8 @@ closed and none has an open full text on Europe PMC; 11 candidates could be obta
 of MPEA's values are not written in the text (most likely read off figures). An automatic check left 5 papers and 47
 questions, and reading them one by one left 2 papers and 14 questions, against a bar of 10 papers and 100 questions set
 in advance. It stopped there, at $0 ([the funnel](results/mpea-test-split-funnel.md)).
+
+Later, four other open datasets and one MPEA paper gave the 21 papers of the section above.
 
 ## How it works
 
@@ -265,7 +303,9 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
 - The answer model is one model at one setting (Claude Opus 5.5, effort low).
 - The question check used a strong LLM, not a human expert.
 - Three tries to add more test papers stopped at their gates: two with LLM-written labels and one with MPEA's
-  human labels. So every test number rests on 13 papers, and those papers have now been used in several rounds.
+  human labels. So every test number except those of the second try rests on 13 papers, and those papers have now been
+  used in several rounds.
+- The second try was tested once, on 21 other papers with weaker labels than LitXBench's. Those papers are now used, too.
 
 ## Reproduce
 
@@ -280,7 +320,7 @@ uv run python -m alloy_rag.contextualize --data data     # chunk contexts with C
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
-uv run pytest -q                                          # 1439 tests, no network
+uv run pytest -q                                          # 1452 tests, no network
 ```
 
 The larger corpus (about $38 in all, hours of downloads and embeddings; the search database keeps growing, so a new
@@ -304,7 +344,7 @@ numeric outputs behind this page are in [results/](results/).
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
 | `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, the text, blind and judge checks, promote, the calibration and the answer gates, and the automated run. Both gates stopped it, so it produced no test2 files |
-| `tests/` | 1439 tests with fake clients and fake encoders; no network |
+| `tests/` | 1452 tests with fake clients and fake encoders; no network |
 | `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2, sentence entries, the larger corpus and paper-first search), the MPEA comparison script, and the answer-gate signals script |
 | `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |

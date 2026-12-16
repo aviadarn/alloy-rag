@@ -7,6 +7,7 @@ labels. All numbers come from the files in [`results/`](../results/). Percentage
 intervals are 95 % paired or unpaired paper-level cluster bootstraps (B = 2000, seed 0) unless the line says
 otherwise. The answer runs finished on 2026-11-25, and the silver work of sections 8 to 10 ran from 2026-11-27 to
 2026-11-30, with one exploratory look back at section 10 on 2026-12-03. The MPEA try of section 9 ran on 2026-12-07.
+Sections 15 and 16, the larger corpus and the second try on new papers, were added on 2026-12-16.
 
 ## 1. Summary
 
@@ -609,9 +610,10 @@ The retrieval-only sweep, the comparison with MPEA, the MPEA funnel and every te
   dev result can move.
 - **Partial gold location.** hit@k exists only where the gold chunk can be located (81 of 175 answerable test
   questions). value@k covers everything, but it can count a coincidental number.
-- **No second test set.** The silver test2 split stopped at its quality gate (section 8), and the answer gate
-  stopped after the dev papers (section 10). MPEA's own labels for new papers stopped at a free check (section
-  9). So every test number rests on the 13 LitXBench test papers.
+- **No second test set for the main results.** The silver test2 split stopped at its quality gate (section 8), and the
+  answer gate stopped after the dev papers (section 10). MPEA's own labels for new papers stopped at a free check (section
+  9). So every test number of sections 4 to 15 rests on the 13 LitXBench test papers. Only the second try of section 16
+  was tested on other papers, with weaker labels.
 - **One domain.** High-entropy alloys from one benchmark.
 - **One answer model.** Claude Opus 5.5 at effort low; other models may abstain less and guess more.
 - **Interval coverage.** With 13 clusters, the bootstrap covers about 91 % for a nominal 95 %.
@@ -627,6 +629,8 @@ The retrieval-only sweep, the comparison with MPEA, the MPEA funnel and every te
   made-up answers.
 - **A table-aware reranker.** Or rerank only text chunks and pass tables through (the quote-question idea above).
 - **A larger corpus.** Done since: section 15.
+- **The table inside the right paper.** In section 16 most questions that stay "not found" have the right paper among the
+  chunks and not the right table. A second search inside the papers already found is the next idea to try.
 - **A cheaper, better-taught answer gate.** Run the checks through an API that caches the paper text (one paper,
   many questions), and tell the judge this project's question conventions ("23 °C" means room temperature); then the
   answer gate of section 10 could run on the test papers for a fraction of its cost. On dev, the judge's sibling flag
@@ -649,3 +653,29 @@ Cost: $18.49 for the contexts and $19.12 for the answers.
 A free check for the answer run also looked at the 169-paper corpus. For 5 of the 175 answerable test questions a second
 paper there gives another value for the same alloy and property. The hybrid + contexts row answered all 5 with the gold
 value.
+
+## 16. A second try after "not found", on new papers
+
+Added 2026-12-16. On the saved answers of section 15, asking again with 20 chunks only after "not found" did as well as
+always passing 20 (90.9 %) for less ($9.47 against $12.41). That was seen after the results were known. So the rule was
+pre-registered and run once on 21 papers outside LitXBench: 177 answerable and 20 unanswerable questions, 1,446 papers.
+
+| | 10 chunks | 10, then 20 after "not found" |
+| --- | --- | --- |
+| Accuracy | 64.4 | 78.5 |
+| Right, of the answers given | 99.1 (114 of 115) | 99.3 (139 of 140) |
+| value@ctx | 67.2 | 80.8 |
+| Made-up answers (20 unanswerable) | 0 | 0 |
+| Cost | $6.95 | $12.46 |
+
+- **Clear: +14.1 points [+6.5, +21.5]**, and +14.9 without the 9 questions on oxidation. All 25 values that the second
+  try brought are right.
+- **No claim against always passing 20 chunks.** That row was not run. With 82 of 197 questions asked twice, the rule saves
+  little or nothing.
+- **The labels are weaker than LitXBench's.** 98 questions on 12 papers come from datasets made by hand, 21 on 4 papers
+  from one that was extracted by machine and then corrected by hand, and 58 on 5 papers from two that do not say. On the 12
+  hand-labelled papers alone the result is 72.4 to 88.8, +16.3 [+7.2, +28.2].
+- **The answer step has not changed.** The second try is tested, not switched on.
+
+Cost: $13.84 with contexts, wording and smoke runs. [Plan](PREREGISTRATION-retry-not-found.md),
+[results](RESULTS-retry-not-found.md).
