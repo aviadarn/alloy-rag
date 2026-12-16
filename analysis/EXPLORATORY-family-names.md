@@ -51,3 +51,30 @@ matdes.2022.110442), the paired paper-level bootstrap (B = 2000, seed 0), the to
 ## What this cannot show
 The idea comes from these papers, so a pass here is a reason to test it, not a result. A fair test needs new papers. It
 also needs answers, because a better search can bring more wrong values.
+
+## Changes to this plan, 2026-12-16, still before any row was run
+A second read of the plan and one free check led to these. Where they differ from the text above, they count.
+
+**The check: is the name in the passage at all?** If the table chunk did not carry the family name, the switch could only lift other
+chunks of the paper. All 22 misses of the two papers that gave the idea have it in the body of the passage. The other 15 misses
+have no family name in their passage (body, heading or context), so the switch cannot find those through the name. In the first
+paper all 33 chunks carry the name, in the second all 27, so the other words of the question must pick the table among them.
+
+**The form of the token.** Elements are sorted, an amount that is not written counts as 1, and 0.30 equals 0.3, so AlxCoCrFeNi and
+CoCrFeNiAlx give the same token. The papers also write the amount as "(35−x)", with five different minus signs, and as a capital X
+(231 papers). All of these are read. A name that runs into a bracketed group is skipped whole, never cut.
+
+**The ends of a family.** V10Cr10Fe45Co35 (no Ni) and CrFeNiMnAl0.3 (no Co) belong to their families with x at its end, and 5 of the
+22 misses ask about such alloys. So a name with one changing element also gives the token of the alloy without that element, and a name
+with a sum gives both of its ends. A question gives the same kind of token for its own full formula.
+
+**A second condition.** The first rule can pass on the two papers that gave the idea, which would say nothing new. The switch passes only
+when both hold, with hit@ctx and 10 chunks:
+1. Over all 276 questions it wins more than it loses, and still does so whichever single paper is left out.
+2. On the questions outside those two papers it does not lose more than it wins.
+
+**The check of the rows without the switch.** Their lists of chunks must equal the saved lists, question by question, not only the
+percentages. (The 76.8 % above belongs to the two-step test, and none of these rows gives it.)
+
+Every lost question is listed with its cause. The switch also removes the broken pieces of names, which changes the length and the word
+weights of every chunk, so a loss can come from any question.
