@@ -73,13 +73,14 @@ class BM25Retriever:
         chunks: list[Chunk],
         k1: float = 1.5,
         b: float = 0.75,
-        chunk_tokens: Callable[[str], list[str]] = tokenize,
-        query_tokens: Callable[[str], list[str]] = tokenize,
+        chunk_tokens: Callable[[str], list[str]] | None = None,
+        query_tokens: Callable[[str], list[str]] | None = None,
     ):
         self.chunks = list(chunks)
         self.k1 = k1
         self.b = b
         self._query_tokens = query_tokens
+        chunk_tokens = chunk_tokens or tokenize
         counts = [Counter(chunk_tokens(chunk.index_text)) for chunk in self.chunks]
         self._lengths = [sum(count.values()) for count in counts]
         self._avg_length = sum(self._lengths) / max(len(self._lengths), 1)
@@ -103,7 +104,7 @@ class BM25Retriever:
     def _scores(self, query: str) -> dict[int, float]:
         """The score of every chunk that shares a token with the query, keyed by chunk index."""
         scores: dict[int, float] = defaultdict(float)
-        for token in self._query_tokens(query):
+        for token in (self._query_tokens or tokenize)(query):
             for index, f in self._postings.get(token, []):
                 length_norm = 1 - self.b + self.b * self._lengths[index] / self._avg_length
                 scores[index] += self._idf[token] * f * (self.k1 + 1) / (f + self.k1 * length_norm)

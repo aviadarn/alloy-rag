@@ -4,6 +4,7 @@ from alloy_rag.family_names_dev import SOURCE_PAPERS, changed_lists, verdict
 
 
 def rows(hits: dict[str, list[bool]]) -> tuple[list[dict], dict[str, str]]:
+    hits = hits | {"unchanged": [True, False]}  # a second paper outside the two, so that one can be left out
     made = [
         {"qid": f"{paper}-{i}", "paper_id": paper, "hit_ctx": hit, "figure_only": False}
         for paper, values in hits.items()
