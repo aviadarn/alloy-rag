@@ -623,10 +623,26 @@ The retrieval-only sweep, the comparison with MPEA, the MPEA funnel and every te
 - **The agent with v2 retrieval.** Plus an explicit "abstain unless a chunk states the value" check, to stop the
   made-up answers.
 - **A table-aware reranker.** Or rerank only text chunks and pass tables through (the quote-question idea above).
-- **A larger corpus.** The whole-paper row stops being possible there, so search quality matters more. Papers are
-  not the limit: Europe PMC lists about 1,650 open full-text papers on high-entropy alloys (counted 2026-12-07),
-  against the 150 distractors used here.
+- **A larger corpus.** Done since: section 15.
 - **A cheaper, better-taught answer gate.** Run the checks through an API that caches the paper text (one paper,
   many questions), and tell the judge this project's question conventions ("23 °C" means room temperature); then the
   answer gate of section 10 could run on the test papers for a fraction of its cost. On dev, the judge's sibling flag
   alone did better than the whole judge, so a pre-registered test of that simpler gate is the first run to try.
+
+## 15. A corpus about 9 times larger
+
+Added 2026-12-16, after the sections above. 1,468 papers instead of 169, the same questions, 47,500 chunks with
+contexts. Each part has its own note:
+
+| Part | What came out | Note |
+| --- | --- | --- |
+| Corpus size, dev, search only | Hybrid hit@10 76.8 to 70.7; most misses have the right paper and the wrong chunk | [plan and results](EXPLORATORY-corpus-scale.md) |
+| Paper-first search, dev | The main row failed its rule; one table decides the other | [plan and results](EXPLORATORY-paper-first.md) |
+| Search on test, pre-registered | Contexts still help: value@ctx 64.0 to 82.9, +18.9 [+2.5, +37.8], clear | [plan](PREREGISTRATION-corpus-scale-test.md), [results](RESULTS-corpus-scale.md) |
+| Answers on test, pre-registered | 82.3 with 10 chunks, 90.9 with 20, against 91.4 in the 169-paper corpus | [plan](PREREGISTRATION-corpus-scale-answers.md), [results](RESULTS-corpus-scale-answers.md) |
+
+Cost: $18.49 for the contexts and $19.12 for the answers.
+
+A free check for the answer run also looked at the 169-paper corpus. For 5 of the 175 answerable test questions a second
+paper there gives another value for the same alloy and property. The hybrid + contexts row answered all 5 with the gold
+value.

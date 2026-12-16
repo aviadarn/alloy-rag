@@ -7,3 +7,4 @@ data/raw/
 runs/
 data/questions_wording_progress.jsonl
 data/cache/
+data-big/

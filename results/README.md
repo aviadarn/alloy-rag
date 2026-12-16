@@ -21,6 +21,10 @@ no paper text.
 | `mpea-test-split-funnel.md` | MPEA's own rows as human labels for new papers: where the full text is free, which 11 papers could be obtained, and how many questions survive the free checks (5 papers, 47 questions, against a bar of 10 and 100: stopped before any paid step). Numbers, DOIs and notes only |
 | `test2-*.txt` | The same kinds of files as above, for the **silver** test2 split (`score --compare`, `--aa`, `--paired`). Every printout carries the silver note: test2 labels are LLM-written and checked blind, and are reported apart from the LitXBench numbers. Not produced: both gates stopped the pipeline before test2 existed |
 
-The pre-registered comparisons are `paired-test-bm25-vs-test-hybrid.txt`,
+The larger corpus (1,468 papers): `corpus-scale-dev.md` (search against corpus size, dev), `paper-first-dev.md`
+(paper-first search, dev), `corpus-scale-test.md` (the pre-registered search run on test) and `corpus-scale-answers.md`
+(the pre-registered answer run on test). In the last one, `ctx-10` and `ctx-20` are the rows with 10 and 20 chunks.
+
+The pre-registered comparisons of the 169-paper corpus are `paired-test-bm25-vs-test-hybrid.txt`,
 `paired-test-hybrid-vs-test-hybrid-ctx.txt`, `paired-test-hybrid-fixed-vs-test-hybrid.txt`, and, under its own
 pre-registration, `paired-test-hybrid-ctx-vs-test-v2-best.txt`.
