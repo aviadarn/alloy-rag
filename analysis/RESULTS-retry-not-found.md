@@ -60,6 +60,18 @@ The one wrong value (r0053, the same in both rows) is a fault of the question. T
 state as 790 MPa twice and as about 780 MPa in another section. The model answered 780. The check before the run missed
 it. It stays counted as wrong, as the plan says, and does not touch the comparison.
 
+## A mistake in the plan: where the labels come from
+The plan says "the values come from people". That is not shown for all of them. Added after the run:
+
+| Source | Papers | Questions | How its values were read | 10 chunks | second try |
+| --- | --- | --- | --- | --- | --- |
+| Zenodo 18021833 and MPEA | 12 | 98 | by hand | 72.4 | 88.8 |
+| figshare 25912267 | 4 | 21 | by machine, then corrected by hand | 100.0 | 100.0 |
+| Zenodo 23199438 and 24634871 | 5 | 58 | not stated | 37.9 | 53.4 |
+
+Every value was read against its paper before the run, by Claude Code, not by a human expert. On the 12 hand-labelled papers
+alone the gain is +16.3 points [+7.2, +28.2], clear by the same rule. On the other 9 it is +11.4 [+0.0, +21.1], not clear.
+
 ## Limits
 21 papers, one run, one answer model. No row that always passes 20 chunks. The disclosures of the plan apply: mixed
 PDF and XML text, papers added from further sources after the first count, and a few alloys that other papers also name.
