@@ -9,6 +9,11 @@ MPEA dataset: github.com/CitrineInformatics/MPEA_dataset at commit d31e251, 1,54
 DOIs and short notes only, and no paper text. The scripts were one-off and are not in the repository; the method is
 described in each section.
 
+> **Correction, 2026-12-16.** The first version of this file gave the result as 5 papers and 47 questions. That was the
+> count of an automatic check, which only asks whether the number occurs anywhere in the paper. Read one by one, at most
+> 21 of the 47 hold up, and **2 papers with 14 questions** are left ([section 4](#4-correction-the-47-questions-read-one-by-one)).
+> The bar was missed either way, so the decision to stop does not change.
+
 ## 1. Where can the full text be read for free?
 
 Metadata only, one query per DOI:
@@ -89,19 +94,52 @@ The text of each PDF was extracted with macOS PDFKit, then every rule that appli
 | 19 | 11 | 0 | 0 | 10 | 1 | under 5 |
 | **Total** | **152** | **8** | **5** | **69** | **47 in 5 papers** | **bar: 10 papers, 100 questions** |
 
-**The stop rule fires: 5 papers and 47 questions, against 10 and 100.** One paper (06) holds 26 of the 47.
+**The stop rule fires: 5 papers and 47 questions, against 10 and 100.** One paper (06) holds 26 of the 47. These are the
+numbers of the automatic check. Section 4 corrects them.
 
-## 4. Why so few survive
+## 4. Correction: the 47 questions, read one by one
 
-- **About half of MPEA's values are not written in the text.** 73 of the 152 MPEA values on these papers fail
-  the text check. For 67 of them the number is still absent after a unit change (×1,000, ×100, or Vickers hardness
-  to GPa), so they were most likely read off figures or computed. MPEA is a property database, and it records values
-  read off plots (see [RESULTS section 9](../analysis/RESULTS.md#9-how-strict-was-the-bar-an-independent-annotation)).
-  A system that searches text cannot answer those questions, so the check is right to drop them.
+The text check passes when the number is written anywhere in the paper, for whatever it stands there. On 2026-12-16 the 47
+questions were rebuilt (the same 47) and each one was read against its paper: is this the value of this alloy, this
+property and this state?
+
+| # | Counted | Hold up | Why the others do not |
+| --- | --- | --- | --- |
+| 01 | 5 | at most 4 | the paper gives 1,100 MPa for two of the three alloys only, and calls it a fracture strength |
+| 03 | 5 | 0 | all five matches are line numbers of the manuscript; the paper gives none of these strengths in its text |
+| 05 | 5 | 3 | "70" is a cold-rolling reduction and a size in nm, not an elongation |
+| 06 | 26 | 8 | see below |
+| 11 | 6 | 6 | |
+| **Total** | **47** | **at most 21** | |
+| **Papers with 5 or more** | **5 papers, 47** | **2 papers, 14** | 01, 03 and 05 fall under the minimum |
+
+Paper 06, 18 questions out:
+- 4 are counted twice, because MPEA lists the room-temperature rows twice, once without a process.
+- 9 are the values at the lowest temperature. MPEA writes -192 °C and the paper -196 °C. The paper's text gives rounded
+  values or a range, and its table gives other numbers.
+- 1 is an elongation that the text rounds to 20 % and the table gives as 20.5 %.
+- 4 are right, but on AlCoCrFeNi2.1, an alloy of a LitXBench test paper. MPEA writes it as Al0.465 Co0.465 Cr0.465 Fe0.465
+  Ni1, so the comparison of section 1 did not see that they are the same.
+
+The count can also be too low, because a question that names the process only by MPEA's class is ambiguous more often than
+one that describes it. With the process written out from the paper, 05 gives 7 questions and 06 gives 8. Both papers were
+used that way in the later test on new papers ([its plan](../analysis/PREREGISTRATION-retry-not-found.md)).
+
+The six papers that were already under 5 were not read again.
+
+## 5. Why so few survive
+
+- **About half of MPEA's values, or more, are not written in the text.** 73 of the 152 MPEA values on these papers
+  fail the text check, and section 4 shows that the check also passes numbers that stand for something else. For 67 of
+  them the number is still absent after a unit change (×1,000, ×100, or Vickers hardness to GPa), so they were most
+  likely read off figures or computed. MPEA is a property database, and it records values read off plots (see [RESULTS
+  section 9](../analysis/RESULTS.md#9-how-strict-was-the-bar-an-independent-annotation)). A system that searches text
+  cannot answer those questions, so the check is right to drop them.
 - **The rest of the alloy literature is paywalled.** 71 % of MPEA's papers are closed, and a personal key does not
   reach ScienceDirect.
 - **The buffers cannot close the gap.**
   - The original articles behind 02 and 04 hold about 34 and 11 rough questions.
   - The three papers that the collision rule dropped hold about 33.
   - Even at the survival rate before the 5-per-paper minimum (63 of 140 rough questions), all of them together
-    would add about 35 questions. That makes about 82, still under 100.
+    would add about 35 questions. That makes about 49 with the corrected count (82 with the first one), under 100
+    either way.

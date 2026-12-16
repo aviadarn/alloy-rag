@@ -25,7 +25,7 @@ does it break, and which changes really help?
 | Question check (section 7) | GPT-6.2-Astra checked 50 random questions against their papers | All 50 gold values hold; 3 questions may allow a second reading |
 | Silver papers (section 8) | Before labelling new papers, an LLM labels the 19 gold papers as a gate | Precision 0.37 (all 19 papers), then 0.69 on the 13 test papers (0.66 on all 19), against a bar of 0.80: stopped |
 | An independent annotation (section 9) | MPEA, a hand-curated dataset, against the same LitXBench rows | 0.70 of MPEA's rows have a matching LitXBench row, mostly missing for coverage; where both annotate the same alloy and property, 108 of 114 values agree. The extractor: 0.87 by the same rule |
-| Human labels for new papers (section 9) | MPEA's own rows for papers outside LitXBench, through free checks only | 11 papers have a free full text; 5 papers and 47 questions survive the free checks, against a bar of 10 and 100 set in advance: stopped, $0 |
+| Human labels for new papers (section 9) | MPEA's own rows for papers outside LitXBench, through free checks only | 11 papers have a free full text; 2 papers and 14 questions survive the free checks (corrected; first counted as 5 and 47), against a bar of 10 and 100 set in advance: stopped, $0 |
 | Answer gate (section 10) | Text, blind and judge checks of the silver answers, on the 6 dev gold papers | 54 of 131 questions kept; 37 of the 41 comparable ones agree with LitXBench (0.90); about $10 of GPT checks per paper: stopped before the test papers |
 | Which check worked (section 10, after the stop) | Each check scored as a confidence signal by its AUC, on all 91 comparable dev questions | One judge flag, "a sibling value a reader could take", carries the signal (AUC 0.87); the blind check carries none (0.51). Found after the run, so it decides nothing |
 
@@ -472,8 +472,11 @@ before any paid step. The full funnel is in
   removed, and 11 of them could be obtained, from the publisher, OSTI, university repositories or arXiv.
 - **About half of MPEA's values are not in the text.** On the 11 papers, 73 of 152 MPEA values fail the text
   check, and 67 of them are absent even after a unit change, so they were most likely read off figures. After the
-  one-property rule, the ambiguity drop, the text check and the minimum of 5 questions per paper, **5 papers and 47
-  questions** remain, against the bar of 10 and 100. The work stopped there, at $0.
+  one-property rule, the ambiguity drop, the text check and the minimum of 5 questions per paper, 5 papers and 47
+  questions remain, against the bar of 10 and 100. The work stopped there, at $0.
+- **Correction, 2026-12-16: 47 was too high.** The text check passes a number that stands anywhere in the paper, such as a
+  line number. Read one by one, at most 21 of the 47 hold up, and **2 papers and 14 questions** are left. The decision
+  to stop does not change.
 - **What it means.** A test set with human labels for this field cannot grow much from open text alone: the papers
   are mostly paywalled, and a property database like MPEA records many values that only a figure shows.
 
