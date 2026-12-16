@@ -118,3 +118,29 @@ get worse in BM25 (rank 25 to 24), other chunks moved above it.
 - A fair test needs new papers, picked without looking at how they write their names.
 
 The switch stays off by default. It can be used only from Python (BM25Retriever takes the two tokenizers), not yet from run_slice.
+
+## Post hoc: could the switch act at all?
+Counted after the result. A question is "matched" when one of its family tokens is on its passage.
+
+| Questions | n | Found, 10 chunks | Won/lost | Found, 20 chunks | Won/lost |
+| --- | --- | --- | --- | --- | --- |
+| Matched, the two papers that gave the idea | 34 | 5 to 23 | 18/0 | 12 to 31 | 19/0 |
+| Matched, four other papers | 33 | 25 to 27 | 2/0 | 30 to 31 | 1/0 |
+| Not matched | 209 | 164 to 164 | 1/1 | 185 to 184 | 0/1 |
+
+- Where the name matches, nothing was lost. Both wins elsewhere are in one paper that did not give the idea (e16020870, AlxNbTiMoV). That is
+  the only independent hint, and it is small.
+- The other matched papers had little room: 25 of their 33 questions were found already.
+- Taking the broken pieces of names out of the index does no visible harm: one won and one lost in 209.
+
+## More limits
+- **A correction.** The plan says that the other 15 misses have no family name in their passage. It is 14. The paper of r0042 has one in its
+  title, with a capital X, which the first survey did not look for. That question is still not found.
+- Questions without an answer in the papers were not run, so the effect on made-up answers is unknown.
+- Both papers that gave the idea have the family name in the title, and the title is part of every chunk. A paper that has the name only in
+  its text may gain less. Of the 1,446 papers, 58 have a readable family name in the title, and 413 have one anywhere.
+- So about 20 new papers picked at random would hold one or two of this kind, too few for a clear result. A useful test needs papers
+  with such a title, and a second group of other papers to check for harm.
+- The reader must not be tuned further on these 27 papers.
+- retrieval.py is one of the files that a saved run checks before it resumes. An unfinished run from before this change would refuse to
+  resume. All published runs are finished.
