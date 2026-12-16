@@ -6,7 +6,8 @@ LLM, and every test accuracy has a paper-level confidence interval.
 
 **In one line:** search is the bottleneck. Given the right passage, the model answers 93.8-100 % of questions
 correctly. A short LLM-written context sentence per chunk raised test accuracy from 74 % to 91 %, the largest gain
-measured, although by the pre-registered rule it is not a clear one (its interval touches 0).
+measured, although by the pre-registered rule it is not a clear one (its interval touches 0). With about 9 times more
+papers to search, accuracy fell from 91 % to 82 %, and passing 20 chunks instead of 10 brought it back to 91 %.
 
 The whole project in the order it was done, with every number: [analysis/RESULTS.md](analysis/RESULTS.md).
 
@@ -33,6 +34,8 @@ The whole project in the order it was done, with every number: [analysis/RESULTS
 10. **Tried human labels for new papers.** MPEA's own rows for 247 papers outside LitXBench: most are paywalled,
     and about half of MPEA's values on the free ones are not written in the text, so 5 papers and 47 questions
     survived the free checks, against a bar of 10 and 100. Stopped at $0.
+11. **Searched a corpus about 9 times larger.** 1,468 papers instead of 169, with two pre-registered test runs, one of
+    the search and one of the answers.
 
 ## Results on the test split
 
@@ -137,6 +140,40 @@ an unanswerable question, which the baseline never did. A later switch that inde
 to help values quoted in running text, won one such question on dev but pushed tables down, so it was not run on
 test ([details](analysis/RESULTS.md#sentence-entries-for-values-quoted-in-prose-dev-only)).
 
+## A corpus about 9 times larger
+
+The same 190 test questions, searched among 1,468 papers (the 169 above plus 1,299 open-access papers from Europe PMC).
+The new chunks got contexts from the same model and prompt ($18.49). Hybrid search with contexts, the same answer step:
+
+| Papers | Chunks passed on | value@ctx | Accuracy [95 % CI] | Cost |
+| --- | --- | --- | --- | --- |
+| 169 (the row above) | 10 | 93.1 % | 91.4 % [76.8, 97.4] | $6.79 |
+| 1,468 | 10 | 82.9 % | 82.3 % [65.4, 92.4] | $6.50 |
+| 1,468 | 20 | 92.6 % | **90.9 %** [74.5, 97.2] | $12.41 |
+
+value@ctx is value@k over every chunk the answer model sees. The rule for "clear" is stricter here: the interval
+excludes 0, **and** the difference keeps its sign whichever single paper is left out.
+
+| Comparison | B - A | 95 % CI | Verdict |
+| --- | --- | --- | --- |
+| **Search, primary:** contexts vs none, 1,468 papers (value@ctx 64.0 % to 82.9 %) | +18.9 | [+2.5, +37.8] | clear |
+| **Answers, primary:** 20 chunks vs 10, 1,468 papers | +8.6 | [+1.1, +17.4] | clear ¹ |
+| Answers: 169 papers vs 1,468, 10 chunks | -9.1 | [-19.8, -1.7] | clear ¹ |
+| Answers: 169 papers with 10 chunks vs 1,468 with 20 | -0.6 | [-4.1, +2.1] | no clear difference |
+
+- ¹ **At the edge.** For 12 questions another paper gives a different value for the same alloy and property. Without
+  them both differences are still 8.6 points, but their intervals then touch 0, so neither is clear.
+- **More papers mostly cause "not found", not wrong values.** With 20 chunks, 14 of the 16 failures are "not found", and
+  no row made up an answer to an unanswerable question.
+- **A new paper did mislead the model on two questions.** It gives the theoretical density of two alloys as their
+  density, and the model repeated it.
+- The last comparison gives the larger corpus twice the text, so it shows what more text buys, not what size does.
+
+The larger corpus leaves out papers that name a gold alloy 5 times or more, so it is easier than a real collection of
+that size. Details: [search](analysis/RESULTS-corpus-scale.md) and [answers](analysis/RESULTS-corpus-scale-answers.md),
+with their pre-registrations ([search](analysis/PREREGISTRATION-corpus-scale-test.md),
+[answers](analysis/PREREGISTRATION-corpus-scale-answers.md)).
+
 ## Growing the test set (stopped)
 
 13 test papers give wide intervals, and LitXBench has no more papers. So the plan was a second test split (test2) of
@@ -185,7 +222,9 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
   checks make sure each still names the exact alloy and process and never states the answer. The 29 unanswerable
   questions swap the property or shift the test temperature, so a correct system must abstain.
 - **Distractors.** 150 open-access alloy papers from Europe PMC, converted to the same text format as the gold
-  papers. A collision rule drops distractors that study a gold alloy, so the gold answer stays unique.
+  papers. A collision rule drops distractors that study a gold alloy, so the gold answer is almost always the only
+  one: a later check found another value in a second paper for 5 of the 175 answerable test questions, and the hybrid +
+  contexts row answered all 5 with the gold value.
 - **Chunking.** Section-aware chunks of at most 400 tokens; a table stays whole with its caption.
 - **Retrieval.** BM25 written from scratch with a tokenizer that keeps chemical formulas whole, dense retrieval
   with bge-small, and reciprocal rank fusion.
@@ -226,7 +265,7 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
 - The answer model is one model at one setting (Claude Opus 5.5, effort low).
 - The question check used a strong LLM, not a human expert.
 - Three tries to add more test papers stopped at their gates: two with LLM-written labels and one with MPEA's
-  human labels. So every test number rests on 13 papers.
+  human labels. So every test number rests on 13 papers, and those papers have now been used in several rounds.
 
 ## Reproduce
 
@@ -241,7 +280,19 @@ uv run python -m alloy_rag.contextualize --data data     # chunk contexts with C
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
-uv run pytest -q                                          # 1410 tests, no network
+uv run pytest -q                                          # 1436 tests, no network
+```
+
+The larger corpus (about $38 in all, hours of downloads and embeddings; the search database keeps growing, so a new
+build will not hold exactly the same papers):
+
+```bash
+uv run python -m alloy_rag.corpus_scale build --big data-big                       # download and convert the papers
+uv run python analysis/count_prompt_tokens.py --out data-big/token_counts.json     # free; finds the 9 papers left out
+uv run python -m alloy_rag.big_contexts --big data-big --published data/cache/contexts/<file>.jsonl \
+    --token-counts data-big/token_counts.json --out data-big/contexts.jsonl --budget-usd 20
+uv run python -m alloy_rag.corpus_scale_test --prereg analysis/PREREGISTRATION-corpus-scale-test.md
+uv run python -m alloy_rag.corpus_scale_answers run --prereg analysis/PREREGISTRATION-corpus-scale-answers.md
 ```
 
 Every command, flag and cost is documented in [data/README.md](data/README.md), including the silver pipeline. The
@@ -253,8 +304,8 @@ numeric outputs behind this page are in [results/](results/).
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
 | `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, the text, blind and judge checks, promote, the calibration and the answer gates, and the automated run. Both gates stopped it, so it produced no test2 files |
-| `tests/` | 1410 tests with fake clients and fake encoders; no network |
-| `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2 and sentence entries), the MPEA comparison script, and the answer-gate signals script |
+| `tests/` | 1436 tests with fake clients and fake encoders; no network |
+| `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2, sentence entries, the larger corpus and paper-first search), the MPEA comparison script, and the answer-gate signals script |
 | `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
 | `data/SCHEMA.md` | Every data and run file, field by field: what it holds, why it has this shape, and a real example |
