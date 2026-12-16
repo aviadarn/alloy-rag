@@ -106,20 +106,28 @@ def clean_title(title: str) -> str:
     return " ".join(_MARKUP_TAG.sub("", html.unescape(title)).split())
 
 
-def search_candidates(client: httpx.Client, max_results: int) -> list[Candidate]:
-    """Page through the search results with cursorMark until max_results are collected.
+def search_candidates(
+    client: httpx.Client,
+    max_results: int,
+    query: str = QUERY,
+    cap: int = MAX_RESULTS_CAP,
+    result_type: str = "core",
+    page_size: int = SEARCH_PAGE_SIZE,
+) -> list[Candidate]:
+    """Page through the search results with cursorMark until max_results (at most cap) are collected.
 
+    A "lite" record has no licence, but its pages can hold 1,000 papers, where "core" pages fail above about 25.
     The result is not cached: build-data saves the candidate list in distractors.csv and rebuilds from it.
     """
-    max_results = min(max_results, MAX_RESULTS_CAP)
+    max_results = min(max_results, cap)
     out: list[Candidate] = []
     cursor = "*"
     while len(out) < max_results:
         params = {
-            "query": QUERY,
+            "query": query,
             "format": "json",
-            "resultType": "core",
-            "pageSize": str(SEARCH_PAGE_SIZE),
+            "resultType": result_type,
+            "pageSize": str(page_size),
             "cursorMark": cursor,
         }
         resp = _get(client, f"{BASE_URL}/search", params)
@@ -128,7 +136,7 @@ def search_candidates(client: httpx.Client, max_results: int) -> list[Candidate]
         for r in data.get("resultList", {}).get("result", []):
             if not r.get("pmcid"):
                 continue
-            journal = r.get("journalInfo", {}).get("journal", {}).get("title", "")
+            journal = r.get("journalInfo", {}).get("journal", {}).get("title", "") or r.get("journalTitle", "")
             out.append(
                 Candidate(
                     pmcid=r["pmcid"],
