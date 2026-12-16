@@ -131,7 +131,7 @@ The six papers that were already under 5 were not read again.
 
 - **About half of MPEA's values, or more, are not written in the text.** 73 of the 152 MPEA values on these papers
   fail the text check, and section 4 shows that the check also passes numbers that stand for something else. For 67 of
-  them the number is still absent after a unit change (×1,000, ×100, or Vickers hardness to GPa), so they were most
+  the 73 the number is still absent after a unit change (×1,000, ×100, or Vickers hardness to GPa), so they were most
   likely read off figures or computed. MPEA is a property database, and it records values read off plots (see [RESULTS
   section 9](../analysis/RESULTS.md#9-how-strict-was-the-bar-an-independent-annotation)). A system that searches text
   cannot answer those questions, so the check is right to drop them.
