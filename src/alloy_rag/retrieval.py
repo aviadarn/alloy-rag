@@ -65,13 +65,23 @@ class BM25Retriever:
     N is the number of chunks, and n(q) is the number of chunks that contain q. The "+ 1" inside the log keeps every
     IDF above zero (the Lucene form). k1 sets how fast repeats of a token stop adding score, and b sets how much a
     long chunk is penalised. A query token that occurs twice counts twice.
+    chunk_tokens and query_tokens can replace the tokenizer, for an experiment such as family_names.
     """
 
-    def __init__(self, chunks: list[Chunk], k1: float = 1.5, b: float = 0.75):
+    def __init__(
+        self,
+        chunks: list[Chunk],
+        k1: float = 1.5,
+        b: float = 0.75,
+        chunk_tokens: Callable[[str], list[str]] | None = None,
+        query_tokens: Callable[[str], list[str]] | None = None,
+    ):
         self.chunks = list(chunks)
         self.k1 = k1
         self.b = b
-        counts = [Counter(tokenize(chunk.index_text)) for chunk in self.chunks]
+        self._query_tokens = query_tokens
+        chunk_tokens = chunk_tokens or tokenize
+        counts = [Counter(chunk_tokens(chunk.index_text)) for chunk in self.chunks]
         self._lengths = [sum(count.values()) for count in counts]
         self._avg_length = sum(self._lengths) / max(len(self._lengths), 1)
         # For each token: the chunks that contain it, as (chunk index, count) pairs.
@@ -94,7 +104,7 @@ class BM25Retriever:
     def _scores(self, query: str) -> dict[int, float]:
         """The score of every chunk that shares a token with the query, keyed by chunk index."""
         scores: dict[int, float] = defaultdict(float)
-        for token in tokenize(query):
+        for token in (self._query_tokens or tokenize)(query):
             for index, f in self._postings.get(token, []):
                 length_norm = 1 - self.b + self.b * self._lengths[index] / self._avg_length
                 scores[index] += self._idf[token] * f * (self.k1 + 1) / (f + self.k1 * length_norm)
