@@ -151,11 +151,21 @@ def passed_text_rates(run_dirs: dict[str, Path], split: str = "test") -> dict[st
     return rates
 
 
+def answered(run_dir: Path, qids: set[str]) -> int:
+    """How many of the questions the run has answered. A run that never started has answered none."""
+    path = run_dir / "answers.jsonl"
+    return len(qids & {line["qid"] for line in run_slice._read_lines(path)}) if path.exists() else 0
+
+
 def report() -> str:
+    """The scores and the pre-registered comparisons. A row that the budget cut short is named, not scored or compared."""
+    qids = {q["qid"] for q in run_slice.load_questions(DATA / "questions.jsonl", "test", None)}
+    n_answered = {name: answered(RUNS / name, qids) for name in ROWS}
+    complete = [name for name in ROWS if n_answered[name] == len(qids)]
     paper_of = {q["qid"]: q["paper_id"] for q in run_slice._read_lines(DATA / "questions.jsonl")}
     scores = {"published": run_slice._read_lines(PUBLISHED / "scores.jsonl")}
     summaries = {"published": json.loads((PUBLISHED / "summary.json").read_text(encoding="utf-8"))}
-    for name in ROWS:
+    for name in complete:
         summaries[name] = score_run(RUNS / name, DATA)
         scores[name] = run_slice._read_lines(RUNS / name / "scores.jsonl")
     names = (
@@ -173,12 +183,18 @@ def report() -> str:
         "| row | value@ctx | hit@ctx | " + " | ".join(names) + " | cost |",
     ]
     lines.append("| --- " * (len(names) + 4) + "|")
-    in_text = passed_text_rates({"published": PUBLISHED} | {name: RUNS / name for name in ROWS})
+    in_text = passed_text_rates({"published": PUBLISHED} | {name: RUNS / name for name in complete})
     for name, summary in summaries.items():
         m = summary["by_split"]["test"]
         cells = [str(m[key]) if key == "errors" else f"{100 * m[key]:.1f}" for key in names]
         cells = [f"{100 * value:.1f}" for value in in_text[name]] + cells
         lines.append(f"| {name} | " + " | ".join(cells) + f" | ${summary['cost_usd']:.2f} |")
+    for name in ROWS:
+        if name not in complete:
+            lines += [
+                "",
+                f"{name} is incomplete: {n_answered[name]} of {len(qids)} questions answered. It is not compared.",
+            ]
     for title, drop in (("All 175 answerable questions", frozenset()), ("Without the 12 with a rival value", RIVALS)):
         lines += [
             "",
@@ -189,6 +205,8 @@ def report() -> str:
         lines[-1] += " verdict |"
         lines.append("| --- " * 7 + "|")
         for name, (a, b) in COMPARISONS.items():
+            if a not in scores or b not in scores:
+                continue
             kept = [answerable(scores[side], drop) for side in (a, b)]
             c = compare_rows(*kept, "correct", paper_of)
             low, high = c["without_one_paper"]

@@ -280,7 +280,7 @@ uv run python -m alloy_rag.contextualize --data data     # chunk contexts with C
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
-uv run pytest -q                                          # 1436 tests, no network
+uv run pytest -q                                          # 1439 tests, no network
 ```
 
 The larger corpus (about $38 in all, hours of downloads and embeddings; the search database keeps growing, so a new
@@ -304,7 +304,7 @@ numeric outputs behind this page are in [results/](results/).
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
 | `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, the text, blind and judge checks, promote, the calibration and the answer gates, and the automated run. Both gates stopped it, so it produced no test2 files |
-| `tests/` | 1436 tests with fake clients and fake encoders; no network |
+| `tests/` | 1439 tests with fake clients and fake encoders; no network |
 | `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2, sentence entries, the larger corpus and paper-first search), the MPEA comparison script, and the answer-gate signals script |
 | `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
