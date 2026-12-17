@@ -2,14 +2,16 @@
 
 A question-answering system over high-entropy-alloy papers, and an evaluation that says how well it works, where
 it breaks, and which of its gains are real. The questions come from expert annotations (LitXBench), not from an
-LLM, and every test accuracy has a paper-level confidence interval. One later test uses 21 other papers, with labels
-from five open datasets.
+LLM, and every test accuracy has a paper-level confidence interval. Two later tests use other papers: 21 with labels
+from five open datasets, and 22 whose values Claude read.
 
 **In one line:** search is the bottleneck. Given the right passage, the model answers 93.8-100 % of questions
 correctly. A short LLM-written context sentence per chunk raised test accuracy from 74 % to 91 %, the largest gain
 measured, although by the pre-registered rule it is not a clear one (its interval touches 0). With about 9 times more
 papers to search, accuracy fell from 91 % to 82 %, and passing 20 chunks instead of 10 brought it back to 91 %. On 21 new
-papers, asking again with 20 chunks only after "not found" raised accuracy from 64 % to 79 %, a clear gain.
+papers, asking again with 20 chunks only after "not found" raised accuracy from 64 % to 79 %, a clear gain. On 22 papers
+that write alloy names with an x, such as AlxCoCrFeNi, teaching the search to read such names raised it from 77 % to
+91 %, also a clear gain.
 
 The whole project in the order it was done, with every number: [analysis/RESULTS.md](analysis/RESULTS.md).
 
@@ -40,6 +42,9 @@ The whole project in the order it was done, with every number: [analysis/RESULTS
     the search and one of the answers.
 12. **Tested a second try on new papers.** Ask with 10 chunks, and again with 20 only after "not found". One
     pre-registered run on 21 papers outside LitXBench: 64.4 % to 78.5 %, a clear gain without a new wrong value.
+13. **Taught the search to read alloy names with an x.** Built on 27 practice papers, then tested twice with plans committed
+    before: the search on 12 new papers, and the answers on those 12 and 10 more. 77.2 % to 90.9 %, a clear gain without
+    a wrong value.
 
 ## Results on the test split
 
@@ -210,6 +215,32 @@ papers that played no part in finding it**: 177 answerable and 20 unanswerable q
 The rule is tested, not switched on: the answer step still asks once. Details: [plan](analysis/PREREGISTRATION-retry-not-found.md)
 and [results](analysis/RESULTS-retry-not-found.md).
 
+## Alloy names written with an x
+
+Many papers name a family of alloys once, such as AlxCoCrFeNi, and then use short labels. A question about Al0.3CoCrFeNi
+then shares no name with the paper. `--family-names` makes the BM25 half of the hybrid search read such names
+([family_names.py](src/alloy_rag/family_names.py)). It was built on 27 practice papers and then tested on papers with such a
+name in the title, with 10 chunks:
+
+| | Papers | Questions | Without | With | Difference [95 % CI] |
+| --- | --- | --- | --- | --- | --- |
+| **Accuracy (decides on the gain)** | 22 | 241 | 77.2 % | **90.9 %** | +13.7 [+3.4, +25.7], clear |
+| hit@ctx, the right passage is passed on (reported only) | 22 | 241 | 68.9 % | 89.2 % | +20.3 [+8.5, +35.2], clear |
+| Accuracy with a second try after "not found" (reported only) | 22 | 241 | 84.2 % | 93.4 % | +9.1 [+2.4, +16.5] |
+| Accuracy on other papers, where the passed chunks change (a harm rule: at most 3 right answers lost) | 10 | 43 | 32.6 % | 32.6 % | 0.0 |
+
+- **No harm seen.** No answer gave a wrong value in either row, and none made up a value for 44 questions about alloys that
+  were never made. On the other papers no answer changed, but 29 of those 43 questions have no right answer in either row.
+- **The size of the gain is uncertain.** It comes from 7 of the 22 papers; 14 stayed the same and one lost 2 answers.
+- **It is a gain for such papers only.** Few papers have such a name in the title: 58 of the 1,446 in the practice corpus.
+- **No person checked the values.** Claude read them and wrote the questions. The model gave a value for 226 of the 241
+  questions, and each one equals the one read before.
+
+**When to use it:** with `--retriever hybrid`, `--contexts` and `--k 10`, the only setting that was tested for answers. It is off
+by default, so every row above stays as published. With 20 chunks for every question the search lost 3 of 145 questions on
+other papers. Details: [plan](analysis/PLAN-family-names-answers.md) and [results](analysis/RESULTS-family-names-answers.md)
+of the answer test, [results](analysis/RESULTS-family-names.md) of the search test.
+
 ## Growing the test set (stopped)
 
 13 test papers give wide intervals, and LitXBench has no more papers. So the plan was a second test split (test2) of
@@ -303,9 +334,10 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
 - The answer model is one model at one setting (Claude Opus 5.5, effort low).
 - The question check used a strong LLM, not a human expert.
 - Three tries to add more test papers stopped at their gates: two with LLM-written labels and one with MPEA's
-  human labels. So every test number except those of the second try rests on 13 papers, and those papers have now been
-  used in several rounds.
-- The second try was tested once, on 21 other papers with weaker labels than LitXBench's. Those papers are now used, too.
+  human labels. So every test number except those of the second try and of the names with an x rests on 13 papers, and
+  those papers have now been used in several rounds.
+- The second try was tested once, on 21 other papers with weaker labels than LitXBench's, and the names with an x on 22
+  others whose values no person checked. Those papers are now used, too.
 
 ## Reproduce
 
@@ -320,7 +352,7 @@ uv run python -m alloy_rag.contextualize --data data     # chunk contexts with C
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
-uv run pytest -q                                          # 1452 tests, no network
+uv run pytest -q                                          # 1515 tests, no network
 ```
 
 The larger corpus (about $38 in all, hours of downloads and embeddings; the search database keeps growing, so a new
@@ -344,8 +376,8 @@ numeric outputs behind this page are in [results/](results/).
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
 | `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, the text, blind and judge checks, promote, the calibration and the answer gates, and the automated run. Both gates stopped it, so it produced no test2 files |
-| `tests/` | 1452 tests with fake clients and fake encoders; no network |
-| `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2, sentence entries, the larger corpus and paper-first search), the MPEA comparison script, and the answer-gate signals script |
+| `tests/` | 1515 tests with fake clients and fake encoders; no network |
+| `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2, sentence entries, the larger corpus, paper-first search and alloy names), the MPEA comparison script, and the answer-gate signals script |
 | `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
 | `data/SCHEMA.md` | Every data and run file, field by field: what it holds, why it has this shape, and a real example |

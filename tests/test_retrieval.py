@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import alloy_rag.retrieval
-from alloy_rag.chunking import Chunk
+from alloy_rag.chunking import Chunk, chunk_paper
 from alloy_rag.contextualize import with_contexts
 from alloy_rag.gold_chunks import locate_gold_chunks
 from alloy_rag.retrieval import (
@@ -523,3 +523,18 @@ def test_real_bge_small_finds_the_matching_chunk_and_counts_truncation():
     retriever = DenseRetriever(chunks)
     assert retriever.truncated == 1
     assert retriever.search("How hard is CoCrFeNi after annealing?", k=1)[0][0].chunk_id == "a::0000"
+
+
+@pytest.mark.parametrize("name", ["bm25", "hybrid", "hybrid_rerank"])
+def test_family_names_changes_only_the_bm25_part(name, tmp_path, fake_models):
+    def bm25_of(retriever):
+        base = getattr(retriever, "base", retriever)
+        return base if isinstance(base, BM25Retriever) else base.retrievers[0]
+
+    chunks = chunk_paper("p1", "## Hardness of AlxCoCrFeNi\n\nThe hardness is 180 HV.\n")
+    off, on = (
+        bm25_of(make_retriever(name, chunks, cache_dir=tmp_path, **options)) for options in ({}, {"family_names": True})
+    )
+    query = "hardness of Al0.3CoCrFeNi"
+    assert on.search(query, 1)[0][1] != off.search(query, 1)[0][1]
+    assert off.search(query, 1) == BM25Retriever(chunks).search(query, 1)

@@ -20,6 +20,8 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 
 from alloy_rag.chunking import Chunk
+from alloy_rag.family_names import chunk_tokens as family_chunk_tokens
+from alloy_rag.family_names import question_tokens as family_question_tokens
 from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
 from alloy_rag.tokenize import tokenize
 
@@ -65,7 +67,7 @@ class BM25Retriever:
     N is the number of chunks, and n(q) is the number of chunks that contain q. The "+ 1" inside the log keeps every
     IDF above zero (the Lucene form). k1 sets how fast repeats of a token stop adding score, and b sets how much a
     long chunk is penalised. A query token that occurs twice counts twice.
-    chunk_tokens and query_tokens can replace the tokenizer, for an experiment such as family_names.
+    chunk_tokens and query_tokens can replace the tokenizer, as family_names does.
     """
 
     def __init__(
@@ -285,23 +287,34 @@ class WholePaperRetriever:
 
 
 def make_retriever(
-    name: str, chunks: list[Chunk], *, cache_dir: Path | None, device: str = "cpu", dense_weight: float = 1.0
+    name: str,
+    chunks: list[Chunk],
+    *,
+    cache_dir: Path | None,
+    device: str = "cpu",
+    dense_weight: float = 1.0,
+    family_names: bool = False,
 ) -> Retriever | QuestionAwareRetriever:
     """Build the retriever called `name`, one of RETRIEVER_NAMES, over the chunks.
 
     hybrid fuses BM25 (weight 1) and dense (weight dense_weight), top 100 of each, k_rrf = 60. A dense_weight of 1
     is plain RRF. hybrid_rerank re-ranks the hybrid's top 30. cache_dir holds the chunk embeddings of the dense
-    models. oracle and whole_paper are the reference rows, and they are QuestionAwareRetrievers.
+    models. oracle and whole_paper are the reference rows, and they are QuestionAwareRetrievers. family_names makes
+    BM25 read alloy names with an x (family_names.py); the dense part stays the same.
     """
     if name == "bm25":
+        if family_names:
+            return BM25Retriever(chunks, chunk_tokens=family_chunk_tokens, query_tokens=family_question_tokens)
         return BM25Retriever(chunks)
     if name == "dense":
         return DenseRetriever(chunks, cache_dir=cache_dir, device=device)
     if name == "hybrid":
         dense = DenseRetriever(chunks, cache_dir=cache_dir, device=device)
-        return HybridRetriever([BM25Retriever(chunks), dense], weights=[1.0, dense_weight])
+        bm25 = make_retriever("bm25", chunks, cache_dir=None, family_names=family_names)
+        return HybridRetriever([bm25, dense], weights=[1.0, dense_weight])
     if name == "hybrid_rerank":
-        hybrid = make_retriever("hybrid", chunks, cache_dir=cache_dir, device=device, dense_weight=dense_weight)
+        options = {"device": device, "dense_weight": dense_weight, "family_names": family_names}
+        hybrid = make_retriever("hybrid", chunks, cache_dir=cache_dir, **options)
         return RerankRetriever(hybrid, device=device)
     if name == "none":
         return NullRetriever()

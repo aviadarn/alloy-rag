@@ -337,7 +337,7 @@ noise floor) read it.
 
 | Field | Type | Meaning | Why it is this way |
 | --- | --- | --- | --- |
-| `args` | object | Every command-line option: `data`, `split`, `limit`, `k`, `retriever`, `chunking`, `dense_weight`, `contexts`, `v2`, `prereg`, `device`, `cache_dir`, `llm`, `effort`, `run_id`, `runs_dir`. | A resume is refused when a setting that changes answers differs. `limit` is not checked. |
+| `args` | object | Every command-line option: `data`, `split`, `limit`, `k`, `retriever`, `chunking`, `dense_weight`, `family_names` (runs from 2026-12-17 on), `contexts`, `v2`, `prereg`, `device`, `cache_dir`, `llm`, `effort`, `run_id`, `runs_dir`. | A resume is refused when a setting that changes answers differs. `limit` is not checked. |
 | `data_sha256` | string | Hash of `questions.jsonl` and every paper file. | A resume is refused, and the scorer warns, when the data changed. |
 | `code_sha256` | string | Hash of the modules that decide an answer line (`answer.py`, `retrieval.py`, `chunking.py`, …). | A git commit misses uncommitted edits, and a new commit may change only tests or docs. The scorer is left out, so editing it never blocks resuming a paid run. |
 | `git_commit` | string | The commit, with `-dirty` for uncommitted changes, or `unknown`. | - |

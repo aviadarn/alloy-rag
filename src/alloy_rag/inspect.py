@@ -171,7 +171,8 @@ class Inspection:
     has_answers: bool
 
     def deep_ranker(self, cache_dir: Path | None, device: str | None = None) -> "DeepRanker":
-        """The run's retriever, rebuilt here with its own settings: retriever, chunks, contexts and dense weight.
+        """The run's retriever, rebuilt here with its own settings: retriever, chunks, contexts, dense weight
+        and family names.
 
         The device is the run's own unless one is given. When the search cannot be rebuilt, the ranker only
         carries the reason, and every view shows it.
@@ -185,6 +186,7 @@ class Inspection:
             cache_dir=cache_dir,
             device=device or args.get("device", "cpu"),
             dense_weight=args.get("dense_weight", 1.0),
+            family_names=args.get("family_names", False),
         )
         return DeepRanker(retriever)
 
