@@ -9,7 +9,7 @@ import argparse
 import json
 from pathlib import Path
 
-from alloy_rag.chunking import load_corpus
+from alloy_rag.chunking import Chunk, load_corpus
 from alloy_rag.corpus_scale_test import compare_rows
 from alloy_rag.family_names import chunk_tokens, question_tokens
 from alloy_rag.gold_chunks import chunks_by_paper, locate_gold_chunks
@@ -56,19 +56,32 @@ def verdict(base: list[dict], switched: list[dict], paper_of: dict[str, str]) ->
     return {"all": everything, "outside": others, "first": first, "second": second, "passes": first and second}
 
 
+def both_searches(chunks: list[Chunk], device: str) -> dict[str, HybridRetriever]:
+    """Hybrid search without the switch ("plain") and with it ("switch"). Both share the dense part."""
+    dense = DenseRetriever(chunks, cache_dir=CACHE, device=device)
+    switched = BM25Retriever(chunks, chunk_tokens=chunk_tokens, query_tokens=question_tokens)
+    return {
+        "plain": HybridRetriever([BM25Retriever(chunks), dense]),
+        "switch": HybridRetriever([switched, dense]),
+    }
+
+
+def depth_rows(question: dict, ids: list[str], gold: list[str], by_id: dict[str, Chunk]) -> dict[int, dict]:
+    """The scores of one question at each depth, with the rank of its passage in the whole list."""
+    rank = next((i for i, chunk_id in enumerate(ids, start=1) if chunk_id in gold), None)
+    return {
+        k: question_scores(question, ids[:k], by_id, gold, k) | {"gold_rank_200": rank, "passed": ids[:k]}
+        for k in DEPTHS
+    }
+
+
 def run(out: Path, device: str) -> dict:
     rows: dict[str, list[dict]] = {f"{name}@{k}": [] for name in ("plain", "switch") for k in DEPTHS}
     for name, data, contexts, split, saved_runs in SETS:
         chunks, _ = add_contexts(load_corpus(data), contexts)
         by_id, by_paper = {chunk.chunk_id: chunk for chunk in chunks}, chunks_by_paper(chunks)
         questions = [q for q in load_questions(data / "questions.jsonl", split, None) if q["answerable"]]
-        dense = DenseRetriever(chunks, cache_dir=CACHE, device=device)
-        searches = {
-            "plain": HybridRetriever([BM25Retriever(chunks), dense]),
-            "switch": HybridRetriever(
-                [BM25Retriever(chunks, chunk_tokens=chunk_tokens, query_tokens=question_tokens), dense]
-            ),
-        }
+        searches = both_searches(chunks, device)
         for search, retriever in searches.items():
             ranked = {q["qid"]: [c.chunk_id for c, _ in retriever.search(q["question"], 200)] for q in questions}
             if search == "plain":
@@ -81,11 +94,9 @@ def run(out: Path, device: str) -> dict:
                         )
                     print(f"check: {len(saved)} plain lists equal the saved ones in {folder}", flush=True)
             for question in questions:
-                gold, ids = locate_gold_chunks(question, by_paper), ranked[question["qid"]]
-                rank = next((i for i, chunk_id in enumerate(ids, start=1) if chunk_id in gold), None)
-                for k in DEPTHS:
-                    score = question_scores(question, ids[:k], by_id, gold, k)
-                    rows[f"{search}@{k}"].append(score | {"set": name, "gold_rank_200": rank, "passed": ids[:k]})
+                gold = locate_gold_chunks(question, by_paper)
+                for k, row in depth_rows(question, ranked[question["qid"]], gold, by_id).items():
+                    rows[f"{search}@{k}"].append(row | {"set": name})
     result = summary(rows)
     out.mkdir(parents=True, exist_ok=True)
     (out / "rows.json").write_text(json.dumps({"summary": result, "rows": rows}, indent=1) + "\n", encoding="utf-8")
