@@ -5,7 +5,7 @@ Command: `uv run python -m alloy_rag.family_names_answers run --prereg analysis/
 repository alone.
 
 **Both rules hold. On 22 papers with a family name in the title, 90.9 % of the questions get the right answer instead of 77.2 %. No answer in either row gave a wrong value.**
-The gain comes from 7 of the 22 papers, so its size is uncertain: between 3 and 26 points. **No person checked the values that the answers are compared with.**
+The gain comes from 7 of the 22 papers, so its size is uncertain: between 3 and 26 points. A person checked 44 of the 241 values that the answers are compared with, and all match ([below](#check-of-the-values)).
 
 | Accuracy, 10 chunks | Papers | Questions | Without | With | Difference [95 % interval] | Won/lost |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -46,10 +46,22 @@ By the table of the plan: **the answers get better on papers with a family name,
 - On the 12 known papers about half of the lists changed a little with the new corpus, but the passage is again found for 71.1 and 96.5 % of the questions, as in the search test.
 - A second count with separate code gives the same 186 and 219 right answers, and an interval of +3.7 to +26.4 points with 20,000 draws.
 
+## Check of the values
+Done on 2026-12-17, after the test. Nothing was changed because of it.
+
+- **By a person:** the owner of this repository compared 44 of the 241 values, two of each paper, with pictures of the tables and sentences in the publishers' PDFs. The pairs were picked at random before the test, and Claude
+  cut out the pictures. **All 44 match.** With none wrong in 44, up to about 7 % of the values could still be wrong (95 %).
+- **By Claude, with the same PDFs:** the 44 values and how each alloy was made and tested, and all 57 questions of 5 papers. All numbers match. For the other questions a script found the number in the PDF, on a page
+  with the cited table if there is one. That does not check the row.
+- **Wording that the papers do not support fully:**
+  - PMC8871103 and PMC9919187 never give the temperature of their tensile tests. 9 questions say "at room temperature", which is an assumption.
+  - PMC7512535 calls its strain value "plastic-strain limit". 3 questions say "compressive fracture strain".
+- **A contradiction inside PMC12991253:** it prints 643.89 HV for the alloy without Nb twice, but two comparisons in its text need about 530 HV. One question uses the printed value.
+
 ## What it does not show
 - **Papers of this kind only.** They were chosen for the family name in the title. Over all papers the gain is much smaller, since few have one.
-- Claude read the values and wrote the questions, the same Claude built the switch, and a Claude model gave the answers. No person checked the 44 values of the spot-check sheets.
+- Claude read the values and wrote the questions, the same Claude built the switch, and a Claude model gave the answers. A person checked 44 of the 241 values after the test ([above](#check-of-the-values)).
 - **Little room to see harm on the other papers.** Of their 43 questions 29 have no right answer in either row, so only 14 could be lost. None was.
 - 0 made-up values in 44 questions rules out a common fault, not a rare one.
-- **Harm with 20 chunks is not tested.** The search test lost 3 questions of one other paper there. The second try ran on family questions only, so on other papers it is untested with the switch.
+- **Harm with 20 chunks is not tested.** The search test lost 3 questions of one other paper there. The second try ran on family questions only. It was later tested on 29 questions of other papers and the 44 without an answer, with no harm found ([result](RESULTS-second-try-harm.md)).
 - One answer for each question and list of chunks, one answer model.

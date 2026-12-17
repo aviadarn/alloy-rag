@@ -234,8 +234,10 @@ name in the title, with 10 chunks:
   were never made. On the other papers no answer changed, but 29 of those 43 questions have no right answer in either row.
 - **The size of the gain is uncertain.** It comes from 7 of the 22 papers; 14 stayed the same and one lost 2 answers.
 - **It is a gain for such papers only.** Few papers have such a name in the title: 58 of the 1,446 in the practice corpus.
-- **No person checked the values.** Claude read them and wrote the questions. The model gave a value for 226 of the 241
-  questions, and each one equals the one read before.
+- **A person checked 44 of the 241 values, and all match.** Claude read the values and wrote the questions. The owner of
+  this repository then compared two values of each paper, picked at random, with pictures of the tables and sentences in
+  the publishers' PDFs. With none wrong in 44, up to about 7 % could still be. Only Claude compared how the alloys were
+  made and tested. The model gave a value for 226 of the 241 questions, and each one equals the one read before.
 
 **When to use it:** with `--retriever hybrid`, `--contexts` and `--k 10`, the only setting that was tested for answers.
 It is off by default, so every row above stays as published. With 20 chunks for every question the search lost 3 of 145
@@ -345,7 +347,7 @@ question ─► BM25 + dense (bge) ─► RRF fusion ─► top 10 ─► Claude
   human labels. So every test number except those of the second try and of the names with an x rests on 13 papers, and
   those papers have now been used in several rounds.
 - The second try was tested once, on 21 other papers with weaker labels than LitXBench's, and the names with an x on 22
-  others whose values no person checked. Those papers are now used, too.
+  others, where a person checked 44 of the 241 values. Those papers are now used, too.
 
 ## Reproduce
 
