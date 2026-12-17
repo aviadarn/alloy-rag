@@ -1,8 +1,8 @@
 """Run the thin slice: retrieval for each question and, with --llm, the answer step.
 
     uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--retriever bm25] [--llm]
-        [--effort low] [--chunking section] [--dense-weight 1] [--family-names] [--contexts PATH] [--v2 SETTINGS]
-        [--run-id NAME]
+        [--effort low] [--chunking section] [--dense-weight 1] [--family-names] [--retry-k 20] [--contexts PATH]
+        [--v2 SETTINGS] [--run-id NAME]
 
 The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank, none, agent and v2. none retrieves
 nothing, which is the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless
@@ -10,6 +10,9 @@ nothing, which is the closed-book row. The dense ones cache the chunk embeddings
 --family-names makes BM25 read alloy names with an x, such as AlxCoCrFeNi (family_names.py). It is off by default, so
 the published rows stay as they are. It was tested with hybrid, --contexts and --k 10 only
 (analysis/RESULTS-family-names-answers.md).
+--retry-k 20 asks a question again with 20 chunks when the answer is "not found", and keeps the second answer. It is off
+by default and needs --llm. The line of such a question holds the chunks of the second call, the tokens of both calls
+and "tries": 2. It was tested with hybrid, --contexts and --k 10 only (analysis/RESULTS-retry-not-found.md).
 
 agent is the exploratory agent row (agent.py): the answer model searches the hybrid index up to 5 times, then
 answers. It needs --llm, section chunks and no --contexts. Its retrieved_chunk_ids are the union of its searches, and
@@ -69,6 +72,7 @@ SETTINGS_THAT_CHANGE_ANSWERS = (
     "chunking",
     "dense_weight",
     "family_names",
+    "retry_k",
     "v2",
 )
 # Only these modules decide what a question's answer line contains: the chunks, the retrievers, the gold chunk
@@ -92,6 +96,8 @@ CODE_FILES_THAT_CHANGE_ANSWERS = (
     "data/compositions.py",
     "data/aliases.py",
 )
+# A second try only makes sense for a search that can return more chunks. v2 has its own pre-registered settings.
+RETRY_RETRIEVERS = ("bm25", "dense", "hybrid", "hybrid_rerank")
 # A v2 run on the test split must be pre-registered with this k, and its file must hold this line (see prereg_problem).
 PREREG_K = 10
 PREREG_K_LINE = f"k = {PREREG_K}"
@@ -121,6 +127,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--dense-weight", type=float, default=1.0, help="weight of dense in the hybrid's fusion")
     parser.add_argument(
         "--family-names", action="store_true", help="BM25 reads alloy names with an x (tested with hybrid and --k 10)"
+    )
+    parser.add_argument(
+        "--retry-k", type=int, default=None, help='after "not found", ask again with this many chunks (tested: 20)'
     )
     parser.add_argument("--contexts", type=Path, default=None, help="a contexts file from contextualize.py")
     parser.add_argument("--v2", default=None, help='with --retriever v2: its switches, such as "embedder=large"')
@@ -172,6 +181,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--dense-weight goes with --retriever hybrid or hybrid_rerank: no other retriever fuses lists")
     if args.family_names and args.retriever not in ("bm25", "hybrid", "hybrid_rerank"):
         parser.error("--family-names goes with --retriever bm25, hybrid or hybrid_rerank: it changes their BM25 list")
+    if args.retry_k is not None:
+        if args.retriever not in RETRY_RETRIEVERS:
+            parser.error(f"--retry-k goes with --retriever {', '.join(RETRY_RETRIEVERS)}")
+        if not args.llm:
+            parser.error('--retry-k needs --llm: only an answer can be "not found"')
+        if not 0 < args.k < args.retry_k:
+            parser.error("--retry-k must be more than --k, and --k at least 1: the second try needs more chunks")
     return args
 
 
@@ -338,6 +354,13 @@ def run(args: argparse.Namespace, client=None) -> dict:
             # scorer does. The reference rows ignore k, so they count every chunk they give.
             counted = args.k if args.retriever == "v2" else None
             line = question_line(record, results, answer_client, args.effort, cache_excerpts, counted)
+            if args.retry_k and line["not_found"] is True:
+                started = time.perf_counter()
+                results = retrieve(record, retriever, args.retry_k)
+                seconds += time.perf_counter() - started
+                line = second_try(line, question_line(record, results, answer_client, args.effort, counted=args.k))
+            elif args.retry_k:
+                line["tries"] = 1
         _append_line(line, answers_path)
         _append_line({"qid": record["qid"], "seconds": round(seconds, 4)}, timing_path)
 
@@ -418,6 +441,12 @@ def question_line(
     return line
 
 
+def second_try(first: dict, later: dict) -> dict:
+    """The one line of a question that was asked again: the second answer, whatever it is, with the tokens of both calls."""
+    tokens = {kind: first.get(kind, 0) + later.get(kind, 0) for kind in USD_PER_MILLION_TOKENS}
+    return later | tokens | {"tries": 2}
+
+
 def agent_line(record: dict, retriever: Retriever, client, effort: str, k: int, chunks_by_id: dict[str, Chunk]) -> dict:
     """The answers.jsonl line of one question for the agent row: what its searches returned, and its answer.
 
@@ -453,7 +482,8 @@ def summarize(lines: list[dict], cost: dict, seconds: dict[str, float]) -> dict:
     """How often retrieval reached the gold paper, how fast it was, how many answers failed, and what it cost.
 
     `seconds` is the retrieval time of each qid from timing.jsonl. A question with no entry is left out of the mean.
-    mean_searches is the agent row's mean number of searches per question, and None for the other rows.
+    mean_searches is the agent row's mean number of searches per question, and None for the other rows. asked_again
+    counts the questions with a second try (--retry-k).
     """
     n = len(lines)
     timed = [seconds[line["qid"]] for line in lines if line["qid"] in seconds]
@@ -466,6 +496,7 @@ def summarize(lines: list[dict], cost: dict, seconds: dict[str, float]) -> dict:
         "errors": sum(line.get("error") is not None for line in lines),
         "seconds_per_query": sum(timed) / len(timed) if timed else 0.0,
         "mean_searches": sum(searches) / len(searches) if searches else None,
+        "asked_again": sum(line.get("tries") == 2 for line in lines),
         "cost": cost,
     }
 
@@ -483,6 +514,8 @@ def format_summary(summary: dict, args: argparse.Namespace) -> str:
         lines.append(f"questions skipped, with no located gold chunk: {summary['skipped']}")
     if args.llm:
         lines.append(f"refusals: {summary['refusals']}, errors: {summary['errors']}")
+    if args.retry_k:
+        lines.append(f"asked again with {args.retry_k} chunks after not found: {summary['asked_again']}")
     if summary["mean_searches"] is not None:
         lines.append(f"searches per question: {summary['mean_searches']:.2f} on average")
     tokens = (

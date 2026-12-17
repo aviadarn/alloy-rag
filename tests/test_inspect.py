@@ -264,6 +264,12 @@ def test_failures_reads_the_scorer_rows_when_scores_jsonl_exists(data_dir):
     assert failed_qids(load_inspection(run_dir, data_dir)) == ["q1", "q2", "q4", "q6"]
 
 
+@pytest.mark.parametrize("rank, text", [(None, "no"), (3, "#3"), (4, "no, but passed on at #4")])
+def test_a_gold_chunk_below_the_top_k_is_not_shown_as_in_the_top_k(rank, text):
+    view = {"gold_chunk_ids": ["a"], "gold_rank_in_run": rank, "k": 3}
+    assert alloy_rag.inspect._gold_in_top_k(view) == text
+
+
 def test_a_retrieval_only_run_fails_the_questions_whose_gold_chunk_is_not_in_the_top_k(data_dir):
     keys = ("qid", "paper_id", "retrieved_chunk_ids", "retrieved_scores")
     lines = [{key: line[key] for key in keys} for line in ANSWERS]

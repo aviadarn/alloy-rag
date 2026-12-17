@@ -532,6 +532,7 @@ answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gi
 | `--chunking fixed` | Fixed windows of about 300 tokens instead of section-aware chunks (`section`, the default). Not with `oracle`, `whole_paper` or `--contexts`. |
 | `--contexts PATH` | The contextual retrieval row: put the context sentences from `contextualize` into the chunks. See below. |
 | `--llm` | Also ask the answer model. Needs an API key and costs money. |
+| `--retry-k N` | After "not found", ask the question again with N chunks and keep the second answer. Off by default. Needs `--llm`, N above `--k`, and `bm25`, `dense`, `hybrid` or `hybrid_rerank`; tested with `hybrid`, `--contexts`, `--k 10` and N = 20 (see [the results](../analysis/RESULTS-retry-not-found.md)). Both calls are paid. hit@10 and value@10 still read the first 10 chunks, so accuracy can be higher than both. |
 | `--effort` | Thinking effort of the answer model: `low` (the default), `medium`, `high`, `xhigh` or `max`. |
 | `--limit N` | Only the first N questions of the split. |
 | `--run-id NAME` | The run folder name. The default is the date and time. |
@@ -542,12 +543,13 @@ models run, `cpu` by default) and `--runs-dir`.
 
 - **Resume.** Each answer is saved as soon as it is done. If a run stops, run the same command again, and it only does
   the questions that are left. A rerun with the same `--run-id` is refused when `--data`, `--split`, `--k`, `--llm`,
-  `--effort`, `--retriever`, `--device`, `--chunking`, `--dense-weight`, `--family-names` or `--v2` changed, when the data files
-  changed, when the contexts file changed (or was added or dropped), when the agent's limits or the pre-registration
-  changed, or when the answer code changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`,
+  `--effort`, `--retriever`, `--device`, `--chunking`, `--dense-weight`, `--family-names`, `--retry-k` or `--v2`
+  changed, when the data files changed, when the contexts file changed (or was added or dropped), when the agent's
+  limits or the pre-registration changed, or when the answer code changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`,
   `gold_chunks.py`, `contextualize.py`, `tokenize.py`, `family_names.py`, `agent.py`, `retrieval_v2.py`,
   `query_expansion.py`, `run_slice.py`, `data/compositions.py` and `data/aliases.py`. Changing the scorer does not block a resume. Use a new
-  `--run-id` to start again. `--limit` is not checked, so a run made with `--limit 20` can be continued without it.
+  `--run-id` to start again. With `--retry-k` a question is saved after its last call, so a stop between the two calls
+  loses one paid answer. `--limit` is not checked, so a run made with `--limit 20` can be continued without it.
 - **Timing.** `answers.jsonl` has no timings, so that two identical runs give the same lines, apart from the
   model's own output. The retrieval time of each question is in `timing.jsonl`.
 - **Truncation.** `config.json` records how many chunks the embedding model cut short (`embedding_truncated`) for

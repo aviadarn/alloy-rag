@@ -337,7 +337,7 @@ noise floor) read it.
 
 | Field | Type | Meaning | Why it is this way |
 | --- | --- | --- | --- |
-| `args` | object | Every command-line option: `data`, `split`, `limit`, `k`, `retriever`, `chunking`, `dense_weight`, `family_names` (runs from 2026-12-17 on), `contexts`, `v2`, `prereg`, `device`, `cache_dir`, `llm`, `effort`, `run_id`, `runs_dir`. | A resume is refused when a setting that changes answers differs. `limit` is not checked. |
+| `args` | object | Every command-line option: `data`, `split`, `limit`, `k`, `retriever`, `chunking`, `dense_weight`, `family_names` and `retry_k` (runs from 2026-12-17 on), `contexts`, `v2`, `prereg`, `device`, `cache_dir`, `llm`, `effort`, `run_id`, `runs_dir`. | A resume is refused when a setting that changes answers differs. `limit` is not checked. |
 | `data_sha256` | string | Hash of `questions.jsonl` and every paper file. | A resume is refused, and the scorer warns, when the data changed. |
 | `code_sha256` | string | Hash of the modules that decide an answer line (`answer.py`, `retrieval.py`, `chunking.py`, …). | A git commit misses uncommitted edits, and a new commit may change only tests or docs. The scorer is left out, so editing it never blocks resuming a paid run. |
 | `git_commit` | string | The commit, with `-dirty` for uncommitted changes, or `unknown`. | - |
@@ -386,7 +386,7 @@ output. A run without `--llm` has only the first five fields.
 | `qid`, `paper_id` | string | The question and its gold paper. | - |
 | `retrieved_chunk_ids` | list of strings | The chunks given to the model, best first. | The scorer reads the first k of this list for hit@k and value@k. |
 | `retrieved_scores` | list of numbers | One score per chunk, rounded to 6 decimals (see notes). | - |
-| `gold_paper_chunks` | int | How many retrieved chunks come from the gold paper (the first k for v2 and the agent). | `run_slice` prints from it how often search reached the gold paper. |
+| `gold_paper_chunks` | int | How many retrieved chunks come from the gold paper (the first k for v2, the agent and a second try). | `run_slice` prints from it how often search reached the gold paper. |
 | `value` | number or null | The answer; `null` with "not found" or with no answer. | One number, the central value for "840 ± 1". |
 | `unit` | string or null | The unit as the paper writes it, such as `μm`. | The scorer converts it into the gold unit. |
 | `cited_chunk_ids` | list of strings | The chunks the model says hold the value. | Checked by `citation_ok`. |
@@ -398,6 +398,11 @@ output. A run without `--llm` has only the first five fields.
 | `stop_reason` | string or null | `end_turn`, `refusal`, `max_tokens`; `tool_use` for the agent; `null` after a failed call. | A refusal is kept with a null answer and counted on its own, never retried with another model. |
 | `error` | string or null | `null`, or the error class and message (at most 300 characters). | - |
 
+A run with `--retry-k` adds `tries`: 1, or 2 when the first answer was "not found" and the question was asked again with
+more chunks. The line then holds the second answer and the chunks of the second call (so more than k), and the tokens of
+both calls. `gold_paper_chunks` still counts the first k. The first answer is not kept, since it is always "not found",
+also when the second call failed (then `error` says so).
+
 The agent row (`--retriever agent`) adds `search_queries` (the queries of its searches), `n_searches` and
 `n_turns` (model replies). Its `retrieved_chunk_ids` is the union of its searches, each id once, in the order it
 first came back. It has no `retrieved_scores`, because scores of different searches cannot be compared.
@@ -406,7 +411,7 @@ Notes:
 - **`retrieved_scores` by row.** BM25: the BM25 score. Dense: the cosine similarity. Hybrid: the RRF score
   (reciprocal rank fusion: each list adds `weight / (60 + rank)`, so only ranks count). Rerank: the cross-encoder
   score. Oracle and whole paper: always 1. v2 neighbour chunks: 0, because they were added, not searched.
-- **Longer lists.** v2 with `neighbours=1` returns up to k + 10 chunks. The oracle returns exactly the gold chunks,
+- **Longer lists.** v2 with `neighbours=1` returns up to k + 10 chunks, and a second try `--retry-k` chunks. The oracle returns exactly the gold chunks,
   and the whole-paper row every chunk of the gold paper. The closed-book row returns none.
 
 Example: q0267 in the hybrid row (`test-hybrid`). The gold chunks `::0009` to `::0012` were not retrieved; the model
