@@ -505,6 +505,43 @@ def test_a_dense_weight_with_a_hybrid_retriever_is_accepted(data_dir, retriever)
     assert parse_args(args_for(data_dir, "--retriever", retriever, "--dense-weight", "2")).dense_weight == 2.0
 
 
+def family_paper(data_dir: Path) -> None:
+    """Two papers that a question about Al0.3CoCrFeNi can only tell apart by the name with an x."""
+    table = "## Results\n\nThe Vickers hardness after casting was 200 HV.\n"
+    for name, alloy in (("gold_a", "CoCrFeMnNi"), ("gold_b", "AlxCoCrFeNi")):
+        (data_dir / "papers" / "gold" / f"{name}.md").write_text(f"# Hardness of {alloy} alloys\n\n{table}", "utf-8")
+    question = json.loads((data_dir / "questions.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    question |= {"question": "What is the Vickers hardness of Al0.3CoCrFeNi after casting?", "paper_id": "gold_b"}
+    (data_dir / "questions.jsonl").write_text(json.dumps(question) + "\n", encoding="utf-8")
+
+
+def test_family_names_is_off_by_default_and_changes_the_search_when_on(data_dir, fake_encoder):
+    family_paper(data_dir)
+    first = {}
+    for name, flags in (("off", []), ("on", ["--family-names"])):
+        run(parse_args(args_for(data_dir, "--run-id", name, "--retriever", "bm25", *flags)))
+        run_dir = data_dir.parent / "runs" / name
+        config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        assert config["args"]["family_names"] is (name == "on")
+        first[name] = read_lines(run_dir / "answers.jsonl")[0]["retrieved_scores"]
+    assert first["on"][0] > first["off"][0]  # the family token is rare, so the right paper scores higher
+
+
+def test_a_rerun_with_family_names_switched_is_refused(data_dir):
+    run(parse_args(args_for(data_dir, "--run-id", "family")))
+    with pytest.raises(SystemExit, match="family_names"):
+        run(parse_args(args_for(data_dir, "--run-id", "family", "--family-names")))
+    assert "family_names.py" in alloy_rag.run_slice.CODE_FILES_THAT_CHANGE_ANSWERS
+
+
+@pytest.mark.parametrize("retriever", ["dense", "none", "oracle", "whole_paper", "agent", "v2"])
+def test_family_names_without_a_bm25_list_is_refused(data_dir, capsys, retriever):
+    flags = ["--llm"] if retriever == "agent" else ["--v2", "context_in=none"] if retriever == "v2" else []
+    with pytest.raises(SystemExit):
+        parse_args(args_for(data_dir, "--retriever", retriever, "--family-names", *flags))
+    assert "--family-names goes with" in capsys.readouterr().err
+
+
 def test_a_dense_weight_of_1_is_accepted_with_any_retriever(data_dir):
     assert parse_args(args_for(data_dir, "--retriever", "bm25", "--dense-weight", "1")).dense_weight == 1.0
 

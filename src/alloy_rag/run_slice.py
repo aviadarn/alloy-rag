@@ -1,11 +1,15 @@
 """Run the thin slice: retrieval for each question and, with --llm, the answer step.
 
     uv run python -m alloy_rag.run_slice --data data --split dev --limit 20 --k 10 [--retriever bm25] [--llm]
-        [--effort low] [--chunking section] [--dense-weight 1] [--contexts PATH] [--v2 SETTINGS] [--run-id NAME]
+        [--effort low] [--chunking section] [--dense-weight 1] [--family-names] [--contexts PATH] [--v2 SETTINGS]
+        [--run-id NAME]
 
 The retriever is one of bm25 (the default), dense, hybrid, hybrid_rerank, none, agent and v2. none retrieves
 nothing, which is the closed-book row. The dense ones cache the chunk embeddings in <data>/cache/embeddings unless
 --cache-dir says otherwise. --dense-weight is the weight of dense in the hybrid's fusion (BM25 has weight 1).
+--family-names makes BM25 read alloy names with an x, such as AlxCoCrFeNi (family_names.py). It is off by default, so
+the published rows stay as they are. It was tested with hybrid, --contexts and --k 10 only
+(analysis/RESULTS-family-names-answers.md).
 
 agent is the exploratory agent row (agent.py): the answer model searches the hybrid index up to 5 times, then
 answers. It needs --llm, section chunks and no --contexts. Its retrieved_chunk_ids are the union of its searches, and
@@ -64,11 +68,12 @@ SETTINGS_THAT_CHANGE_ANSWERS = (
     "device",
     "chunking",
     "dense_weight",
+    "family_names",
     "v2",
 )
 # Only these modules decide what a question's answer line contains: the chunks, the retrievers, the gold chunk
-# locator (the oracle row's retriever), the tokenizer (and data/compositions.py, which the tokenizer uses), the
-# prompt, the code that reads and applies the contexts, the agent loop, retrieval v2 with its query expansion (and
+# locator (the oracle row's retriever), the tokenizer (with family_names.py, and data/compositions.py, which both use),
+# the prompt, the code that reads and applies the contexts, the agent loop, retrieval v2 with its query expansion (and
 # data/aliases.py, which the expansion reads), and this file. The scorer, the unit code and
 # the wording code run after the answers are saved. Editing them must not block resuming a paid run, which would pay
 # again. Paths are relative to src/alloy_rag.
@@ -79,6 +84,7 @@ CODE_FILES_THAT_CHANGE_ANSWERS = (
     "gold_chunks.py",
     "contextualize.py",
     "tokenize.py",
+    "family_names.py",
     "agent.py",
     "retrieval_v2.py",
     "query_expansion.py",
@@ -113,6 +119,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--chunking", choices=CHUNKING_STRATEGIES, default="section", help="fixed: 300-token windows")
     parser.add_argument("--dense-weight", type=float, default=1.0, help="weight of dense in the hybrid's fusion")
+    parser.add_argument(
+        "--family-names", action="store_true", help="BM25 reads alloy names with an x (tested with hybrid and --k 10)"
+    )
     parser.add_argument("--contexts", type=Path, default=None, help="a contexts file from contextualize.py")
     parser.add_argument("--v2", default=None, help='with --retriever v2: its switches, such as "embedder=large"')
     parser.add_argument(
@@ -161,6 +170,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     if args.dense_weight != 1.0 and args.retriever not in ("hybrid", "hybrid_rerank"):
         # Only the hybrid fuses two lists (hybrid_rerank fuses them before it re-ranks), so the weight would do nothing.
         parser.error("--dense-weight goes with --retriever hybrid or hybrid_rerank: no other retriever fuses lists")
+    if args.family_names and args.retriever not in ("bm25", "hybrid", "hybrid_rerank"):
+        parser.error("--family-names goes with --retriever bm25, hybrid or hybrid_rerank: it changes their BM25 list")
     return args
 
 
@@ -283,7 +294,12 @@ def run(args: argparse.Namespace, client=None) -> dict:
         retriever = V2Retriever(chunks, V2Settings.parse(args.v2 or ""), cache_dir=cache_dir, device=args.device)
     else:
         retriever = make_retriever(
-            index, chunks, cache_dir=cache_dir, device=args.device, dense_weight=args.dense_weight
+            index,
+            chunks,
+            cache_dir=cache_dir,
+            device=args.device,
+            dense_weight=args.dense_weight,
+            family_names=args.family_names,
         )
     build_seconds = time.perf_counter() - started
     if not config_path.exists():  # a resume keeps the config of the run it continues

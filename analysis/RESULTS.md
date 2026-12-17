@@ -7,7 +7,8 @@ labels. All numbers come from the files in [`results/`](../results/). Percentage
 intervals are 95 % paired or unpaired paper-level cluster bootstraps (B = 2000, seed 0) unless the line says
 otherwise. The answer runs finished on 2026-11-25, and the silver work of sections 8 to 10 ran from 2026-11-27 to
 2026-11-30, with one exploratory look back at section 10 on 2026-12-03. The MPEA try of section 9 ran on 2026-12-07.
-Sections 15 and 16, the larger corpus and the second try on new papers, were added on 2026-12-16.
+Sections 15 and 16, the larger corpus and the second try on new papers, were added on 2026-12-16. Section 17,
+alloy names written with an x, was added on 2026-12-17.
 
 ## 1. Summary
 
@@ -612,8 +613,8 @@ The retrieval-only sweep, the comparison with MPEA, the MPEA funnel and every te
   questions). value@k covers everything, but it can count a coincidental number.
 - **No second test set for the main results.** The silver test2 split stopped at its quality gate (section 8), and the
   answer gate stopped after the dev papers (section 10). MPEA's own labels for new papers stopped at a free check (section
-  9). So every test number of sections 4 to 15 rests on the 13 LitXBench test papers. Only the second try of section 16
-  was tested on other papers, with weaker labels.
+  9). So every test number of sections 4 to 15 rests on the 13 LitXBench test papers. Only sections 16 and 17 were
+  tested on other papers, with weaker labels.
 - **One domain.** High-entropy alloys from one benchmark.
 - **One answer model.** Claude Opus 5.5 at effort low; other models may abstain less and guess more.
 - **Interval coverage.** With 13 clusters, the bootstrap covers about 91 % for a nominal 95 %.
@@ -679,3 +680,27 @@ pre-registered and run once on 21 papers outside LitXBench: 177 answerable and 2
 
 Cost: $13.84 with contexts, wording and smoke runs. [Plan](PREREGISTRATION-retry-not-found.md),
 [results](RESULTS-retry-not-found.md).
+
+## 17. Alloy names written with an x
+
+Added 2026-12-17. Many papers write AlxCoCrFeNi once and then use short labels, so a question about Al0.3CoCrFeNi shares no
+name with them. `family_names.py` makes BM25 read such names. It was built on 27 practice papers (the 6 dev papers and the 21
+of section 16) and then tested in two steps, each with a plan committed before: the search on 12 new papers with such a name
+in the title, and the answers on those 12 and 10 more.
+
+| 10 chunks | Papers | Questions | Without | With | Difference |
+| --- | --- | --- | --- | --- | --- |
+| Search test, hit@ctx | 12 | 114 | 71.1 | 96.5 | +25.4 [+3.8, +50.9] |
+| **Answer test, accuracy** | 22 | 241 | 77.2 | **90.9** | +13.7 [+3.4, +25.7] |
+| Answer test, accuracy with a second try | 22 | 241 | 84.2 | 93.4 | +9.1 [+2.4, +16.5] |
+
+- **Both tests are clear, and every harm rule held.** No wrong value in either row, none made up for 44 questions without an
+  answer, and no answer changed on 43 questions of other papers (29 of them have no right answer in either row).
+- The gain comes from 7 of the 22 papers. Neither the 12 known nor the 10 new papers are clear alone.
+- Accuracy with the switch is below the 93 to 98 % that the plan expected.
+- No person checked the values. The model gave a value for 226 of the 241 questions, and each one equals ours.
+- **It is an option, off by default:** `run_slice --family-names`, for hybrid search with contexts and 10 chunks. With 20 chunks
+  for every question the search test lost 3 of 145 questions of other papers.
+
+Cost: the search test $0, the answer test $26.35 with contexts and smoke run. [Search plan](PLAN-family-names.md) and
+[results](RESULTS-family-names.md), [answer plan](PLAN-family-names-answers.md) and [results](RESULTS-family-names-answers.md).

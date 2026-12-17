@@ -343,6 +343,14 @@ def test_the_deep_rank_of_a_bm25_run_is_its_bm25_rank(data_dir):
     assert deep["rebuilt_matches_run"] is True
 
 
+@pytest.mark.parametrize("extra, expected", [({}, False), ({"family_names": True}, True)])
+def test_the_deep_rank_reads_family_names_only_when_the_run_did(data_dir, monkeypatch, extra, expected):
+    seen = {}
+    monkeypatch.setattr(alloy_rag.inspect, "make_retriever", lambda *args, **options: seen.update(options))
+    load_inspection(make_run(data_dir, "bm25", extra_args=extra), data_dir).deep_ranker(None)
+    assert seen["family_names"] is expected
+
+
 def test_the_deep_rank_says_when_the_rebuilt_search_differs_from_the_run(data_dir, capsys):
     run_dir = make_run(data_dir, "bm25")  # its stored lists are made up, so the rebuilt top 3 differs
     main(["--run", str(run_dir), "--data", str(data_dir), "--qid", "q1", "--deep"])

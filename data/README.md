@@ -528,6 +528,7 @@ answer model (Claude Opus 5.5) for each question. It writes `runs/<run-id>/` (gi
 | `--retriever whole_paper` | A reference row: each question gets every chunk of its own gold paper. See below. |
 | `--retriever agent` | Exploratory: the answer model searches with the hybrid retriever up to 5 times, then answers. Needs `--llm`. See "The agent row" below. |
 | `--dense-weight W` | The weight of dense in the hybrid's fusion; BM25 has weight 1. The default 1 is plain RRF. Only with `hybrid` or `hybrid_rerank`. |
+| `--family-names` | BM25 also reads alloy names with an x, such as AlxCoCrFeNi. Off by default. Only with `bm25`, `hybrid` or `hybrid_rerank`; tested with `hybrid`, `--contexts` and `--k 10` (see [the results](../analysis/RESULTS-family-names-answers.md)). |
 | `--chunking fixed` | Fixed windows of about 300 tokens instead of section-aware chunks (`section`, the default). Not with `oracle`, `whole_paper` or `--contexts`. |
 | `--contexts PATH` | The contextual retrieval row: put the context sentences from `contextualize` into the chunks. See below. |
 | `--llm` | Also ask the answer model. Needs an API key and costs money. |
@@ -541,11 +542,11 @@ models run, `cpu` by default) and `--runs-dir`.
 
 - **Resume.** Each answer is saved as soon as it is done. If a run stops, run the same command again, and it only does
   the questions that are left. A rerun with the same `--run-id` is refused when `--data`, `--split`, `--k`, `--llm`,
-  `--effort`, `--retriever`, `--device`, `--chunking`, `--dense-weight` or `--v2` changed, when the data files
+  `--effort`, `--retriever`, `--device`, `--chunking`, `--dense-weight`, `--family-names` or `--v2` changed, when the data files
   changed, when the contexts file changed (or was added or dropped), when the agent's limits or the pre-registration
   changed, or when the answer code changed. The answer code is `answer.py`, `retrieval.py`, `chunking.py`,
-  `gold_chunks.py`, `contextualize.py`, `tokenize.py`, `agent.py`, `retrieval_v2.py`, `query_expansion.py`,
-  `run_slice.py`, `data/compositions.py` and `data/aliases.py`. Changing the scorer does not block a resume. Use a new
+  `gold_chunks.py`, `contextualize.py`, `tokenize.py`, `family_names.py`, `agent.py`, `retrieval_v2.py`,
+  `query_expansion.py`, `run_slice.py`, `data/compositions.py` and `data/aliases.py`. Changing the scorer does not block a resume. Use a new
   `--run-id` to start again. `--limit` is not checked, so a run made with `--limit 20` can be continued without it.
 - **Timing.** `answers.jsonl` has no timings, so that two identical runs give the same lines, apart from the
   model's own output. The retrieval time of each question is in `timing.jsonl`.
