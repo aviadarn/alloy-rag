@@ -699,7 +699,8 @@ in the title, and the answers on those 12 and 10 more.
   answer, and no answer changed on 43 questions of other papers (29 of them have no right answer in either row).
 - The gain comes from 7 of the 22 papers. Neither the 12 known nor the 10 new papers are clear alone.
 - Accuracy with the switch is below the 93 to 98 % that the plan expected.
-- No person checked the values. The model gave a value for 226 of the 241 questions, and each one equals ours.
+- A person checked 44 of the 241 values, two of each paper, against the publishers' PDFs, and all match. The model gave a value
+  for 226 of the 241 questions, and each one equals ours.
 - **It is an option, off by default:** `run_slice --family-names`, for hybrid search with contexts and 10 chunks. With 20 chunks
   for every question the search test lost 3 of 145 questions of other papers.
 - **Together with the second try no harm was found.** The last row gave a second try to questions with an answer only. Asked

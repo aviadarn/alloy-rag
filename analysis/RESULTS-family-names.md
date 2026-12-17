@@ -47,7 +47,7 @@ The gain is larger than expected (5 to 20 points expected, 25.4 came out). The o
 - **Papers of this kind only.** These 12 were chosen for the family name in their title. Over all papers the gain is smaller, since few have one: 58 of the
   1,446 papers of the practice corpus have a readable family name in the title.
 - **No answers were made.** More found passages should give fewer "not found" answers. That, and the number of wrong answers, was not measured.
-- Claude read the values, and no person checked them. The questions were written by the Claude that built the switch.
+- Claude read the values. A person checked 24 of the 114 on the family papers on 2026-12-17, after the test, and all match ([details](RESULTS-family-names-answers.md#check-of-the-values)). Those of the other papers were not checked. The questions were written by the Claude that built the switch.
 - Harm: no loss was seen with 10 chunks, but a small true loss cannot be ruled out with 12 papers. In the common group three papers have all passages
   and one (20 questions) has none with or without the switch, so it had little room to show a loss near the cut.
 - The rest of the limits are in the plan.
