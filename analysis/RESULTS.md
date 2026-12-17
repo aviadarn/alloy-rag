@@ -676,7 +676,8 @@ pre-registered and run once on 21 papers outside LitXBench: 177 answerable and 2
 - **The labels are weaker than LitXBench's.** 98 questions on 12 papers come from datasets made by hand, 21 on 4 papers
   from one that was extracted by machine and then corrected by hand, and 58 on 5 papers from two that do not say. On the 12
   hand-labelled papers alone the result is 72.4 to 88.8, +16.3 [+7.2, +28.2].
-- **The answer step has not changed.** The second try is tested, not switched on.
+- **It is an option, off by default:** `run_slice --retry-k 20` (added 2026-12-17). With the saved answers it gives the same
+  82 second tries, 78.5 % and $12.46.
 
 Cost: $13.84 with contexts, wording and smoke runs. [Plan](PREREGISTRATION-retry-not-found.md),
 [results](RESULTS-retry-not-found.md).

@@ -563,6 +563,8 @@ def _gold_in_top_k(view: dict) -> str:
     if not view["gold_chunk_ids"]:
         return "no gold chunk located"
     rank = view["gold_rank_in_run"]
+    if rank and rank > view["k"]:  # a second try, and v2 with neighbours, pass on more than k chunks
+        return f"no, but passed on at #{rank}"
     return f"#{rank}" if rank else "no"
 
 

@@ -91,9 +91,7 @@ def merge(first: list[dict], second: list[dict]) -> list[dict]:
         if line["qid"] not in wanted:
             merged.append(line | {"tries": 1})
             continue
-        later = again[line["qid"]]
-        tokens = {kind: line.get(kind, 0) + later.get(kind, 0) for kind in USD_PER_MILLION_TOKENS}
-        merged.append(later | tokens | {"tries": 2})
+        merged.append(run_slice.second_try(line, again[line["qid"]]))
     return merged
 
 

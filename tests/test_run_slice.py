@@ -546,6 +546,112 @@ def test_a_dense_weight_of_1_is_accepted_with_any_retriever(data_dir):
     assert parse_args(args_for(data_dir, "--retriever", "bm25", "--dense-weight", "1")).dense_weight == 1.0
 
 
+class UnsureClient:
+    """Says "not found" to a prompt with fewer than `enough` excerpts, and gives 350 HV otherwise."""
+
+    def __init__(self, enough: int):
+        self.enough, self.excerpts = enough, []
+        self.messages = SimpleNamespace(parse=self.parse)
+
+    def parse(self, **kwargs):
+        n = kwargs["messages"][0]["content"].count("<excerpt id=")
+        self.excerpts.append(n)
+        found = n >= self.enough
+        answer = Answer(value=350.0 if found else None, unit="HV", cited_chunk_ids=[], not_found=not found)
+        usage = SimpleNamespace(
+            input_tokens=100 * n, output_tokens=7, cache_creation_input_tokens=None, cache_read_input_tokens=None
+        )
+        return SimpleNamespace(model="m", stop_reason="end_turn", parsed_output=answer, usage=usage)
+
+
+def retry_run(data_dir: Path, client, *extra: str) -> list[dict]:
+    flags = ["--k", "1", "--retry-k", "3", "--llm", "--run-id", "retry", *extra]
+    run(parse_args(args_for(data_dir) + flags), client)
+    return read_lines(data_dir.parent / "runs" / "retry" / "answers.jsonl")
+
+
+def test_a_question_is_asked_again_with_more_chunks_only_after_not_found(data_dir):
+    client = UnsureClient(enough=2)
+    lines = retry_run(data_dir, client)
+    assert client.excerpts == [1, 3, 1, 3]
+    assert [(line["tries"], line["value"], len(line["retrieved_chunk_ids"])) for line in lines] == [(2, 350.0, 3)] * 2
+    assert all(line["input_tokens"] == 400 and line["output_tokens"] == 14 for line in lines)  # both calls are paid
+    cost = json.loads((data_dir.parent / "runs" / "retry" / "cost.json").read_text(encoding="utf-8"))
+    assert cost["input_tokens"] == 800
+    assert len(read_lines(data_dir.parent / "runs" / "retry" / "timing.jsonl")) == 2
+
+
+def test_a_value_is_not_asked_again(data_dir):
+    client = UnsureClient(enough=1)
+    lines = retry_run(data_dir, client)
+    assert client.excerpts == [1, 1] and [line["tries"] for line in lines] == [1, 1]
+
+
+def test_the_second_not_found_stands_and_the_summary_counts_it(data_dir, capsys):
+    args = parse_args(args_for(data_dir) + ["--k", "1", "--retry-k", "3", "--llm", "--run-id", "unsure"])
+    summary = run(args, UnsureClient(enough=9))
+    assert summary["asked_again"] == 2
+    assert "asked again with 3 chunks after not found: 2" in format_summary(summary, args)
+    lines = read_lines(data_dir.parent / "runs" / "unsure" / "answers.jsonl")
+    assert all(line["not_found"] is True and line["tries"] == 2 for line in lines)
+
+
+def test_a_failed_answer_is_not_a_not_found(data_dir):
+    class Broken(UnsureClient):
+        def parse(self, **kwargs):
+            response = super().parse(**kwargs)
+            response.parsed_output = None  # the reply held no answer
+            return response
+
+    client = Broken(enough=1)
+    lines = retry_run(data_dir, client)
+    assert set(client.excerpts) == {1} and all(line["error"] and line["tries"] == 1 for line in lines)
+
+
+def test_a_failed_second_call_is_an_error_and_both_calls_are_paid(data_dir):
+    class BreaksLater(UnsureClient):
+        def parse(self, **kwargs):
+            response = super().parse(**kwargs)
+            if self.excerpts[-1] == 3:
+                response.parsed_output = None
+            return response
+
+    client = BreaksLater(enough=9)
+    line = retry_run(data_dir, client)[0]
+    assert line["tries"] == 2 and line["error"] and line["not_found"] is None and line["value"] is None
+    assert line["input_tokens"] == 100 + 2 * 300  # answer_question itself tries a broken reply twice
+    calls = len(client.excerpts)
+    retry_run(data_dir, client)  # a resume keeps the failed line, as without --retry-k
+    assert len(client.excerpts) == calls
+
+
+def test_without_retry_k_a_line_has_no_tries(data_dir):
+    run(parse_args(args_for(data_dir, "--llm", "--run-id", "once")), UnsureClient(enough=9))
+    lines = read_lines(data_dir.parent / "runs" / "once" / "answers.jsonl")
+    assert all("tries" not in line and line["not_found"] for line in lines)
+    with pytest.raises(SystemExit, match="retry_k"):
+        run(parse_args(args_for(data_dir, "--llm", "--run-id", "once", "--retry-k", "3")), UnsureClient(enough=9))
+
+
+@pytest.mark.parametrize(
+    "flags, message",
+    [
+        (["--retry-k", "20"], "needs --llm"),
+        (["--retry-k", "2", "--llm"], "more than --k"),
+        (["--retry-k", "20", "--llm", "--k", "0"], "more than --k"),
+        (["--retry-k", "20", "--llm", "--retriever", "agent"], "goes with --retriever"),
+        (["--retry-k", "20", "--llm", "--retriever", "whole_paper"], "goes with --retriever"),
+        (["--retry-k", "20", "--llm", "--retriever", "oracle"], "goes with --retriever"),
+        (["--retry-k", "20", "--llm", "--retriever", "none"], "goes with --retriever"),
+        (["--retry-k", "20", "--llm", "--retriever", "v2", "--v2", "context_in=none"], "goes with --retriever"),
+    ],
+)
+def test_retry_k_is_refused_where_it_means_nothing(data_dir, capsys, flags, message):
+    with pytest.raises(SystemExit):
+        parse_args(args_for(data_dir) + flags)
+    assert message in capsys.readouterr().err
+
+
 def interleaved_questions(data_dir: Path) -> None:
     """Three dev questions whose papers alternate: b, a, b."""
     records = [
