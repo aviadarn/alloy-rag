@@ -702,6 +702,10 @@ in the title, and the answers on those 12 and 10 more.
 - No person checked the values. The model gave a value for 226 of the 241 questions, and each one equals ours.
 - **It is an option, off by default:** `run_slice --family-names`, for hybrid search with contexts and 10 chunks. With 20 chunks
   for every question the search test lost 3 of 145 questions of other papers.
+- **Together with the second try no harm was found.** The last row gave a second try to questions with an answer only. Asked
+  again with 20 chunks, the 44 questions without an answer got no value, and 29 of other papers got 5, all right. With 0 of 44
+  a rate of made-up values up to about 7 % is still possible ([plan](PLAN-second-try-harm.md),
+  [results](RESULTS-second-try-harm.md)).
 
-Cost: the search test $0, the answer test $26.35 with contexts and smoke run. [Search plan](PLAN-family-names.md) and
+Cost: the search test $0, the answer test $26.35 with contexts and smoke run, the harm test $4.35. [Search plan](PLAN-family-names.md) and
 [results](RESULTS-family-names.md), [answer plan](PLAN-family-names-answers.md) and [results](RESULTS-family-names-answers.md).

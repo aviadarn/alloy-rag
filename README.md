@@ -238,11 +238,16 @@ name in the title, with 10 chunks:
   questions, and each one equals the one read before.
 
 **When to use it:** with `--retriever hybrid`, `--contexts` and `--k 10`, the only setting that was tested for answers.
-It is off by default, so every row above stays as published. Together with `--retry-k 20` it gives the 93.4 % row.
-**That pair has no test for harm:** only these 241 questions got a second try, not the 44 without an answer and not the
-other papers. With 20 chunks for every question the search lost 3 of 145 questions on other papers. Details:
-[plan](analysis/PLAN-family-names-answers.md) and [results](analysis/RESULTS-family-names-answers.md) of the answer
-test, [results](analysis/RESULTS-family-names.md) of the search test.
+It is off by default, so every row above stays as published. With 20 chunks for every question the search lost 3 of 145
+questions on other papers. Details: [plan](analysis/PLAN-family-names-answers.md) and
+[results](analysis/RESULTS-family-names-answers.md) of the answer test, [results](analysis/RESULTS-family-names.md) of
+the search test.
+
+**Together with `--retry-k 20`** it gives the 93.4 % row. There only these 241 questions got a second try, so a further
+test asked the other 73 that were "not found" again: 44 without an answer and 29 of other papers. **No harm was found:**
+no made-up value, and all 5 new values were right (all from one paper). So both can be used together on papers with such
+names. This rules out a common fault, not a rare one: making up a value in up to 7 % of such questions is still
+possible. [Plan](analysis/PLAN-second-try-harm.md) and [results](analysis/RESULTS-second-try-harm.md).
 
 ## Growing the test set (stopped)
 
@@ -355,7 +360,7 @@ uv run python -m alloy_rag.contextualize --data data     # chunk contexts with C
 uv run python -m alloy_rag.run_slice --data data --split test --retriever hybrid --llm \
     --contexts data/cache/contexts/<file>.jsonl --run-id test-hybrid-ctx
 uv run python -m alloy_rag.score --run runs/test-hybrid-ctx --data data
-uv run pytest -q                                          # 1532 tests, no network
+uv run pytest -q                                          # 1547 tests, no network
 ```
 
 The larger corpus (about $38 in all, hours of downloads and embeddings; the search database keeps growing, so a new
@@ -379,7 +384,7 @@ numeric outputs behind this page are in [results/](results/).
 | --- | --- |
 | `src/alloy_rag/` | Data build, questions, chunking, retrieval (v1 and v2), answer step, agent, scorer, bootstrap, errors, inspect, sweep |
 | `src/alloy_rag/silver/` | The silver pipeline: candidate pool, quality score, extraction, questions, the text, blind and judge checks, promote, the calibration and the answer gates, and the automated run. Both gates stopped it, so it produced no test2 files |
-| `tests/` | 1532 tests with fake clients and fake encoders; no network |
+| `tests/` | 1547 tests with fake clients and fake encoders; no network |
 | `analysis/` | The results notes, the pre-registrations, the exploratory plans (v2, sentence entries, the larger corpus, paper-first search and alloy names), the MPEA comparison script, and the answer-gate signals script |
 | `results/` | Score tables, paired comparisons, A/A, error counts, sweep tables and the silver calibration reports (numbers only, no paper text) |
 | `data/` | The data README, the ground-truth table, the distractor list and the LitXBench licence; paper text is rebuilt locally |
