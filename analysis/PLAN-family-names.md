@@ -46,6 +46,10 @@ How strict rule 2 is, from a simulation with 12 papers of these sizes and the in
 | **Clearly worse** | It makes the search worse on papers with a family name | The same, and harm on the others is not ruled out |
 
 If the common group loses more than 3 questions net, the first paragraph of the result says so, and the switch is not suggested for all questions.
+Up to 20 questions of a paper share one table, so one passage that slips from rank 10 to 11 can cost many questions and fail rule 2 alone.
+That errs on the careful side, so the rule stays. Losses are also reported per paper and per passage, so that a failure can be read
+correctly (added 2026-12-16 after a second read, before the run).
+
 Whatever comes out, the switch stays off by default until someone decides otherwise. The result is reported also when it fails.
 
 ## Expected, written down first
